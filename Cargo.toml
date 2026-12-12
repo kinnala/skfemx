@@ -21,6 +21,8 @@ bench = ["dep:num-dual", "dep:nalgebra"]
 metis-sys = { version = "0.3", optional = true }
 pyo3 = { version = "0.30", features = ["extension-module"] }
 numpy = "0.30"
+# zlib for compressed VTK XML files (pure Rust, builds for WebAssembly)
+miniz_oxide = "0.8"
 faer = { version = "0.24", default-features = false, features = ["std", "linalg", "sparse", "sparse-linalg"] }
 num-dual = { version = "0.16.0", optional = true }
 nalgebra = { version = "0.35", optional = true }

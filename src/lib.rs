@@ -6,6 +6,7 @@ pub mod direct;
 pub mod bench;
 pub mod element;
 pub mod form;
+pub mod io;
 pub mod mesh;
 pub mod quadrature;
 pub mod refcell;
@@ -19,6 +20,7 @@ use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict};
 use refcell::CellType;
 use sparse::Csc;
 use std::collections::BTreeMap;
@@ -586,6 +588,107 @@ fn bench_energy<'py>(py: Python<'py>, form: &PyEnergy, model: &str, method: &str
     Ok((to2d(py, n, bench::NOUT, out), t))
 }
 
+fn fields_to_py<'py>(py: Python<'py>, fields: &[io::Field]) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    for f in fields {
+        let n = if f.ncomp == 0 { 0 } else { f.data.len() / f.ncomp };
+        if f.int {
+            let v: Vec<i64> = f.data.iter().map(|&x| x as i64).collect();
+            if f.ncomp == 1 {
+                d.set_item(&f.name, v.into_pyarray(py))?;
+            } else {
+                d.set_item(&f.name, to2d(py, n, f.ncomp, v))?;
+            }
+        } else if f.ncomp == 1 {
+            d.set_item(&f.name, f.data.clone().into_pyarray(py))?;
+        } else {
+            d.set_item(&f.name, to2d(py, n, f.ncomp, f.data.clone()))?;
+        }
+    }
+    Ok(d)
+}
+
+type FieldIn<'py> = (String, PyReadonlyArray2<'py, f64>, bool);
+
+fn fields_from_py(fields: Vec<FieldIn<'_>>) -> PyResult<Vec<io::Field>> {
+    fields
+        .into_iter()
+        .map(|(name, a, int)| {
+            let a = a.as_array();
+            let ncomp = a.shape()[1];
+            Ok(io::Field { name, ncomp, data: a.iter().copied().collect(), int })
+        })
+        .collect()
+}
+
+/// read_mesh(format, data, cell_type=None) -> dict with the Rust mesh (tags
+/// included), p, t, cell_type, point_data, cell_data and warnings.
+#[pyfunction]
+#[pyo3(signature = (format, data, cell_type=None))]
+fn read_mesh<'py>(py: Python<'py>, format: &str, data: &[u8], cell_type: Option<&str>) -> PyResult<Bound<'py, PyDict>> {
+    let force = match cell_type {
+        None => None,
+        Some(k) => Some(io::Kind::of_cell(CellType::from_str(k).ok_or_else(|| err(format!("unknown cell type '{k}'")))?)),
+    };
+    let fmt = format.to_string();
+    let bytes = data.to_vec();
+    let out = py
+        .detach(move || {
+            let raw = match fmt.as_str() {
+                "gmsh" => io::gmsh::read(&bytes),
+                "vtk" => io::vtk::read_legacy(&bytes),
+                "vtu" => io::vtk::read_xml(&bytes),
+                _ => Err(format!("unknown mesh format '{fmt}'")),
+            }?;
+            io::build(raw, force)
+        })
+        .map_err(err)?;
+    let d = PyDict::new(py);
+    let m = Arc::new(out.mesh);
+    let pm = PyMesh { inner: Arc::clone(&m) };
+    d.set_item("cell_type", m.cell.name())?;
+    d.set_item("p", pm.p(py))?;
+    d.set_item("t", pm.t(py))?;
+    d.set_item("boundaries", pm.boundaries(py))?;
+    d.set_item("subdomains", pm.subdomains(py))?;
+    d.set_item("orientations", pm.orientations(py))?;
+    d.set_item("point_data", fields_to_py(py, &out.point_data)?)?;
+    d.set_item("cell_data", fields_to_py(py, &out.cell_data)?)?;
+    d.set_item("warnings", out.warnings)?;
+    d.set_item("mesh", Py::new(py, pm)?)?;
+    Ok(d)
+}
+
+/// write_mesh(format, mesh, point_data, cell_data, binary, compress, skfem_tags) -> bytes
+/// where fields are [(name, array of shape (n, ncomp), is_int)].
+#[pyfunction]
+#[pyo3(signature = (format, mesh, point_data, cell_data, binary=false, compress=false, skfem_tags=true))]
+fn write_mesh<'py>(
+    py: Python<'py>,
+    format: &str,
+    mesh: &PyMesh,
+    point_data: Vec<FieldIn<'py>>,
+    cell_data: Vec<FieldIn<'py>>,
+    binary: bool,
+    compress: bool,
+    skfem_tags: bool,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let pd = fields_from_py(point_data)?;
+    let cd = fields_from_py(cell_data)?;
+    let m = Arc::clone(&mesh.inner);
+    let fmt = format.to_string();
+    let buf = py
+        .detach(move || match fmt.as_str() {
+            "msh41" => io::gmsh::write(&m, &pd, &cd, true, binary),
+            "msh22" => io::gmsh::write(&m, &pd, &cd, false, binary),
+            "vtk" => io::vtk::write_legacy(&m, &pd, &cd, binary, skfem_tags),
+            "vtu" => io::vtk::write_xml(&m, &pd, &cd, binary, compress, skfem_tags),
+            _ => Err(format!("unknown mesh format '{fmt}'")),
+        })
+        .map_err(err)?;
+    Ok(PyBytes::new(py, &buf))
+}
+
 #[pyfunction]
 fn func_names() -> Vec<&'static str> {
     form::FUNCS.to_vec()
@@ -610,6 +713,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(assemble_linear, m)?)?;
     m.add_function(wrap_pyfunction!(assemble_functional, m)?)?;
     m.add_function(wrap_pyfunction!(func_names, m)?)?;
+    m.add_function(wrap_pyfunction!(read_mesh, m)?)?;
+    m.add_function(wrap_pyfunction!(write_mesh, m)?)?;
     m.add_function(wrap_pyfunction!(parallel_enabled, m)?)?;
     #[cfg(feature = "bench")]
     {
