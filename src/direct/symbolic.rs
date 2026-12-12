@@ -3,10 +3,6 @@
 //! flops), elimination tree, column counts, relaxed supernodes and the row
 //! structure of every supernode (its frontal matrix index set).
 
-use faer::dyn_stack::{MemBuffer, MemStack};
-use faer::sparse::linalg::amd;
-use faer::sparse::SymbolicSparseColMatRef;
-
 pub const NONE: usize = usize::MAX;
 
 /// Symmetric adjacency structure (no self loops) of A + A^T.
@@ -154,17 +150,14 @@ pub fn postorder(parent: &[usize]) -> Vec<usize> {
 
 // ------------------------------------------------------------- orderings --
 
-fn amd_order(g: &Graph) -> Option<Vec<usize>> {
-    let n = g.n;
-    if n == 0 {
-        return Some(vec![]);
-    }
-    let mut perm = vec![0usize; n];
-    let mut perm_inv = vec![0usize; n];
-    let a = SymbolicSparseColMatRef::new_checked(n, n, &g.xadj, None, &g.adj);
-    let mut buf = MemBuffer::try_new(amd::order_scratch::<usize>(n, g.adj.len())).ok()?;
-    amd::order(&mut perm, &mut perm_inv, a, amd::Control::default(), MemStack::new(&mut buf)).ok()?;
-    Some(perm)
+/// AMD ordering of the graph (skfemx's port of SuiteSparse AMD, `amd.rs`).
+fn amd_order(g: &Graph) -> Vec<usize> {
+    super::amd::amd_order(g.n, &g.xadj, &g.adj)
+}
+
+/// AMD ordering of the pattern of A + A^T.
+pub fn amd_of_csc(n: usize, colptr: &[usize], rowidx: &[usize]) -> Vec<usize> {
+    amd_order(&Graph::from_csc(n, colptr, rowidx))
 }
 
 /// Merge indistinguishable vertices (identical closed neighbourhoods), e.g.
@@ -638,15 +631,11 @@ impl Symbolic {
             (parent, cc)
         };
         let run_amd = |cands: &mut Vec<_>| -> f64 {
-            match amd_order(&g) {
-                Some(p) => {
-                    let pc = counts_of(&p);
-                    let fl = flops_of(&pc.1);
-                    cands.push(("amd", p, Some(pc)));
-                    fl
-                }
-                None => f64::INFINITY,
-            }
+            let p = amd_order(&g);
+            let pc = counts_of(&p);
+            let fl = flops_of(&pc.1);
+            cands.push(("amd", p, Some(pc)));
+            fl
         };
         let user_given = user.is_some();
         if let Some(u) = user {

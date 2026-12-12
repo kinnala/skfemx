@@ -28,7 +28,7 @@ f = body_force.assemble(basis)      # lazy
 D = basis.get_dofs().all(["u^1^1", "u^2^1"])  # no-slip; lazy
 print(A)
 
-x = solve(*condense(A, f, D=D))     # assembly (Rust) + sparse LU (faer) happen here
+x = solve(*condense(A, f, D=D))     # assembly + sparse LU (both in Rust) happen here
 (u, ubasis), (p, pbasis) = basis.split(x)
 print(A)
 print(f"dofs: {basis.N}, max |u| = {np.abs(u).max():.6e}, pressure range = {np.ptp(p):.6e}")

@@ -1,34 +1,21 @@
-//! Minimal compressed sparse column matrix plus faer-based direct solvers.
+//! Minimal compressed sparse column matrix plus skfemx's own direct solvers
+//! (multifrontal LU and Cholesky in `crate::direct`).
 
-use faer::prelude::*;
-use faer::sparse::linalg::solvers::{Llt, Lu, SymbolicLlt, SymbolicLu};
-use faer::sparse::{SparseColMatRef, SymbolicSparseColMatRef};
-use faer::Side;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-/// Symbolic factorisations kept for matrices assembled with `cache=True`,
-/// keyed by a fingerprint of the sparsity pattern.
-enum Symbolic {
-    Lu(SymbolicLu<usize>),
-    Llt(SymbolicLlt<usize>),
-}
-struct SymEntry {
-    key: (u64, usize, usize, bool),
-    sym: Symbolic,
-}
-static SYMBOLIC_CACHE: Mutex<Vec<SymEntry>> = Mutex::new(Vec::new());
+/// Number of symbolic analyses kept in `DIRECT_CACHE`.
 const SYMBOLIC_CACHE_SIZE: usize = 8;
 pub static SYMBOLIC_BUILT: AtomicUsize = AtomicUsize::new(0);
 pub static SYMBOLIC_REUSED: AtomicUsize = AtomicUsize::new(0);
 pub static NUMERIC_FACTORIZATIONS: AtomicUsize = AtomicUsize::new(0);
 
-/// Symbolic analyses of skfemx's own solvers, keyed like SYMBOLIC_CACHE.
+/// Symbolic analyses of skfemx's solvers, keyed by a fingerprint of the
+/// sparsity pattern.
 static DIRECT_CACHE: Mutex<Vec<((u64, usize, usize), std::sync::Arc<crate::direct::Symbolic>)>> = Mutex::new(Vec::new());
 
 pub fn clear_symbolic_cache() {
-    SYMBOLIC_CACHE.lock().unwrap().clear();
     DIRECT_CACHE.lock().unwrap().clear();
     SYMBOLIC_BUILT.store(0, Ordering::Relaxed);
     SYMBOLIC_REUSED.store(0, Ordering::Relaxed);
@@ -308,13 +295,13 @@ impl Csc {
         h.finish()
     }
 
-    /// Solve A x = b. "lu" and "cholesky" use skfemx's multifrontal solvers;
-    /// "faer-lu" and "faer-cholesky" use faer.
+    /// Solve A x = b with skfemx's multifrontal solvers: "lu", "cholesky",
+    /// or "auto" (Cholesky for symmetric matrices, LU otherwise or on failure).
     pub fn solve(&self, b: &[f64], method: &str) -> Result<Vec<f64>, String> {
         match method {
             "auto" => {
-                // symmetric factorisation first (half the work of LU), as in
-                // felupe-faer; LU if the matrix is unsymmetric or not SPD
+                // symmetric factorisation first (half the work of LU); LU if
+                // the matrix is unsymmetric or not SPD
                 if self.is_symmetric() {
                     match self.direct_solve(b, true) {
                         Err(e) if e.contains("positive definite") => self.direct_solve(b, false),
@@ -325,9 +312,7 @@ impl Csc {
                 }
             }
             "lu" | "cholesky" => self.direct_solve(b, method == "cholesky"),
-            "faer-lu" => self.faer_solve(b, "lu"),
-            "faer-cholesky" => self.faer_solve(b, "cholesky"),
-            m => Err(format!("unknown solver '{m}' (use 'auto', 'lu', 'cholesky', 'faer-lu' or 'faer-cholesky')")),
+            m => Err(format!("unknown solver '{m}' (use 'auto', 'lu' or 'cholesky')")),
         }
     }
 
@@ -394,72 +379,5 @@ impl Csc {
             }
         }
         x
-    }
-
-    fn faer_solve(&self, b: &[f64], method: &str) -> Result<Vec<f64>, String> {
-        if self.nrows != self.ncols {
-            return Err("solve: matrix must be square".into());
-        }
-        if b.len() != self.nrows {
-            return Err("solve: right-hand side has wrong length".into());
-        }
-        // borrow the CSC arrays directly: no re-sorting through triplets
-        let sym = SymbolicSparseColMatRef::new_checked(self.nrows, self.ncols, &self.colptr, None, &self.rowidx);
-        let a = SparseColMatRef::new(sym, &self.vals);
-        let rhs = Col::<f64>::from_fn(b.len(), |i| b[i]);
-        let chol = match method {
-            "lu" => false,
-            "cholesky" => true,
-            m => return Err(format!("unknown solver '{m}' (use 'lu' or 'cholesky')")),
-        };
-        // symbolic factorisation: cached for value-independent patterns
-        let key = (if self.reuse { self.fingerprint() } else { 0 }, self.nrows, self.nnz(), chol);
-        let cached = if self.reuse {
-            let cache = SYMBOLIC_CACHE.lock().unwrap();
-            cache.iter().find(|e| e.key == key).map(|e| match &e.sym {
-                Symbolic::Lu(s) => Symbolic::Lu(s.clone()),
-                Symbolic::Llt(s) => Symbolic::Llt(s.clone()),
-            })
-        } else {
-            None
-        };
-        let symbolic = match cached {
-            Some(s) => {
-                SYMBOLIC_REUSED.fetch_add(1, Ordering::Relaxed);
-                s
-            }
-            None => {
-                SYMBOLIC_BUILT.fetch_add(1, Ordering::Relaxed);
-                let s = if chol {
-                    Symbolic::Llt(SymbolicLlt::try_new(sym, Side::Lower).map_err(|e| format!("faer: {e:?}"))?)
-                } else {
-                    Symbolic::Lu(SymbolicLu::try_new(sym).map_err(|e| format!("faer: {e:?}"))?)
-                };
-                if self.reuse {
-                    let mut cache = SYMBOLIC_CACHE.lock().unwrap();
-                    if cache.len() >= SYMBOLIC_CACHE_SIZE {
-                        cache.remove(0);
-                    }
-                    let copy = match &s {
-                        Symbolic::Lu(x) => Symbolic::Lu(x.clone()),
-                        Symbolic::Llt(x) => Symbolic::Llt(x.clone()),
-                    };
-                    cache.push(SymEntry { key, sym: copy });
-                }
-                s
-            }
-        };
-        NUMERIC_FACTORIZATIONS.fetch_add(1, Ordering::Relaxed);
-        let x = match symbolic {
-            Symbolic::Lu(s) => Lu::try_new_with_symbolic(s, a).map_err(|e| format!("faer LU failed: {e:?}"))?.solve(&rhs),
-            Symbolic::Llt(s) => Llt::try_new_with_symbolic(s, a, Side::Lower)
-                .map_err(|e| format!("faer Cholesky failed (matrix not SPD?): {e:?}"))?
-                .solve(&rhs),
-        };
-        let out: Vec<f64> = (0..b.len()).map(|i| x[i]).collect();
-        if out.iter().any(|v| !v.is_finite()) {
-            return Err("solve: solution contains non-finite values (singular matrix?)".into());
-        }
-        Ok(out)
     }
 }

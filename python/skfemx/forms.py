@@ -203,7 +203,7 @@ class NonlinearForm(Form):
     ``assemble(basis, x=None, cache=False, **kwargs)`` returns the lazy pair
     ``(J, -F(x))`` so that ``x += solve(*condense(J, f, D=D))`` is a Newton
     step. With ``cache=True`` the Jacobian keeps a fixed sparsity pattern and
-    repeated solves reuse faer's symbolic factorisation.
+    repeated solves reuse the symbolic factorisation.
     """
 
     kind = "nonlinear"

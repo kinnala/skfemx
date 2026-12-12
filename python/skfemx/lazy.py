@@ -46,7 +46,7 @@ def evaluate(x):
 
 class LazyMatrix(Lazy):
     """A sparse matrix that is assembled on demand (``evaluate()`` returns
-    the Rust/faer-backed ``_core.SparseMatrix``)."""
+    the Rust-backed ``_core.SparseMatrix``)."""
 
     def __add__(self, other):
         if not isinstance(other, LazyMatrix):
@@ -419,11 +419,12 @@ def condense(A, b=None, x=None, I=None, D=None, expand=True):
 
 
 def solve(A, b, x=None, I=None, solver=None, **kwargs):
-    """Assemble everything that is still lazy and solve with faer.
+    """Assemble everything that is still lazy and solve it with skfemx's
+    sparse direct solvers.
 
     ``solver``: ``None``/``"auto"`` (Cholesky if the matrix is symmetric, LU
-    if it is unsymmetric or not positive definite), ``"lu"``, ``"cholesky"``,
-    ``"faer-lu"``, ``"faer-cholesky"`` or a callable ``solver(scipy_matrix, b)``.
+    if it is unsymmetric or not positive definite), ``"lu"``, ``"cholesky"`` or
+    a callable ``solver(scipy_matrix, b)``.
     """
     A = as_lazy_matrix(A)
     Am = A.evaluate()

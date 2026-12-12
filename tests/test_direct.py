@@ -112,17 +112,6 @@ def test_dense_row_and_column():
     check(A.tocsc(), "cholesky", rng)
 
 
-def test_agrees_with_faer_on_fem():
-    from skfemx import Basis, BilinearForm, ElementTriP1, ElementTriP2, ElementVector, MeshTri, condense
-    from skfemx.helpers import ddot, div, grad
-    b = Basis(MeshTri().refined(4), ElementVector(ElementTriP2()) * ElementTriP1(), intorder=4)
-    A = BilinearForm(lambda u, p, v, q, w: ddot(grad(u), grad(v)) - div(v) * p - div(u) * q - 1e-6 * p * q).assemble(b)
-    M = condense(A, np.ones(b.N), D=b.get_dofs().all(["u^1^1", "u^2^1"]))[0].evaluate()
-    rhs = np.sin(np.arange(M.shape[0]))
-    x1, x2 = M.solve(rhs, "lu"), M.solve(rhs, "faer-lu")
-    assert np.allclose(x1, x2, rtol=1e-8, atol=1e-10 * np.abs(x2).max())
-
-
 def test_symbolic_info_and_reuse():
     rng = np.random.default_rng(7)
     k = 70

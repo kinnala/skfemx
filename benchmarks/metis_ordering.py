@@ -4,7 +4,7 @@ Compares, on the same condensed SPD matrix:
   auto        skfemx's default choice (BFS nested dissection, METIS when it pays off)
   ND          skfemx's own BFS nested dissection         (SKFEMX_ORDERING=nd)
   METIS       METIS built into skfemx                    (SKFEMX_ORDERING=metis)
-  AMD         faer's AMD                                 (SKFEMX_ORDERING=amd, small cases)
+  AMD         skfemx's AMD port                          (SKFEMX_ORDERING=amd, small cases)
   pymetis     METIS NodeND through pymetis, if installed (external reference)
 
 "analyze" = ordering + symbolic analysis; "factor" = numeric Cholesky (best of

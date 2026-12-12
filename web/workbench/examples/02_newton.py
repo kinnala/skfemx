@@ -1,7 +1,7 @@
 # label: Nonlinear · Newton with cache=True
 # -div((1 + u) grad u) = 1 by Newton's method (scikit-fem docs/examples/ex54.py).
 # NonlinearForm is linearised symbolically in Rust; cache=True keeps the
-# sparsity pattern fixed so every solve reuses faer's symbolic factorisation.
+# sparsity pattern fixed so every solve reuses the symbolic factorisation.
 import numpy as np
 from skfemx import *
 from skfemx.helpers import dot, grad
