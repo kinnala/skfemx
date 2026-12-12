@@ -276,24 +276,22 @@ symbolic analysis, factorisation, dense kernels) is skfemx's own Rust code in
   (WebAssembly, compiled with `simd128`), 8x4 AVX2+FMA and a 16x8 AVX-512 kernel
   written with intrinsics, chosen at runtime on x86-64.
 
-Solve times (one-shot: analysis included and the symbolic cache cleared;
-repeated: symbolic analysis reused by both libraries), speedup of skfemx over
-faer 0.24. These numbers were measured while faer was still a dependency
-(it has since been removed) and are kept for reference:
+Solve times in ms (`benchmarks/solvers.py --quick`; one-shot: analysis
+included and the symbolic cache cleared; repeated: analysis reused), against
+SciPy's `spsolve` (SuperLU):
 
-| Problem | dofs | Wasm LU | Wasm Cholesky | native LU | native Cholesky |
-|---|---|---|---|---|---|
-| Stokes P2–P1, triangles | 36 483 | 4.2× (repeated 5.5×) | — | 1.5× (2.4×) | — |
-| Stokes P2–P1, tetrahedra | 8 730 | 3.5× (4.9×) | — | 1.6× (2.2×) | — |
-| Convection–diffusion P2 | 65 025 | 4.7× (6.4×) | — | 1.4× (3.5×) | — |
-| Poisson P2, triangles | 65 025 | 3.9× (6.1×) | 1.3× (2.2×) | 2.2× (2.8×) | 0.9× (1.4×) |
-| Poisson P2, tetrahedra | 2 695 | 2.2× (2.4×) | 1.3× (1.7×) | 1.2× (1.2×) | 0.9× (1.0×) |
-| Elasticity Q1, hexahedra | 10 125 | 2.4× (2.4×) | 2.1× (2.4×) | 1.6× (1.1×) | 1.1× (1.0×) |
+| Problem | dofs | Wasm LU | Wasm Cholesky | Wasm spsolve | native LU | native Cholesky | native spsolve |
+|---|---|---|---|---|---|---|---|
+| Stokes P2–P1, triangles | 9 027 | 80 (repeated 43) | — | 238 | 53 (26) | — | 152 |
+| Stokes P2–P1, tetrahedra | 892 | 7.1 (4.5) | — | 21 | 5.2 (4.0) | — | 14 |
+| Poisson P2, triangles | 16 129 | 52 (36) | 36 (18) | 167 | 37 (23) | 25 (11) | 116 |
+| Poisson P2, tetrahedra | 2 695 | 28 (22) | 17 (10) | 61 | 17 (11) | 10 (4.7) | 40 |
+| Elasticity Q1, hexahedra | 1 029 | 12 (8.6) | 6.9 (4.1) | 27 | 7.1 (5.0) | 4.4 (2.0) | 17 |
 
-Against SciPy's `spsolve` (SuperLU) the LU is 2.1–5.7× faster in Pyodide and
-2–3.6× faster natively. Wasm timings are from Pyodide 314 under Node 22,
-native ones from a 2-core x86-64 VM with AVX-512. Both are single-threaded and
-from a noisy VM, so they vary by about 20%. `tests/test_direct.py` covers random
+The LU is 2–3× faster than `spsolve` both in Pyodide and natively. Wasm
+timings are from Pyodide 314 under Node 22, native ones from a 4-core x86-64 VM
+with AVX-512; the solvers are single-threaded in both. The VM is noisy, so
+timings vary by about 20%. `tests/test_direct.py` covers random
 unsymmetric matrices, zero diagonals (delayed pivots), saddle points with a
 zero block, disconnected and dense-row patterns, and singular/indefinite
 detection.
@@ -346,10 +344,9 @@ CI:
     uploaded as an artifact;
   * on manual dispatch, an optional GitHub Pages deployment (`--no-bundle`).
 
-Wheel sizes: before the self-contained mesh I/O and plotting, after them, and
-after removing faer (own AMD port instead):
+Wheel sizes:
 
-| Wheel | before I/O | with I/O | without faer |
+| Wheel | before mesh I/O and plotting | with them | current |
 |---|---|---|---|
 | Pyodide (`pyemscripten_2026_0_wasm32`) | 375 049 B | 561 915 B | 466 060 B |
 | Linux x86-64 (CPython 3.13) | 1 276 439 B | 1 541 834 B | 942 335 B |
