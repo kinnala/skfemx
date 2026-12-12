@@ -1,0 +1,82 @@
+"""Results must be bitwise identical for any number of threads.
+
+The same assemblies and solves run in subprocesses with RAYON_NUM_THREADS=1
+and with several threads; the SHA-256 of every matrix (CSC arrays), vector
+and solution must agree.
+"""
+import hashlib
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+
+from skfemx import _core
+
+SCRIPT = r'''
+import hashlib, json, sys
+import numpy as np
+import skfemx as fx
+from skfemx import _core
+from skfemx.helpers import ddot, div, dot, grad, sym_grad, trace
+
+def h(*arrays):
+    m = hashlib.sha256()
+    for a in arrays:
+        m.update(np.ascontiguousarray(a).tobytes())
+    return m.hexdigest()
+
+def mat(M):
+    d, i, p = M.csc()
+    return h(d, i, p)
+
+out = {}
+laplace = fx.BilinearForm(lambda u, v, w: dot(grad(u), grad(v)))
+elast = fx.BilinearForm(lambda u, v, w: 2 * ddot(sym_grad(u), sym_grad(v)) + trace(sym_grad(u)) * trace(sym_grad(v)))
+stokes = fx.BilinearForm(lambda u, p, v, q, w: ddot(grad(u), grad(v)) - div(v) * p - div(u) * q - 1e-8 * p * q)
+load = fx.LinearForm(lambda v, w: np.sin(w.x[0]) * v)
+
+x = np.linspace(0, 1, 18)
+cases = [
+    ("tet P2 Poisson", fx.Basis(fx.MeshTet.init_tensor(x, x, x), fx.ElementTetP2()), laplace, "cholesky"),
+    ("hex Q1 elasticity", fx.Basis(fx.MeshHex().refined(4), fx.ElementVector(fx.ElementHex1())), elast, "cholesky"),
+    ("tri P1 Poisson", fx.Basis(fx.MeshTri().refined(6), fx.ElementTriP1()), laplace, "auto"),
+]
+for name, b, form, method in cases:
+    for cache in (False, True):
+        A = form.assemble(b, cache=cache).evaluate()
+        out[f"{name} matrix cache={cache}"] = mat(A)
+    f = load.assemble(b) if b.elem.__class__.__name__ != "ElementVector" else np.ones(b.N)
+    out[f"{name} vector"] = h(np.asarray(f))
+    x = fx.solve(*fx.condense(form.assemble(b), np.asarray(f), D=b.get_dofs()), solver=method)
+    out[f"{name} solution"] = h(np.asarray(x))
+    out[f"{name} topology"] = h(b.mesh.facets, b.mesh.t2f, b.mesh.f2t)
+
+b = fx.Basis(fx.MeshTri().refined(5), fx.ElementVector(fx.ElementTriP2()) * fx.ElementTriP1(), intorder=4)
+A = stokes.assemble(b)
+M = fx.condense(A, np.ones(b.N), D=b.get_dofs().all(["u^1^1", "u^2^1"]))[0].evaluate()
+rhs = np.sin(np.arange(M.shape[0]) + 1.0)
+_core.clear_symbolic_cache()
+out["stokes LU solution"] = h(M.solve(rhs, "lu"))
+out["stokes LU delayed pivots"] = M.lu_delayed()
+print("RESULT " + json.dumps(out))
+'''
+
+
+def run(threads):
+    env = dict(os.environ, RAYON_NUM_THREADS=str(threads))
+    p = subprocess.run([sys.executable, "-c", SCRIPT], env=env, capture_output=True, text=True, timeout=600)
+    assert p.returncode == 0, p.stderr[-3000:]
+    line = [ln for ln in p.stdout.splitlines() if ln.startswith("RESULT ")][0]
+    return json.loads(line[7:])
+
+
+@pytest.mark.skipif(sys.platform == "emscripten", reason="no subprocesses in Pyodide")
+def test_bitwise_identical_for_any_thread_count():
+    ref = run(1)
+    assert ref["stokes LU delayed pivots"] > 0
+    for nt in sorted({2, 3, max(4, os.cpu_count() or 1)}):
+        got = run(nt)
+        diff = [k for k in ref if ref[k] != got[k]]
+        assert not diff, f"{nt} threads differ from 1 thread in: {diff}"

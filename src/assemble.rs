@@ -336,6 +336,132 @@ pub enum Assembled {
     Scalar(f64),
 }
 
+/// Outputs of a form grouped by (test component, trial component): each group
+/// is a small dense coefficient matrix C[d][e](q) over derivative indices
+/// d, e (0 = value, 1.. = partial derivatives).
+struct Group {
+    vc: usize,
+    uc: usize,
+    /// derivative range of the test function: dlo .. dlo + nd
+    dlo: usize,
+    nd: usize,
+    /// (test derivative d, trial derivative e, output index)
+    entries: Vec<(usize, usize, usize)>,
+    /// local index of each scalar basis function of the test (trial) component
+    vj: Vec<usize>,
+    uj: Vec<usize>,
+    /// first column of this group in its block's H matrix
+    off: usize,
+}
+
+/// Groups sharing a test component: one product Tv * [H_g1 | H_g2 | ...].
+struct Block {
+    vc: usize,
+    dlo: usize,
+    nd: usize,
+    groups: std::ops::Range<usize>,
+    /// total number of columns (trial functions over all groups)
+    ncols: usize,
+}
+
+struct Groups {
+    list: Vec<Group>,
+    blocks: Vec<Block>,
+    vused: Vec<bool>,
+    uused: Vec<bool>,
+}
+
+fn build_groups(form: &CompiledForm, uelem: &Element, velem: &Element) -> Result<Groups, String> {
+    let locals = |elem: &Element, c: usize, k: usize| -> Result<Vec<usize>, String> {
+        let ns = elem.comps[c].scalar.nbfun();
+        let mut j = vec![NONE; ns];
+        for (i, ld) in elem.local.iter().enumerate() {
+            if ld.comp == c && ld.k == k {
+                j[ld.s] = i;
+            }
+        }
+        if j.contains(&NONE) {
+            return Err("internal error: incomplete local dofs of a component".into());
+        }
+        Ok(j)
+    };
+    let arg = |t: &Option<Term>| match *t {
+        Some(Term::Arg { c, k, d, .. }) => Some((c as usize, k as usize, d as usize)),
+        _ => None,
+    };
+    let mut keys: Vec<(usize, usize, usize, usize)> = vec![];
+    let mut list: Vec<Group> = vec![];
+    for (oi, o) in form.outputs.iter().enumerate() {
+        let Some((vc, vk, d)) = arg(&o.test) else { continue };
+        let (uc, uk, e) = arg(&o.trial).unwrap_or((NONE, NONE, 0));
+        let key = (vc, vk, uc, uk);
+        let gi = match keys.iter().position(|x| *x == key) {
+            Some(i) => i,
+            None => {
+                keys.push(key);
+                list.push(Group {
+                    vc,
+                    uc,
+                    dlo: d,
+                    nd: 0,
+                    entries: vec![],
+                    vj: locals(velem, vc, vk)?,
+                    uj: if uc == NONE { vec![] } else { locals(uelem, uc, uk)? },
+                    off: 0,
+                });
+                list.len() - 1
+            }
+        };
+        list[gi].entries.push((d, e, oi));
+    }
+    for g in &mut list {
+        let lo = g.entries.iter().map(|x| x.0).min().unwrap();
+        let hi = g.entries.iter().map(|x| x.0).max().unwrap();
+        g.dlo = lo;
+        g.nd = hi - lo + 1;
+    }
+    // blocks: groups of the same test (component, vector index), stably sorted
+    // so that each block is contiguous; the derivative range is their union
+    let mut order: Vec<usize> = (0..list.len()).collect();
+    order.sort_by_key(|&i| (keys[i].0, keys[i].1));
+    let mut sorted: Vec<Group> = Vec::with_capacity(list.len());
+    let mut skeys = vec![];
+    for &i in &order {
+        skeys.push((keys[i].0, keys[i].1));
+    }
+    let mut taken: Vec<Option<Group>> = list.into_iter().map(Some).collect();
+    for &i in &order {
+        sorted.push(taken[i].take().unwrap());
+    }
+    let mut list = sorted;
+    let mut blocks: Vec<Block> = vec![];
+    let mut i = 0;
+    while i < list.len() {
+        let mut j = i;
+        while j < list.len() && skeys[j] == skeys[i] {
+            j += 1;
+        }
+        let lo = list[i..j].iter().map(|g| g.dlo).min().unwrap();
+        let hi = list[i..j].iter().map(|g| g.dlo + g.nd).max().unwrap();
+        let mut off = 0;
+        for g in &mut list[i..j] {
+            g.off = off;
+            off += g.uj.len().max(1);
+        }
+        blocks.push(Block { vc: list[i].vc, dlo: lo, nd: hi - lo, groups: i..j, ncols: off });
+        i = j;
+    }
+    let mut vused = vec![false; velem.comps.len()];
+    let mut uused = vec![false; uelem.comps.len()];
+    for g in &list {
+        vused[g.vc] = true;
+        if g.uc != NONE {
+            uused[g.uc] = true;
+        }
+    }
+    Ok(Groups { list, blocks, vused, uused })
+}
+
 pub fn assemble(
     form: &CompiledForm,
     ubasis: &Basis,
@@ -384,21 +510,9 @@ pub fn assemble(
         .collect();
     let prep = Prepared { basis: vbasis, gtabs: geom_tables(vbasis) };
 
-    // which local functions each output touches: (local index, scalar index)
-    let sel = |elem: &Element, t: &Option<Term>| -> Vec<(usize, usize)> {
-        match t {
-            Some(Term::Arg { c, k, .. }) => elem
-                .local
-                .iter()
-                .enumerate()
-                .filter(|(_, ld)| ld.comp == *c as usize && ld.k == *k as usize)
-                .map(|(j, ld)| (j, ld.s))
-                .collect(),
-            _ => vec![],
-        }
-    };
-    let usel: Vec<Vec<(usize, usize)>> = form.outputs.iter().map(|o| sel(&ubasis.elem, &o.trial)).collect();
-    let vsel: Vec<Vec<(usize, usize)>> = form.outputs.iter().map(|o| sel(&vbasis.elem, &o.test)).collect();
+    let groups = build_groups(form, &ubasis.elem, &vbasis.elem)?;
+    let dim = vbasis.mesh.dim;
+    let nd_all = dim + 1;
 
     let nitems = vbasis.items.len();
     let chunks: Vec<(usize, usize)> = (0..nitems).step_by(CHUNK).map(|s| (s, (s + CHUNK).min(nitems))).collect();
@@ -455,19 +569,41 @@ pub fn assemble(
             Term::Arg { .. } => unreachable!("arguments never appear in coefficient tapes"),
         });
         let reg = |o: &crate::form::Output| &regs[o.reg as usize * len..(o.reg as usize + 1) * len];
-        // value of a basis function at (r, q)
-        let phi = |elem: &Element, rt: &[RefTab], gr: &Vec<Vec<[f64; 3]>>, t: &Term, it: usize, r: usize, q: usize, s: usize| -> f64 {
-            if let Term::Arg { c, d, .. } = *t {
-                let ns = elem.comps[c as usize].scalar.nbfun();
-                if d == 0 {
-                    rt[vbasis.table(it)].vals[c as usize][q * ns + s]
-                } else {
-                    gr[c as usize][(r * nq + q) * ns + s][d as usize - 1]
+        // per scalar component: test data tv[c][(s * nd_all + d) * nq + q] and
+        // trial data tu[c][(d * nq + q) * ns + s], d = 0 value, 1.. derivatives
+        let tab_test = |elem: &Element, rt: &[RefTab], gr: &Vec<Vec<[f64; 3]>>, it: usize, r: usize, c: usize, out: &mut Vec<f64>| {
+            let ns = elem.comps[c].scalar.nbfun();
+            out.resize(ns * nd_all * nq, 0.0);
+            let rv = &rt[vbasis.table(it)].vals[c];
+            let g = &gr[c][r * nq * ns..(r + 1) * nq * ns];
+            for s in 0..ns {
+                let o = &mut out[s * nd_all * nq..(s + 1) * nd_all * nq];
+                for q in 0..nq {
+                    o[q] = rv[q * ns + s];
                 }
-            } else {
-                0.0
+                for d in 1..nd_all {
+                    for q in 0..nq {
+                        o[d * nq + q] = g[q * ns + s][d - 1];
+                    }
+                }
             }
         };
+        let tab_trial = |elem: &Element, rt: &[RefTab], gr: &Vec<Vec<[f64; 3]>>, it: usize, r: usize, c: usize, out: &mut Vec<f64>| {
+            let ns = elem.comps[c].scalar.nbfun();
+            out.resize(nd_all * nq * ns, 0.0);
+            let rv = &rt[vbasis.table(it)].vals[c];
+            out[..nq * ns].copy_from_slice(&rv[..nq * ns]);
+            let g = &gr[c][r * nq * ns..(r + 1) * nq * ns];
+            for d in 1..nd_all {
+                let o = &mut out[d * nq * ns..(d + 1) * nq * ns];
+                for (oi, gi) in o.iter_mut().zip(g) {
+                    *oi = gi[d - 1];
+                }
+            }
+        };
+        let mut tv: Vec<Vec<f64>> = vec![vec![]; vbasis.elem.comps.len()];
+        let mut tu: Vec<Vec<f64>> = vec![vec![]; ubasis.elem.comps.len()];
+        let w_of = |r: usize| &geom.w[r * nq..(r + 1) * nq];
         match form.kind {
             FormKind::Bilinear => {
                 let (nu, nv) = (ubasis.elem.nbfun(), vbasis.elem.nbfun());
@@ -475,59 +611,56 @@ pub fn assemble(
                 let mut cols = Vec::with_capacity(items.len() * nu * nv);
                 let mut vals = Vec::with_capacity(items.len() * nu * nv);
                 let mut k = vec![0.0; nv * nu];
-                let mut wa = vec![0.0; nq];
-                let mut wav = vec![0.0; nq];
-                let mut uval = vec![0.0; nq];
-                let mut tv: Vec<f64> = vec![];
-                let mut uvv: Vec<f64> = vec![];
-                let _ = (&mut wav, &mut uval);
+                let mut h: Vec<f64> = vec![];
+                let mut kg: Vec<f64> = vec![];
                 for (r, &it) in items.iter().enumerate() {
+                    for c in 0..tv.len() {
+                        if groups.vused[c] {
+                            tab_test(&vbasis.elem, &vrt, vg, it, r, c, &mut tv[c]);
+                        }
+                    }
+                    for c in 0..tu.len() {
+                        if groups.uused[c] {
+                            tab_trial(&ubasis.elem, &urt, &ug, it, r, c, &mut tu[c]);
+                        }
+                    }
+                    let w = w_of(r);
                     k.fill(0.0);
-                    for (oi, o) in form.outputs.iter().enumerate() {
-                        let a = reg(o);
-                        for q in 0..nq {
-                            wa[q] = geom.w[r * nq + q] * a[r * nq + q];
-                        }
-                        let (ta, tb) = (o.trial.as_ref().unwrap(), o.test.as_ref().unwrap());
-                        // tabulate test (weighted) and trial values once per item
-                        let (vs, us) = (&vsel[oi], &usel[oi]);
-                        let cd = |t: &Term| match *t {
-                            Term::Arg { c, d, .. } => (c as usize, d as usize),
-                            _ => unreachable!(),
-                        };
-                        let ((vc, vd), (uc, ud)) = (cd(tb), cd(ta));
-                        let ti = vbasis.table(it);
-                        let vns = vbasis.elem.comps[vc].scalar.nbfun();
-                        let uns = ubasis.elem.comps[uc].scalar.nbfun();
-                        tv.clear();
-                        for &(_, si) in vs {
-                            if vd == 0 {
-                                let rv = &vrt[ti].vals[vc];
-                                tv.extend((0..nq).map(|q| wa[q] * rv[q * vns + si]));
-                            } else {
-                                let gr = &vg[vc];
-                                tv.extend((0..nq).map(|q| wa[q] * gr[(r * nq + q) * vns + si][vd - 1]));
-                            }
-                        }
-                        uvv.clear();
-                        for &(_, sj) in us {
-                            if ud == 0 {
-                                let rv = &urt[ti].vals[uc];
-                                uvv.extend((0..nq).map(|q| rv[q * uns + sj]));
-                            } else {
-                                let gr = &ug[uc];
-                                uvv.extend((0..nq).map(|q| gr[(r * nq + q) * uns + sj][ud - 1]));
-                            }
-                        }
-                        for (ii, &(i, _)) in vs.iter().enumerate() {
-                            let ti = &tv[ii * nq..(ii + 1) * nq];
-                            for (jj, &(j, _)) in us.iter().enumerate() {
-                                let uj = &uvv[jj * nq..(jj + 1) * nq];
-                                let mut acc = 0.0;
+                    for blk in &groups.blocks {
+                        let kl = blk.nd * nq;
+                        let ncols = blk.ncols;
+                        // H[(d - dlo, q)][off_g + s] = sum_e w(q) a_de(q) dpsi_s/de(q)
+                        h.clear();
+                        h.resize(kl * ncols, 0.0);
+                        for g in &groups.list[blk.groups.clone()] {
+                            let nus = g.uj.len();
+                            let tuc = &tu[g.uc];
+                            for &(d, e, oi) in &g.entries {
+                                let a = &reg(&form.outputs[oi])[r * nq..(r + 1) * nq];
                                 for q in 0..nq {
-                                    acc += ti[q] * uj[q];
+                                    let cw = w[q] * a[q];
+                                    let row0 = ((d - blk.dlo) * nq + q) * ncols + g.off;
+                                    let row = &mut h[row0..row0 + nus];
+                                    let src = &tuc[(e * nq + q) * nus..(e * nq + q + 1) * nus];
+                                    for (hs, us) in row.iter_mut().zip(src) {
+                                        *hs += cw * us;
+                                    }
                                 }
-                                k[i * nu + j] += acc;
+                            }
+                        }
+                        // Kb = Tv[:, dlo.., :] H: (nvs x kl) (kl x ncols)
+                        let nvs = groups.list[blk.groups.start].vj.len();
+                        kg.clear();
+                        kg.resize(nvs * ncols, 0.0);
+                        let tvc = &tv[blk.vc];
+                        crate::direct::kernels::gemm_small(nvs, ncols, kl, &tvc[blk.dlo * nq..], nd_all * nq, &h, &mut kg);
+                        for g in &groups.list[blk.groups.clone()] {
+                            for (sv, &i) in g.vj.iter().enumerate() {
+                                let ki = &mut k[i * nu..(i + 1) * nu];
+                                let kr = &kg[sv * ncols + g.off..sv * ncols + g.off + g.uj.len()];
+                                for (su, &j) in g.uj.iter().enumerate() {
+                                    ki[j] += kr[su];
+                                }
                             }
                         }
                     }
@@ -551,15 +684,31 @@ pub fn assemble(
                 let nv = vbasis.elem.nbfun();
                 let mut out = vec![];
                 let mut b = vec![0.0; nv];
+                let mut cv: Vec<f64> = vec![];
                 for (r, &it) in items.iter().enumerate() {
+                    for c in 0..tv.len() {
+                        if groups.vused[c] {
+                            tab_test(&vbasis.elem, &vrt, vg, it, r, c, &mut tv[c]);
+                        }
+                    }
+                    let w = w_of(r);
                     b.fill(0.0);
-                    for (oi, o) in form.outputs.iter().enumerate() {
-                        let a = reg(o);
-                        let tb = o.test.as_ref().unwrap();
-                        for &(i, si) in &vsel[oi] {
-                            let mut acc = 0.0;
+                    for g in &groups.list {
+                        let kl = g.nd * nq;
+                        cv.clear();
+                        cv.resize(kl, 0.0);
+                        for &(d, _, oi) in &g.entries {
+                            let a = &reg(&form.outputs[oi])[r * nq..(r + 1) * nq];
                             for q in 0..nq {
-                                acc += geom.w[r * nq + q] * a[r * nq + q] * phi(&vbasis.elem, &vrt, vg, tb, it, r, q, si);
+                                cv[(d - g.dlo) * nq + q] += w[q] * a[q];
+                            }
+                        }
+                        let tvc = &tv[g.vc];
+                        for (sv, &i) in g.vj.iter().enumerate() {
+                            let arow = &tvc[(sv * nd_all + g.dlo) * nq..(sv * nd_all + g.dlo) * nq + kl];
+                            let mut acc = 0.0;
+                            for (x, y) in arow.iter().zip(&cv) {
+                                acc += x * y;
                             }
                             b[i] += acc;
                         }

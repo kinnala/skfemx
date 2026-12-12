@@ -303,3 +303,114 @@ pub unsafe fn gemm_sub(
     #[allow(unreachable_code)]
     gemm_impl::<Portable<4, 4, false>>(m, n, k, a, lda, b, brs, bcs, c, ldc, lower, &mut w.apack, &mut w.bpack)
 }
+
+/// out (m x n, row-major) = A (m x k, row stride `lda`) * B (k x n,
+/// row-major), for the small dense products of element-matrix assembly.
+///
+/// Every entry is summed over k in increasing order starting from zero,
+/// whatever the blocking or instruction set, and no fused multiply-add is
+/// used, so the result is the same on every target (x86-64 with or without
+/// AVX2, aarch64, WebAssembly).
+pub fn gemm_small(m: usize, n: usize, k: usize, a: &[f64], lda: usize, b: &[f64], out: &mut [f64]) {
+    assert!(out.len() >= m * n && b.len() >= k * n && (m == 0 || a.len() >= (m - 1) * lda + k));
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            return unsafe { gemm_small_avx2(m, n, k, a.as_ptr(), lda, b.as_ptr(), out.as_mut_ptr()) };
+        }
+    }
+    unsafe { gemm_small_impl(m, n, k, a.as_ptr(), lda, b.as_ptr(), out.as_mut_ptr()) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn gemm_small_avx2(m: usize, n: usize, k: usize, a: *const f64, lda: usize, b: *const f64, out: *mut f64) {
+    gemm_small_impl(m, n, k, a, lda, b, out)
+}
+
+#[inline(always)]
+unsafe fn small_tile<const MR: usize, const NR: usize>(k: usize, a: *const f64, lda: usize, b: *const f64, ldb: usize, out: *mut f64) {
+    let mut acc = [[0.0f64; NR]; MR];
+    for p in 0..k {
+        let bp = b.add(p * ldb);
+        let mut bv = [0.0f64; NR];
+        for jj in 0..NR {
+            bv[jj] = *bp.add(jj);
+        }
+        for ii in 0..MR {
+            let av = *a.add(ii * lda + p);
+            for jj in 0..NR {
+                acc[ii][jj] += av * bv[jj];
+            }
+        }
+    }
+    for ii in 0..MR {
+        for jj in 0..NR {
+            *out.add(ii * ldb + jj) = acc[ii][jj];
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn small_rows<const MR: usize>(n: usize, k: usize, a: *const f64, lda: usize, b: *const f64, out: *mut f64) {
+    let mut j = 0;
+    while j + 8 <= n {
+        small_tile::<MR, 8>(k, a, lda, b.add(j), n, out.add(j));
+        j += 8;
+    }
+    if j + 4 <= n {
+        small_tile::<MR, 4>(k, a, lda, b.add(j), n, out.add(j));
+        j += 4;
+    }
+    if j + 2 <= n {
+        small_tile::<MR, 2>(k, a, lda, b.add(j), n, out.add(j));
+        j += 2;
+    }
+    if j < n {
+        small_tile::<MR, 1>(k, a, lda, b.add(j), n, out.add(j));
+    }
+}
+
+#[inline(always)]
+unsafe fn gemm_small_impl(m: usize, n: usize, k: usize, a: *const f64, lda: usize, b: *const f64, out: *mut f64) {
+    let mut i = 0;
+    while i + 4 <= m {
+        small_rows::<4>(n, k, a.add(i * lda), lda, b, out.add(i * n));
+        i += 4;
+    }
+    match m - i {
+        3 => small_rows::<3>(n, k, a.add(i * lda), lda, b, out.add(i * n)),
+        2 => small_rows::<2>(n, k, a.add(i * lda), lda, b, out.add(i * n)),
+        1 => small_rows::<1>(n, k, a.add(i * lda), lda, b, out.add(i * n)),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// gemm_small sums every entry over k in order, like the naive triple
+    /// loop, so the results agree bitwise for every shape (tile remainders).
+    #[test]
+    fn gemm_small_matches_naive_bitwise() {
+        for m in 1..11 {
+            for n in 1..19 {
+                for &k in &[1usize, 3, 11, 33] {
+                    let lda = k + 3;
+                    let a: Vec<f64> = (0..m * lda).map(|i| ((i * 7 + 3) as f64).sin()).collect();
+                    let b: Vec<f64> = (0..k * n).map(|i| ((i * 5 + 1) as f64).cos()).collect();
+                    let mut o = vec![f64::NAN; m * n];
+                    super::gemm_small(m, n, k, &a, lda, &b, &mut o);
+                    for i in 0..m {
+                        for j in 0..n {
+                            let mut acc = 0.0;
+                            for p in 0..k {
+                                acc += a[i * lda + p] * b[p * n + j];
+                            }
+                            assert_eq!(o[i * n + j].to_bits(), acc.to_bits(), "{m}x{n}x{k} ({i},{j})");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
