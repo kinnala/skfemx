@@ -45,7 +45,7 @@ same numbers (see `tests/test_vs_skfem.py`).
 | Elements | `ElementTriP1/P2`, `ElementQuad1/2`, `ElementTetP1/P2`, `ElementHex1/2` |
 | Vector/mixed | `ElementVector(e)`, `ElementComposite(e1, e2, ...)` and `e1 * e2` |
 | Bases | `Basis`/`CellBasis`, `FacetBasis` (boundary or any facet set; `w.n`), `intorder=` |
-| Nonlinear | `NonlinearForm` (as in scikit-fem master's `skfem.autodiff`): residual `form(u, v, w)` or energy `form(u, w)` with `hessian=True`; `assemble(basis, x=..., cache=True)` returns the lazy pair `(J, -F)` |
+| Nonlinear | `NonlinearForm`, imported from `skfemx` and used with the ordinary `skfemx.helpers` (scikit-fem master has it in `skfem.autodiff`): residual `form(u, v, w)` or energy `form(u, w)` with `hessian=True`; `assemble(basis, x=..., cache=True)` returns the lazy pair `(J, -F)` |
 | Forms | `BilinearForm`, `LinearForm`, `Functional`; composite signatures `a(u, p, v, q, w)`; two-basis assembly `asm(form, ubasis, vbasis)` |
 | `w` | `w.x`, `w.n`, `w.h`, constants, dof vectors / `basis.interpolate(x)` as fields (`w['u']`, `w.u`, `grad(w['u'])`) |
 | Helpers | `grad, d, div, curl, sym_grad, dot, ddot, mul, prod, trace, transpose, eye, identity, det, inv, cross, mag`; numpy ufuncs (`np.sin`, `np.exp`, `np.sqrt`, …) inside forms |

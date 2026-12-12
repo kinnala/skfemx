@@ -6,8 +6,8 @@ calling ``asm``/``condense`` only records what to do. The work happens in Rust
 is explicitly requested.
 """
 
-from . import _core, helpers, autodiff
-from .basis import Basis, BoundaryFacetBasis, CellBasis, DofsView, FacetBasis, InteriorBasis
+from . import _core, helpers
+from .basis import Basis, CellBasis, DofsView, FacetBasis
 from .element import (
     Element, ElementComposite, ElementHex1, ElementHex2, ElementQuad1, ElementQuad2,
     ElementTetP1, ElementTetP2, ElementTriP1, ElementTriP2, ElementVector,
@@ -22,7 +22,7 @@ __all__ = [
     "Mesh", "MeshTri", "MeshTri1", "MeshQuad", "MeshQuad1", "MeshTet", "MeshTet1", "MeshHex", "MeshHex1",
     "Element", "ElementTriP1", "ElementTriP2", "ElementQuad1", "ElementQuad2", "ElementTetP1",
     "ElementTetP2", "ElementHex1", "ElementHex2", "ElementVector", "ElementComposite",
-    "Basis", "CellBasis", "InteriorBasis", "FacetBasis", "BoundaryFacetBasis", "DofsView",
+    "Basis", "CellBasis", "FacetBasis", "DofsView",
     "BilinearForm", "LinearForm", "Functional", "NonlinearForm",
     "asm", "bmat", "concatenate", "condense", "enforce", "evaluate", "solve", "helpers",
 ]

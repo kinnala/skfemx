@@ -14,14 +14,23 @@ except ImportError:
     skfem = None
 
 
+def _autodiff(lib):
+    """(helpers, NonlinearForm): skfem.autodiff in scikit-fem master; in
+    skfemx NonlinearForm is in the top-level namespace and works with the
+    ordinary skfemx.helpers."""
+    if lib.__name__ == "skfem":
+        return importlib.import_module("skfem.autodiff.helpers"), importlib.import_module("skfem.autodiff").NonlinearForm
+    return lib.helpers, lib.NonlinearForm
+
+
 def newton_ex54(lib, cache=False):
     """docs/examples/ex54.py (serial)."""
-    H = importlib.import_module(lib.__name__ + ".autodiff.helpers")
+    H, NF = _autodiff(lib)
     m = lib.MeshHex.init_tensor(np.linspace(0, 5, 20), np.linspace(0, 1, 6), np.linspace(0, 1, 6))
     m = m.refined().with_defaults()
     basis = lib.Basis(m, lib.ElementHex1())
 
-    @importlib.import_module(lib.__name__ + ".autodiff").NonlinearForm
+    @NF
     def nonlinf(u, v, _):
         return H.dot((u + 1) * H.grad(u), H.grad(v)) - 1.0 * v
 
@@ -39,8 +48,7 @@ def newton_ex54(lib, cache=False):
 
 def minimal_surface(lib):
     """docs/examples/ex45.py: energy form, hessian=True."""
-    H = importlib.import_module(lib.__name__ + ".autodiff.helpers")
-    NF = importlib.import_module(lib.__name__ + ".autodiff").NonlinearForm
+    H, NF = _autodiff(lib)
     m = lib.MeshTri().refined(5)
 
     @NF(hessian=True)
@@ -60,8 +68,7 @@ def minimal_surface(lib):
 
 def hyperelastic(lib, cache=False):
     """St. Venant-Kirchhoff energy from docs/examples/ex51.py, vector Q1."""
-    H = importlib.import_module(lib.__name__ + ".autodiff.helpers")
-    NF = importlib.import_module(lib.__name__ + ".autodiff").NonlinearForm
+    H, NF = _autodiff(lib)
     m = lib.MeshQuad.init_tensor(np.linspace(0, 5, 31), np.linspace(0, 0.5, 6)).with_defaults()
     basis = lib.Basis(m, lib.ElementVector(lib.ElementQuad1()))
 
@@ -138,8 +145,8 @@ def test_composite_residual_form():
     """Navier-Stokes-like residual with ElementComposite, checked against a
     finite-difference Jacobian."""
     from skfemx import Basis, ElementTriP1, ElementTriP2, ElementVector, MeshTri
-    from skfemx.autodiff import NonlinearForm
-    from skfemx.autodiff.helpers import ddot, div, dot, grad, mul
+    from skfemx import NonlinearForm
+    from skfemx.helpers import ddot, div, dot, grad, mul
 
     b = Basis(MeshTri().refined(2), ElementVector(ElementTriP2()) * ElementTriP1(), intorder=6)
 
@@ -159,8 +166,8 @@ def test_composite_residual_form():
 
 def test_lazy_and_copies_x():
     from skfemx import Basis, ElementTriP1, MeshTri
-    from skfemx.autodiff import NonlinearForm
-    from skfemx.autodiff.helpers import dot, grad
+    from skfemx import NonlinearForm
+    from skfemx.helpers import dot, grad
     b = Basis(MeshTri().refined(2), ElementTriP1())
     nf = NonlinearForm(lambda u, v, w: (1 + u ** 2) * dot(grad(u), grad(v)) - v)
     x = np.ones(b.N)
@@ -173,7 +180,7 @@ def test_lazy_and_copies_x():
 
 def test_errors():
     from skfemx import Basis, ElementTriP1, MeshTri
-    from skfemx.autodiff import NonlinearForm
+    from skfemx import NonlinearForm
     b = Basis(MeshTri(), ElementTriP1())
     with pytest.raises(ValueError, match="linear in the test"):
         np.asarray(NonlinearForm(lambda u, v, w: u * v * v).assemble(b)[1])

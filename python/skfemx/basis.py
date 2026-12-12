@@ -155,7 +155,6 @@ class CellBasis(AbstractBasis):
 
 
 Basis = CellBasis
-InteriorBasis = CellBasis
 
 
 class FacetBasis(AbstractBasis):
@@ -168,8 +167,6 @@ class FacetBasis(AbstractBasis):
     def _like(b, elem):
         return FacetBasis(b.mesh, elem, intorder=b._intorder, facets=b._facets_spec)
 
-
-BoundaryFacetBasis = FacetBasis
 
 
 class FieldSpec:

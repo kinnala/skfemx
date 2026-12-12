@@ -4,8 +4,7 @@
 # sparsity pattern fixed so every solve reuses faer's symbolic factorisation.
 import numpy as np
 from skfemx import *
-from skfemx.autodiff import NonlinearForm
-from skfemx.autodiff.helpers import dot, grad
+from skfemx.helpers import dot, grad
 from skfemx._core import solver_stats, clear_symbolic_cache
 
 clear_symbolic_cache()   # reset the counters printed below

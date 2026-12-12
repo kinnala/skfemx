@@ -240,3 +240,11 @@ def test_condense_x_without_load():
     u = X.solve(*X.condense(A, x=x, D=basis.get_dofs()))
     assert np.allclose(u[left], 1.0)
     assert np.all(u >= -1e-12) and np.all(u <= 1 + 1e-12)
+
+
+def test_no_legacy_names():
+    import importlib
+    assert not hasattr(skfemx, "InteriorBasis") and not hasattr(skfemx, "BoundaryFacetBasis")
+    with pytest.raises(ImportError):
+        importlib.import_module("skfemx.autodiff")
+    assert skfemx.NonlinearForm is skfemx.forms.NonlinearForm
