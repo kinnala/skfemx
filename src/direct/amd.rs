@@ -813,7 +813,7 @@ mod tests {
         (0..m).map(|_| (next(), next())).collect()
     }
 
-    /// named test graphs shared with the comparison against faer
+    /// named test graphs
     pub fn cases() -> Vec<(String, usize, Vec<(usize, usize)>)> {
         let mut v: Vec<(String, usize, Vec<(usize, usize)>)> = vec![];
         v.push(("n=0".into(), 0, vec![]));
@@ -908,5 +908,3 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-pub(crate) use tests::{adjacency, cases, is_perm};

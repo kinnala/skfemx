@@ -23,15 +23,8 @@ pyo3 = { version = "0.30", features = ["extension-module"] }
 numpy = "0.30"
 # zlib for compressed VTK XML files (pure Rust, builds for WebAssembly)
 miniz_oxide = "0.8"
-faer = { version = "0.24", default-features = false, features = ["std", "linalg", "sparse", "sparse-linalg"] }
 num-dual = { version = "0.16.0", optional = true }
 nalgebra = { version = "0.35", optional = true }
-
-# WebAssembly: gemm (faer's dense kernels) keeps its simd128 kernels disabled
-# unless this feature is set, even when the simd128 target feature is on
-# (found in adtzlr/felupe-faer)
-[target.'cfg(target_family = "wasm")'.dependencies]
-gemm-common = { version = "0.19", default-features = false, features = ["wasm-simd128-enable"] }
 
 [target.'cfg(not(target_os = "emscripten"))'.dependencies]
 rayon = { version = "1", optional = true }

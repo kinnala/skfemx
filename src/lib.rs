@@ -476,15 +476,9 @@ impl PySparse {
     }
     /// AMD fill-reducing order (perm[new] = old) of the pattern of A + A^T, as
     /// used by the Cholesky and LU factorisations.
-    #[pyo3(signature = (implementation="skfemx"))]
-    fn amd_order(&self, py: Python<'_>, implementation: &str) -> PyResult<Vec<usize>> {
-        let faer = match implementation {
-            "skfemx" => false,
-            "faer" => true,
-            m => return Err(err(format!("unknown AMD implementation '{m}'"))),
-        };
+    fn amd_order(&self, py: Python<'_>) -> Vec<usize> {
         let c = Arc::clone(&self.inner);
-        Ok(py.detach(move || direct::symbolic::amd_of_csc(c.nrows, &c.colptr, &c.rowidx, faer)))
+        py.detach(move || direct::symbolic::amd_of_csc(c.nrows, &c.colptr, &c.rowidx))
     }
     /// benchmark Cholesky with skfemx's own order or a user order:
     /// (ordering, nnz(L), flops, nsuper, t_analyze, t_factor, t_solve, rel. residual)

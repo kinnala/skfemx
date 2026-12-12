@@ -3,10 +3,6 @@
 //! flops), elimination tree, column counts, relaxed supernodes and the row
 //! structure of every supernode (its frontal matrix index set).
 
-use faer::dyn_stack::{MemBuffer, MemStack};
-use faer::sparse::linalg::amd;
-use faer::sparse::SymbolicSparseColMatRef;
-
 pub const NONE: usize = usize::MAX;
 
 /// Symmetric adjacency structure (no self loops) of A + A^T.
@@ -159,29 +155,9 @@ fn amd_order(g: &Graph) -> Vec<usize> {
     super::amd::amd_order(g.n, &g.xadj, &g.adj)
 }
 
-/// AMD ordering of the pattern of A + A^T, by skfemx's port or (temporarily,
-/// for comparisons) by faer.
-pub fn amd_of_csc(n: usize, colptr: &[usize], rowidx: &[usize], faer: bool) -> Vec<usize> {
-    let g = Graph::from_csc(n, colptr, rowidx);
-    if faer {
-        faer_amd_order(&g).expect("faer AMD failed")
-    } else {
-        amd_order(&g)
-    }
-}
-
-/// faer's AMD (reference for the port; removed together with faer)
-pub fn faer_amd_order(g: &Graph) -> Option<Vec<usize>> {
-    let n = g.n;
-    if n == 0 {
-        return Some(vec![]);
-    }
-    let mut perm = vec![0usize; n];
-    let mut perm_inv = vec![0usize; n];
-    let a = SymbolicSparseColMatRef::new_checked(n, n, &g.xadj, None, &g.adj);
-    let mut buf = MemBuffer::try_new(amd::order_scratch::<usize>(n, g.adj.len())).ok()?;
-    amd::order(&mut perm, &mut perm_inv, a, amd::Control::default(), MemStack::new(&mut buf)).ok()?;
-    Some(perm)
+/// AMD ordering of the pattern of A + A^T.
+pub fn amd_of_csc(n: usize, colptr: &[usize], rowidx: &[usize]) -> Vec<usize> {
+    amd_order(&Graph::from_csc(n, colptr, rowidx))
 }
 
 /// Merge indistinguishable vertices (identical closed neighbourhoods), e.g.
