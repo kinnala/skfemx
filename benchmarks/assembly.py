@@ -1,9 +1,10 @@
 """Bilinear-form assembly: skfemx vs scikit-fem (cforms when available).
 
-For every case it reports skfemx's element loop (local matrices; printed by
-the Rust core under SKFEMX_PROFILE=1) and total assembly time, one-shot and
-with ``cache=True`` (cached sparsity pattern), with 1 thread and with all
-threads. The reference is scikit-fem master's
+For every case it reports the time spent in skfemx's Rust core (element loop
+plus scatter into CSC, best run, printed under SKFEMX_PROFILE=1; with a
+cached pattern this is all of the work) and the total assembly time seen
+from Python, one-shot and with ``cache=True`` (cached sparsity pattern and
+entry positions), with 1 thread and with all threads. The reference is scikit-fem master's
 ``skfem.experimental.cforms.CBilinearForm(cache_sparsity=True)`` when
 scikit-fem master and a C compiler are present, plain scikit-fem
 ``BilinearForm`` otherwise (skipped for the expensive cases).
@@ -131,7 +132,7 @@ def run(case, reps, lib, nt):
     if p.returncode or not line:
         return {"error": p.stderr[-1500:]}
     r = json.loads(line[0][7:])
-    loops = [float(x) for x in re.findall(r"element loop: ([0-9.]+) ms", p.stderr)]
+    loops = [float(x) for x in re.findall(r"(?:core assembly|element loop): ([0-9.]+) ms", p.stderr)]
     if loops:
         r["element_loop"] = min(loops) / 1e3
     return r
@@ -153,7 +154,7 @@ def main():
     cases = [int(s) for s in a.cases.split(",")] if a.cases else list(range(len(CASES)))
     import platform
     print(f"# bilinear assembly (ms) | {platform.system()} {platform.machine()} | {ncpu} logical CPUs")
-    print(f"{'case':42s} {'thr':>3s} | {'elem loop':>9s} {'one-shot':>9s} {'cached':>9s} | {'reference':>10s} {'ref ms':>9s}")
+    print(f"{'case':42s} {'thr':>3s} | {'core':>9s} {'one-shot':>9s} {'cached':>9s} | {'reference':>10s} {'ref ms':>9s}")
     results = []
     for c in cases:
         for nt in threads:

@@ -4,12 +4,11 @@ use crate::element::Element;
 use crate::form::{CompiledForm, FormKind, Term};
 use crate::mesh::{det3, Dofs, Mesh, NONE};
 use crate::quadrature::{cell_rule, facet_rule};
-use crate::sparse::Pattern;
+use crate::partition::{Partition, Plan, SyncPtr};
+use crate::sparse::Csc;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
-#[cfg(all(feature = "parallel", not(target_os = "emscripten")))]
-use rayon::prelude::*;
 
 const CHUNK: usize = 128;
 
@@ -33,9 +32,11 @@ pub struct Basis {
     pub items: Vec<(usize, usize)>,
     pub facets: Option<Vec<usize>>,
     pub tables: Vec<QTable>,
-    /// sparsity patterns of matrices assembled with `cache=True`, keyed by
-    /// the address of the test basis
-    pub patterns: Mutex<HashMap<usize, Arc<Pattern>>>,
+    /// sparsity patterns (with entry positions) of matrices assembled with
+    /// `cache=True`, keyed by the address of the test basis
+    pub patterns: Mutex<HashMap<usize, Arc<Plan>>>,
+    /// assembly blocks of the items (built on first use)
+    pub partition: OnceLock<Partition>,
 }
 
 impl Basis {
@@ -104,7 +105,7 @@ impl Basis {
                 (items, tables)
             }
         };
-        Ok(Basis { mesh, elem, dofs, order, items, facets, tables, patterns: Mutex::new(HashMap::new()) })
+        Ok(Basis { mesh, elem, dofs, order, items, facets, tables, patterns: Mutex::new(HashMap::new()), partition: OnceLock::new() })
     }
 
     pub fn nq(&self) -> usize {
@@ -159,6 +160,7 @@ fn ref_tables(elem: &Element, tab: &QTable) -> RefTab {
 }
 
 /// Geometry of a batch of items.
+#[derive(Default)]
 struct Geom {
     /// W[r * nq + q]: integration weight
     w: Vec<f64>,
@@ -169,19 +171,22 @@ struct Geom {
     h: Vec<f64>,
 }
 
-fn geometry(basis: &Basis, items: &[usize], gtabs: &[(Vec<f64>, Vec<[f64; 3]>)]) -> Geom {
+/// Fill `g` (buffers reused between calls) for the given items.
+fn geometry(basis: &Basis, items: &[usize], gtabs: &[(Vec<f64>, Vec<[f64; 3]>)], g: &mut Geom) {
     let mesh = &basis.mesh;
     let dim = mesh.dim;
     let nq = basis.nq();
     let nvc = mesh.nvc();
     let len = items.len() * nq;
-    let mut g = Geom {
-        w: vec![0.0; len],
-        invj: vec![[[0.0; 3]; 3]; len],
-        x: vec![[0.0; 3]; len],
-        n: vec![[0.0; 3]; len],
-        h: vec![0.0; len],
-    };
+    fn reset<T: Copy>(v: &mut Vec<T>, len: usize, z: T) {
+        v.clear();
+        v.resize(len, z);
+    }
+    reset(&mut g.w, len, 0.0);
+    reset(&mut g.invj, len, [[0.0; 3]; 3]);
+    reset(&mut g.x, len, [0.0; 3]);
+    reset(&mut g.n, len, [0.0; 3]);
+    reset(&mut g.h, len, 0.0);
     for (r, &it) in items.iter().enumerate() {
         let (e, lf) = basis.items[it];
         let ti = basis.table(it);
@@ -263,17 +268,18 @@ fn geometry(basis: &Basis, items: &[usize], gtabs: &[(Vec<f64>, Vec<[f64; 3]>)])
             }
         }
     }
-    g
 }
 
 /// Physical gradients for every component: grads[c][(r*nq+q)*ns + s]
-fn phys_grads(elem: &Element, rt: &[RefTab], basis: &Basis, items: &[usize], geom: &Geom) -> Vec<Vec<[f64; 3]>> {
+fn phys_grads(elem: &Element, rt: &[RefTab], basis: &Basis, items: &[usize], geom: &Geom, out: &mut Vec<Vec<[f64; 3]>>) {
     let nq = basis.nq();
     let dim = basis.mesh.dim;
-    let mut out = vec![];
+    out.resize(elem.comps.len(), vec![]);
     for (ci, c) in elem.comps.iter().enumerate() {
         let ns = c.scalar.nbfun();
-        let mut g = vec![[0.0; 3]; items.len() * nq * ns];
+        let g = &mut out[ci];
+        g.clear();
+        g.resize(items.len() * nq * ns, [0.0; 3]);
         for (r, &it) in items.iter().enumerate() {
             let rg = &rt[basis.table(it)].grads[ci];
             for q in 0..nq {
@@ -290,9 +296,23 @@ fn phys_grads(elem: &Element, rt: &[RefTab], basis: &Basis, items: &[usize], geo
                 }
             }
         }
-        out.push(g);
     }
-    out
+}
+
+/// Work buffers of the element loop.
+#[derive(Default)]
+struct Scratch {
+    geom: Geom,
+    ug: Vec<Vec<[f64; 3]>>,
+    vg: Vec<Vec<[f64; 3]>>,
+    fg: Vec<Vec<Vec<[f64; 3]>>>,
+    regs: Vec<f64>,
+    tv: Vec<Vec<f64>>,
+    tu: Vec<Vec<f64>>,
+    k: Vec<f64>,
+    h: Vec<f64>,
+    kg: Vec<f64>,
+    cv: Vec<f64>,
 }
 
 /// A field interpolated from a dof vector on some basis over the same mesh.
@@ -324,14 +344,9 @@ fn geom_tables(basis: &Basis) -> Vec<(Vec<f64>, Vec<[f64; 3]>)> {
 }
 
 /// Output of assembling one chunk.
-enum ChunkOut {
-    Mat(Vec<usize>, Vec<usize>, Vec<f64>),
-    Vec(Vec<(usize, f64)>),
-    Scalar(f64),
-}
 
 pub enum Assembled {
-    Matrix { nrows: usize, ncols: usize, rows: Vec<usize>, cols: Vec<usize>, vals: Vec<f64> },
+    Matrix(Csc),
     Vector(Vec<f64>),
     Scalar(f64),
 }
@@ -467,7 +482,7 @@ pub fn assemble(
     ubasis: &Basis,
     vbasis: &Basis,
     fields: &[Field],
-    keep_zeros: bool,
+    cache: bool,
 ) -> Result<Assembled, String> {
     if !ubasis.compatible(vbasis) {
         return Err("trial and test bases must share the mesh, integration order and facets".into());
@@ -515,19 +530,31 @@ pub fn assemble(
     let nd_all = dim + 1;
 
     let nitems = vbasis.items.len();
-    let chunks: Vec<(usize, usize)> = (0..nitems).step_by(CHUNK).map(|s| (s, (s + CHUNK).min(nitems))).collect();
 
-    let work = |&(s, e): &(usize, usize)| -> ChunkOut {
-        let items: Vec<usize> = (s..e).collect();
-        let geom = geometry(prep.basis, &items, &prep.gtabs);
-        let ug = phys_grads(&ubasis.elem, &urt, ubasis, &items, &geom);
-        let vg = if std::ptr::eq(ubasis, vbasis) { None } else { Some(phys_grads(&vbasis.elem, &vrt, vbasis, &items, &geom)) };
-        let vg = vg.as_ref().unwrap_or(&ug);
-        let fg: Vec<Vec<Vec<[f64; 3]>>> =
-            fields.iter().zip(&frt).map(|(f, rt)| phys_grads(&f.basis.elem, rt, vbasis, &items, &geom)).collect();
+    // Element matrices / vectors of `items` are passed to `sink(item, local)`;
+    // functionals return the sum over the items.
+    // Buffers are reused across the chunks of one job: allocating them per
+    // chunk made threads contend in the allocator (mmap/munmap of large
+    // blocks), which cost more than the work itself.
+    let work = |items: &[usize], sc: &mut Scratch, sink: &mut dyn FnMut(usize, &[f64])| -> f64 {
+        let Scratch { geom, ug, vg, fg, regs, tv, tu, k, h, kg, cv } = sc;
+        geometry(prep.basis, items, &prep.gtabs, geom);
+        let geom = &*geom;
+        phys_grads(&ubasis.elem, &urt, ubasis, items, geom, ug);
+        let ug = &*ug;
+        let vg = if std::ptr::eq(ubasis, vbasis) {
+            ug
+        } else {
+            phys_grads(&vbasis.elem, &vrt, vbasis, items, geom, vg);
+            &*vg
+        };
+        fg.resize(fields.len(), vec![]);
+        for ((f, rt), g) in fields.iter().zip(&frt).zip(fg.iter_mut()) {
+            phys_grads(&f.basis.elem, rt, vbasis, items, geom, g);
+        }
+        let fg = &*fg;
         let len = items.len() * nq;
-        let mut regs = vec![];
-        form.eval(len, &mut regs, |t, out| match *t {
+        form.eval(len, regs, |t, out| match *t {
             Term::X(i) => {
                 for (o, x) in out.iter_mut().zip(&geom.x) {
                     *o = x[i as usize];
@@ -601,18 +628,14 @@ pub fn assemble(
                 }
             }
         };
-        let mut tv: Vec<Vec<f64>> = vec![vec![]; vbasis.elem.comps.len()];
-        let mut tu: Vec<Vec<f64>> = vec![vec![]; ubasis.elem.comps.len()];
+        tv.resize(vbasis.elem.comps.len(), vec![]);
+        tu.resize(ubasis.elem.comps.len(), vec![]);
         let w_of = |r: usize| &geom.w[r * nq..(r + 1) * nq];
         match form.kind {
             FormKind::Bilinear => {
                 let (nu, nv) = (ubasis.elem.nbfun(), vbasis.elem.nbfun());
-                let mut rows = Vec::with_capacity(items.len() * nu * nv);
-                let mut cols = Vec::with_capacity(items.len() * nu * nv);
-                let mut vals = Vec::with_capacity(items.len() * nu * nv);
-                let mut k = vec![0.0; nv * nu];
-                let mut h: Vec<f64> = vec![];
-                let mut kg: Vec<f64> = vec![];
+                k.clear();
+                k.resize(nv * nu, 0.0);
                 for (r, &it) in items.iter().enumerate() {
                     for c in 0..tv.len() {
                         if groups.vused[c] {
@@ -653,7 +676,7 @@ pub fn assemble(
                         kg.clear();
                         kg.resize(nvs * ncols, 0.0);
                         let tvc = &tv[blk.vc];
-                        crate::direct::kernels::gemm_small(nvs, ncols, kl, &tvc[blk.dlo * nq..], nd_all * nq, &h, &mut kg);
+                        crate::direct::kernels::gemm_small(nvs, ncols, kl, &tvc[blk.dlo * nq..], nd_all * nq, h, kg);
                         for g in &groups.list[blk.groups.clone()] {
                             for (sv, &i) in g.vj.iter().enumerate() {
                                 let ki = &mut k[i * nu..(i + 1) * nu];
@@ -664,27 +687,15 @@ pub fn assemble(
                             }
                         }
                     }
-                    let (e, _) = vbasis.items[it];
-                    let vd = &vbasis.dofs.element_dofs[e * nv..(e + 1) * nv];
-                    let ud = &ubasis.dofs.element_dofs[e * nu..(e + 1) * nu];
-                    for i in 0..nv {
-                        for j in 0..nu {
-                            let v = k[i * nu + j];
-                            if keep_zeros || v != 0.0 {
-                                rows.push(vd[i]);
-                                cols.push(ud[j]);
-                                vals.push(v);
-                            }
-                        }
-                    }
+                    sink(it, &k);
                 }
-                ChunkOut::Mat(rows, cols, vals)
+                0.0
             }
             FormKind::Linear => {
                 let nv = vbasis.elem.nbfun();
-                let mut out = vec![];
-                let mut b = vec![0.0; nv];
-                let mut cv: Vec<f64> = vec![];
+                let b = k;
+                b.clear();
+                b.resize(nv, 0.0);
                 for (r, &it) in items.iter().enumerate() {
                     for c in 0..tv.len() {
                         if groups.vused[c] {
@@ -707,60 +718,144 @@ pub fn assemble(
                         for (sv, &i) in g.vj.iter().enumerate() {
                             let arow = &tvc[(sv * nd_all + g.dlo) * nq..(sv * nd_all + g.dlo) * nq + kl];
                             let mut acc = 0.0;
-                            for (x, y) in arow.iter().zip(&cv) {
+                            for (x, y) in arow.iter().zip(cv.iter()) {
                                 acc += x * y;
                             }
                             b[i] += acc;
                         }
                     }
-                    let (e, _) = vbasis.items[it];
-                    let vd = &vbasis.dofs.element_dofs[e * nv..(e + 1) * nv];
-                    for i in 0..nv {
-                        out.push((vd[i], b[i]));
-                    }
+                    sink(it, &b);
                 }
-                ChunkOut::Vec(out)
+                0.0
             }
             FormKind::Functional => {
                 let a = reg(&form.outputs[0]);
-                ChunkOut::Scalar((0..len).map(|i| geom.w[i] * a[i]).sum())
+                (0..len).map(|i| geom.w[i] * a[i]).sum()
             }
         }
     };
 
-    #[cfg(all(feature = "parallel", not(target_os = "emscripten")))]
-    let outs: Vec<ChunkOut> = chunks.par_iter().map(work).collect();
-    #[cfg(not(all(feature = "parallel", not(target_os = "emscripten"))))]
-    let outs: Vec<ChunkOut> = chunks.iter().map(work).collect();
-
+    let par = nitems > 1 && crate::parallel_threads() > 1;
+    let (nu, nv) = (ubasis.dofs.nbfun, vbasis.dofs.nbfun);
+    let vdofs = |it: usize| {
+        let e = vbasis.items[it].0;
+        &vbasis.dofs.element_dofs[e * nv..(e + 1) * nv]
+    };
+    let udofs = |it: usize| {
+        let e = vbasis.items[it].0;
+        &ubasis.dofs.element_dofs[e * nu..(e + 1) * nu]
+    };
+    let run_items = |items: &[usize], sink: &mut dyn FnMut(usize, &[f64])| {
+        let mut sc = Scratch::default();
+        for c in items.chunks(CHUNK) {
+            work(c, &mut sc, sink);
+        }
+    };
+    let prof = std::env::var("SKFEMX_PROFILE").is_ok();
     Ok(match form.kind {
         FormKind::Bilinear => {
-            let (mut rows, mut cols, mut vals) = (vec![], vec![], vec![]);
-            for o in outs {
-                if let ChunkOut::Mat(r, c, v) = o {
-                    rows.extend(r);
-                    cols.extend(c);
-                    vals.extend(v);
-                }
+            let t = std::time::Instant::now();
+            let part = vbasis.partition.get_or_init(|| Partition::build(vbasis));
+            // With `cache` the full pattern (and the entry positions) is kept on
+            // the trial basis; otherwise it is rebuilt and entries that only
+            // received exact zeros are dropped, as for triplet assembly.
+            let key = vbasis as *const Basis as usize;
+            let plan = if cache {
+                let cached = ubasis.patterns.lock().unwrap().get(&key).cloned();
+                cached.unwrap_or_else(|| {
+                    let p = Arc::new(Plan::build(ubasis, vbasis, true));
+                    ubasis.patterns.lock().unwrap().insert(key, Arc::clone(&p));
+                    p
+                })
+            } else {
+                Arc::new(Plan::build(ubasis, vbasis, false))
+            };
+            if prof {
+                eprintln!("  partition + pattern: {:.1} ms ({} blocks, {} colours)", t.elapsed().as_secs_f64() * 1e3, part.interior.len(), part.colors.len());
             }
-            Assembled::Matrix { nrows: vbasis.dofs.n, ncols: ubasis.dofs.n, rows, cols, vals }
+            let nnz = plan.rowidx.len();
+            let mut vals = crate::direct::tree::zeros_huge(nnz);
+            let mut hit = if cache { vec![] } else { vec![0u8; nnz] };
+            let (vp, hp) = (SyncPtr(vals.as_mut_ptr()), SyncPtr(hit.as_mut_ptr()));
+            let plan_ref = &*plan;
+            let len = nu * nv;
+            part.run(par, |items| {
+                let mut pos = vec![0usize; len];
+                run_items(items, &mut |it, k| {
+                    // SAFETY: the partition gives concurrently running jobs
+                    // disjoint test DOFs, hence disjoint rows and entries.
+                    unsafe {
+                        if !plan_ref.map.is_empty() {
+                            for (&p, &x) in plan_ref.map[it * len..(it + 1) * len].iter().zip(k) {
+                                *vp.get().add(p as usize) += x;
+                            }
+                            return;
+                        }
+                        plan_ref.positions(vdofs(it), udofs(it), &mut pos);
+                        for (&p, &x) in pos.iter().zip(k) {
+                            *vp.get().add(p) += x;
+                        }
+                        if !cache {
+                            for (&p, &x) in pos.iter().zip(k) {
+                                if x != 0.0 {
+                                    *hp.get().add(p) = 1;
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+            let csc = if cache {
+                {
+                use crate::direct::tree::copy_huge;
+                Csc { nrows: plan.nrows, ncols: plan.ncols, colptr: copy_huge(&plan.colptr), rowidx: copy_huge(&plan.rowidx), vals, reuse: true }
+            }
+            } else {
+                let plan = Arc::try_unwrap(plan).unwrap();
+                let mut colptr = plan.colptr;
+                let mut rowidx = plan.rowidx;
+                let mut w = 0;
+                let mut s = 0;
+                for j in 0..plan.ncols {
+                    let e = colptr[j + 1];
+                    for p in s..e {
+                        if hit[p] != 0 {
+                            rowidx[w] = rowidx[p];
+                            vals[w] = vals[p];
+                            w += 1;
+                        }
+                    }
+                    s = e;
+                    colptr[j + 1] = w;
+                }
+                rowidx.truncate(w);
+                vals.truncate(w);
+                Csc { nrows: plan.nrows, ncols: plan.ncols, colptr, rowidx, vals, reuse: false }
+            };
+            Assembled::Matrix(csc)
         }
         FormKind::Linear => {
+            let part = vbasis.partition.get_or_init(|| Partition::build(vbasis));
             let mut b = vec![0.0; vbasis.dofs.n];
-            for o in outs {
-                if let ChunkOut::Vec(v) = o {
-                    for (i, x) in v {
-                        b[i] += x;
+            let bp = SyncPtr(b.as_mut_ptr());
+            part.run(par, |items| {
+                run_items(items, &mut |it, loc| {
+                    // SAFETY: disjoint test DOFs, see above
+                    for (&d, &x) in vdofs(it).iter().zip(loc) {
+                        unsafe { *bp.get().add(d) += x };
                     }
-                }
-            }
+                });
+            });
             Assembled::Vector(b)
         }
-        FormKind::Functional => Assembled::Scalar(
-            outs.into_iter()
-                .map(|o| if let ChunkOut::Scalar(s) = o { s } else { 0.0 })
-                .sum(),
-        ),
+        FormKind::Functional => {
+            // fixed chunks, summed in order
+            let nch = nitems.div_ceil(CHUNK);
+            let sums = crate::partition::map_range(nch, par, |c| {
+                let items: Vec<usize> = (c * CHUNK..((c + 1) * CHUNK).min(nitems)).collect();
+                work(&items, &mut Scratch::default(), &mut |_, _| {})
+            });
+            Assembled::Scalar(sums.iter().sum())
+        }
     })
 }
-

@@ -346,7 +346,7 @@ mod parallel {
 /// Ask Linux for transparent huge pages on a large, still untouched buffer
 /// (fewer page faults when it is first written; a no-op elsewhere).
 #[allow(unused_variables)]
-pub fn advise_huge(v: &mut [f64]) {
+pub fn advise_huge<T: Copy>(v: &mut [T]) {
     #[cfg(all(target_os = "linux", not(target_os = "emscripten")))]
     {
         extern "C" {
@@ -354,7 +354,7 @@ pub fn advise_huge(v: &mut [f64]) {
         }
         const MADV_HUGEPAGE: i32 = 14;
         const PAGE: usize = 4096;
-        let bytes = v.len() * 8;
+        let bytes = std::mem::size_of_val(v);
         if bytes >= 4 << 20 {
             let a = v.as_mut_ptr() as usize;
             let lo = (a + PAGE - 1) / PAGE * PAGE;
@@ -365,6 +365,15 @@ pub fn advise_huge(v: &mut [f64]) {
             }
         }
     }
+}
+
+/// Copy of `src` in a buffer with transparent huge pages requested.
+pub fn copy_huge<T: Copy>(src: &[T]) -> Vec<T> {
+    let mut v: Vec<T> = Vec::with_capacity(src.len());
+    // SAFETY: advice only, on the untouched spare capacity
+    advise_huge(unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr(), v.capacity()) });
+    v.extend_from_slice(src);
+    v
 }
 
 /// `vec![0.0; len]`, with transparent huge pages requested for large sizes.

@@ -9,6 +9,7 @@ pub mod form;
 pub mod io;
 pub mod mesh;
 pub mod numbering;
+pub mod partition;
 pub mod quadrature;
 pub mod sample;
 pub mod refcell;
@@ -533,7 +534,7 @@ fn run(
     ubasis: &PyBasis,
     vbasis: &PyBasis,
     fields: Vec<FieldArg<'_>>,
-    keep_zeros: bool,
+    cache: bool,
 ) -> PyResult<Assembled> {
     let fdata: Vec<(Arc<Basis>, Vec<f64>)> = fields
         .iter()
@@ -545,47 +546,29 @@ fn run(
         let fs: Vec<Field> = fdata.iter().map(|(b, x)| Field { basis: b, x }).collect();
         // same object => share physical gradient tables
         if Arc::ptr_eq(&u, &v) {
-            assemble(f, &u, &u, &fs, keep_zeros)
+            assemble(f, &u, &u, &fs, cache)
         } else {
-            assemble(f, &u, &v, &fs, keep_zeros)
+            assemble(f, &u, &v, &fs, cache)
         }
     })
     .map_err(err)
 }
 
-/// With `cache=True` the full element blocks (explicit zeros included) are
-/// kept, so the pattern is value-independent: the COO->CSC map is cached on
-/// the trial basis and solves reuse the symbolic factorisation.
+/// Assembled straight into CSC storage (see `partition`).  With `cache=True`
+/// the full element blocks (explicit zeros included) are kept, so the pattern
+/// is value-independent: the pattern and the position of every element-matrix
+/// entry are cached on the trial basis and solves reuse the symbolic
+/// factorisation.
 #[pyfunction]
 #[pyo3(signature = (form, ubasis, vbasis, fields, cache=false))]
 fn assemble_bilinear(py: Python<'_>, form: &PyForm, ubasis: &PyBasis, vbasis: &PyBasis, fields: Vec<FieldArg<'_>>, cache: bool) -> PyResult<PySparse> {
     let t = std::time::Instant::now();
     let assembled = run(py, form, ubasis, vbasis, fields, cache)?;
     if std::env::var("SKFEMX_PROFILE").is_ok() {
-        eprintln!("  element loop: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        eprintln!("  core assembly: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
     }
     match assembled {
-        Assembled::Matrix { nrows, ncols, rows, cols, vals } => {
-            if !cache {
-                let t = std::time::Instant::now();
-                let c = py.detach(|| Csc::from_triplets(nrows, ncols, &rows, &cols, &vals));
-                if std::env::var("SKFEMX_PROFILE").is_ok() {
-                    eprintln!("  triplets -> CSC ({} entries): {:.1} ms", vals.len(), t.elapsed().as_secs_f64() * 1e3);
-                }
-                return Ok(PySparse::wrap(c));
-            }
-            let key = Arc::as_ptr(&vbasis.inner) as usize;
-            let cached = ubasis.inner.patterns.lock().unwrap().get(&key).cloned();
-            let c = py.detach(|| {
-                if let Some(p) = cached.as_ref().and_then(|p| p.assemble(&vals)) {
-                    return p;
-                }
-                let p = Arc::new(sparse::Pattern::from_triplets(nrows, ncols, &rows, &cols));
-                ubasis.inner.patterns.lock().unwrap().insert(key, Arc::clone(&p));
-                p.assemble(&vals).unwrap()
-            });
-            Ok(PySparse::wrap(c))
-        }
+        Assembled::Matrix(c) => Ok(PySparse::wrap(c)),
         _ => Err(err("not a bilinear form".into())),
     }
 }
