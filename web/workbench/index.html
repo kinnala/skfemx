@@ -341,7 +341,7 @@ input[type="text"], input[type="search"] {
       <input id="srcInput" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Repository, folder or file" placeholder="owner/repo/folder  or  a github.com URL">
       <button id="srcGo" class="btn primary" type="submit">List files</button>
     </div>
-    <div class="dlg-hint">A public repository, folder or file: <code>owner/repo</code>, <code>owner/repo/folder</code>, <code>owner/repo@branch:path/file.py</code> or any <code>github.com</code> link. Only the script itself is fetched. Scripts that import <code>skfem</code> run with scikit-fem itself, which is then installed on demand together with SciPy (about 25 MB more); change the imports to <code>skfemx</code> to run them with the Rust engine.</div>
+    <div class="dlg-hint">A public repository, folder or file: <code>owner/repo</code>, <code>owner/repo/folder</code>, <code>owner/repo@branch:path/file.py</code> or any <code>github.com</code> link. Only the script itself is fetched. Scripts that import <code>skfem</code> run with scikit-fem itself, which is then installed on demand together with SciPy (about 15 MB more); change the imports to <code>skfemx</code> to run them with the Rust engine.</div>
     <input id="srcFilter" type="search" placeholder="Filter files…" aria-label="Filter files" hidden>
     <div id="srcStatus" class="dlg-status" role="status"></div>
     <ul id="srcList" class="file-list"></ul>

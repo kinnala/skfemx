@@ -101,9 +101,10 @@ def main(argv=None):
 
     ex, files = examples()
     html = open(os.path.join(HERE, "index.html"), encoding="utf-8").read()
-    # first-visit download: Pyodide 314.0.8 core (pyodide.asm.wasm, python_stdlib.zip, pyodide.mjs,
-    # pyodide-lock.json: 12.3 MB), NumPy 2.4 (2.8 MB) and micropip + packaging (0.2 MB), plus skfemx
-    startup = 14.7 + payload / 2 ** 20
+    # first-visit download, measured in Chromium (web/workbench/e2e.mjs): Pyodide 314.0.8 core
+    # (pyodide.asm.wasm, pyodide.asm.mjs, python_stdlib.zip, lock file: 13.5 MB), NumPy (3.0 MB),
+    # micropip + packaging (0.2 MB); plus wheels.json (or the wheel) and index.html
+    startup = 16.8 + (payload + len(html.encode())) / 1e6
     subst = {
         "/*@SKFEMX_SPEC@*/'bundle:skfemx-0.1.0-cp314-cp314-pyemscripten_2026_0_wasm32.whl'": js(spec),
         "/*@EXAMPLES@*/[]": js(ex),

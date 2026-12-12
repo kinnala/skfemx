@@ -47,13 +47,6 @@ page.on("response", async (r) => {
   if (ready) return;
   try { const b = await r.body(); bytes += b.length; fetched.push([new URL(r.url()).pathname, b.length]); } catch (e) { /* redirects */ }
 });
-// the worker's requests are not page responses: count them through the server
-let workerBytes = 0;
-server.on("request", (req, res) => {
-  const end = res.end.bind(res);
-  res.on("finish", () => { if (!ready) { const n = +res.getHeader("Content-Length") || 0; workerBytes += n; } });
-  void end;
-});
 page.on("pageerror", (e) => { console.error("page error:", e.message); failed++; });
 await page.addInitScript(() => localStorage.clear());
 await page.goto(url);
@@ -69,9 +62,12 @@ async function waitIdle(timeout = 240000) {
 }
 const t0 = Date.now();
 await waitIdle();
+if (process.env.E2E_MEASURE_ONLY) { ready = true; console.log(`downloaded ${(bytes / 1e6).toFixed(1)} MB until ready`);
+  for (const [p, n] of fetched.filter(([, n]) => n > 100000).sort((a, b) => b[1] - a[1])) console.log(`   ${(n / 1e6).toFixed(2)} MB  ${p}`);
+  await browser.close(); server.close(); process.exit(0); }
 await page.waitForFunction(() => /Finished|Failed/.test(document.querySelector("#console").textContent), null, { timeout: 120000 });
 ready = true;
-console.log(`ready + starter run in ${((Date.now() - t0) / 1000).toFixed(1)} s; served ${(workerBytes / 2 ** 20).toFixed(2)} MiB before the first run`);
+console.log(`ready + starter run in ${((Date.now() - t0) / 1000).toFixed(1)} s; downloaded ${(bytes / 2 ** 20).toFixed(2)} MiB (${(bytes / 1e6).toFixed(1)} MB) until then`);
 for (const [p, n] of fetched.filter(([, n]) => n > 100000).sort((a, b) => b[1] - a[1])) console.log(`   ${(n / 2 ** 20).toFixed(2)} MiB  ${p}`);
 
 function check(cond, msg) { if (!cond) { console.error("FAIL:", msg); failed++; } else console.log("ok:", msg); }

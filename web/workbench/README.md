@@ -59,7 +59,7 @@ Examples:
   (`skfemx.visuals.web`) shows that plot in the viewer pane with its own
   options. The same applies to scikit-fem's `skfem.visuals.web`.
 - scikit-fem on demand: a script that imports `skfem` first installs SciPy
-  (from the Pyodide distribution) and scikit-fem, about 25 MB more. Its meshes
+  (from the Pyodide distribution) and scikit-fem, about 15 MB more. Its meshes
   and bases are converted to skfemx for plotting. A script that imports
   `meshio` installs meshio from PyPI.
 
