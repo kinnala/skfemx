@@ -8,6 +8,7 @@ pub mod element;
 pub mod form;
 pub mod io;
 pub mod mesh;
+pub mod numbering;
 pub mod quadrature;
 pub mod sample;
 pub mod refcell;
@@ -757,6 +758,15 @@ fn weld<'py>(py: Python<'py>, points: PyReadonlyArray2<'py, f64>) -> PyResult<Bo
 #[pyfunction]
 fn func_names() -> Vec<&'static str> {
     form::FUNCS.to_vec()
+}
+
+/// Threads available to data-parallel loops (1 without the `parallel` feature
+/// and in WebAssembly).
+pub fn parallel_threads() -> usize {
+    #[cfg(all(feature = "parallel", not(target_os = "emscripten")))]
+    return rayon::current_num_threads();
+    #[cfg(not(all(feature = "parallel", not(target_os = "emscripten"))))]
+    return 1;
 }
 
 #[pyfunction]
