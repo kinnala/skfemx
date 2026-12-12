@@ -21,6 +21,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use refcell::CellType;
 use sparse::Csc;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 fn err(e: String) -> PyErr {
@@ -40,6 +41,10 @@ fn to2d_t<'py, T: numpy::Element + Copy + Default>(py: Python<'py>, n: usize, k:
         }
     }
     to2d(py, k, n, out)
+}
+
+fn tag_dict<'py>(py: Python<'py>, t: &BTreeMap<String, Vec<usize>>) -> BTreeMap<String, Bound<'py, PyArray1<i64>>> {
+    t.iter().map(|(k, v)| (k.clone(), v.iter().map(|&x| x as i64).collect::<Vec<_>>().into_pyarray(py))).collect()
 }
 
 #[pyclass(name = "Mesh", module = "skfemx._core", frozen)]
@@ -85,6 +90,46 @@ impl PyMesh {
             m
         });
         PyMesh { inner }
+    }
+
+    /// Copy with tags added or replaced: dicts of index lists.
+    #[pyo3(signature = (boundaries=None, subdomains=None, orientations=None))]
+    fn with_tags(
+        &self,
+        boundaries: Option<BTreeMap<String, Vec<usize>>>,
+        subdomains: Option<BTreeMap<String, Vec<usize>>>,
+        orientations: Option<BTreeMap<String, Vec<u8>>>,
+    ) -> PyResult<PyMesh> {
+        let tags = mesh::Tags {
+            boundaries: boundaries.unwrap_or_default(),
+            subdomains: subdomains.unwrap_or_default(),
+            orientations: orientations.unwrap_or_default(),
+        };
+        Ok(PyMesh { inner: Arc::new(self.inner.with_tags(tags).map_err(err)?) })
+    }
+    fn boundaries<'py>(&self, py: Python<'py>) -> BTreeMap<String, Bound<'py, PyArray1<i64>>> {
+        tag_dict(py, &self.inner.tags.boundaries)
+    }
+    fn subdomains<'py>(&self, py: Python<'py>) -> BTreeMap<String, Bound<'py, PyArray1<i64>>> {
+        tag_dict(py, &self.inner.tags.subdomains)
+    }
+    fn orientations<'py>(&self, py: Python<'py>) -> BTreeMap<String, Bound<'py, PyArray1<u8>>> {
+        self.inner.tags.orientations.iter().map(|(k, v)| (k.clone(), v.clone().into_pyarray(py))).collect()
+    }
+    /// Facet index of each column of vertex indices (shape (nvf, n)), -1 if none.
+    fn find_facets<'py>(&self, py: Python<'py>, verts: PyReadonlyArray2<i64>) -> Bound<'py, PyArray1<i64>> {
+        let v = verts.as_array();
+        let out: Vec<i64> = (0..v.shape()[1])
+            .map(|j| {
+                let col: Vec<usize> = (0..v.shape()[0]).map(|i| v[[i, j]].max(0) as usize).collect();
+                self.inner.find_facet(&col).map_or(-1, |f| f as i64)
+            })
+            .collect();
+        out.into_pyarray(py)
+    }
+    fn element_midpoints<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        let m = self.inner.element_midpoints();
+        to2d_t(py, self.inner.nelems(), self.inner.dim, &m)
     }
 
     #[getter]

@@ -2,14 +2,14 @@
 
 use crate::element::{Element, ScalarElement};
 use crate::refcell::CellType;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// Fast hasher for small integer keys (vertex tuples): SipHash is several
 /// times slower here, notably in WebAssembly.
 #[derive(Default)]
-struct FastHasher(u64);
+pub struct FastHasher(u64);
 impl Hasher for FastHasher {
     #[inline]
     fn finish(&self) -> u64 {
@@ -26,7 +26,7 @@ impl Hasher for FastHasher {
         self.0 = (self.0.rotate_left(5) ^ v as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
     }
 }
-type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+pub type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
 pub const NONE: usize = usize::MAX;
 
@@ -49,7 +49,19 @@ impl Topology {
     }
 }
 
-#[derive(Debug)]
+/// Named sets of facets and elements.
+#[derive(Debug, Clone, Default)]
+pub struct Tags {
+    /// facet indices, sorted and unique
+    pub boundaries: BTreeMap<String, Vec<usize>>,
+    /// element indices, sorted and unique
+    pub subdomains: BTreeMap<String, Vec<usize>>,
+    /// optional side of each facet of a boundary (0/1: the element
+    /// `f2t[f][ori]` is on the inside), aligned with `boundaries[name]`
+    pub orientations: BTreeMap<String, Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
 pub struct Mesh {
     pub cell: CellType,
     pub dim: usize,
@@ -57,7 +69,10 @@ pub struct Mesh {
     pub p: Vec<f64>,
     /// connectivity, `t[e * nvc + i]`
     pub t: Vec<usize>,
-    topo: OnceLock<Topology>,
+    pub tags: Tags,
+    // shared between copies that differ only in their tags
+    topo: Arc<OnceLock<Topology>>,
+    fmap: Arc<OnceLock<FastMap<[usize; 4], usize>>>,
 }
 
 impl Mesh {
@@ -70,7 +85,7 @@ impl Mesh {
         if t.iter().any(|&v| v >= nv) {
             return Err("connectivity refers to a nonexistent vertex".into());
         }
-        Ok(Mesh { cell, dim, p, t, topo: OnceLock::new() })
+        Ok(Mesh { cell, dim, p, t, tags: Tags::default(), topo: Arc::new(OnceLock::new()), fmap: Arc::new(OnceLock::new()) })
     }
     pub fn nverts(&self) -> usize {
         self.p.len() / self.dim
@@ -146,6 +161,87 @@ impl Mesh {
             }
         }
         Topology { nvf, facets, t2f, f2t, f2t_local, edges, t2e }
+    }
+
+    /// Map from a sorted vertex tuple (padded with `NONE`) to the facet index.
+    pub fn facet_map(&self) -> &FastMap<[usize; 4], usize> {
+        self.fmap.get_or_init(|| {
+            let topo = self.topo();
+            let nvf = topo.nvf;
+            let mut m = FastMap::with_capacity_and_hasher(topo.nfacets(), Default::default());
+            for f in 0..topo.nfacets() {
+                let mut key = [NONE; 4];
+                key[..nvf].copy_from_slice(&topo.facets[f * nvf..(f + 1) * nvf]);
+                m.insert(key, f);
+            }
+            m
+        })
+    }
+
+    /// Facet with the given vertices (any order), if it exists.
+    pub fn find_facet(&self, verts: &[usize]) -> Option<usize> {
+        if verts.len() != self.cell.facets()[0].len() {
+            return None;
+        }
+        let mut key = [NONE; 4];
+        key[..verts.len()].copy_from_slice(verts);
+        key[..verts.len()].sort_unstable();
+        self.facet_map().get(&key).copied()
+    }
+
+    /// Copy of the mesh (sharing its topology) with tags replaced or added.
+    pub fn with_tags(&self, tags: Tags) -> Result<Mesh, String> {
+        let mut m = self.clone();
+        let nf = if tags.boundaries.is_empty() { 0 } else { self.topo().nfacets() };
+        for (k, mut v) in tags.boundaries {
+            let ori = tags.orientations.get(&k);
+            if let Some(o) = ori {
+                if o.len() != v.len() {
+                    return Err(format!("orientation of boundary '{k}' has the wrong length"));
+                }
+            }
+            if v.iter().any(|&f| f >= nf) {
+                return Err(format!("boundary '{k}': facet index out of range"));
+            }
+            match ori {
+                Some(o) => {
+                    let mut pairs: Vec<(usize, u8)> = v.iter().copied().zip(o.iter().copied()).collect();
+                    pairs.sort_unstable();
+                    pairs.dedup_by_key(|x| x.0);
+                    v = pairs.iter().map(|x| x.0).collect();
+                    m.tags.orientations.insert(k.clone(), pairs.iter().map(|x| x.1.min(1)).collect());
+                }
+                None => {
+                    v.sort_unstable();
+                    v.dedup();
+                    m.tags.orientations.remove(&k);
+                }
+            }
+            m.tags.boundaries.insert(k, v);
+        }
+        let ne = self.nelems();
+        for (k, mut v) in tags.subdomains {
+            if v.iter().any(|&e| e >= ne) {
+                return Err(format!("subdomain '{k}': element index out of range"));
+            }
+            v.sort_unstable();
+            v.dedup();
+            m.tags.subdomains.insert(k, v);
+        }
+        Ok(m)
+    }
+
+    pub fn element_midpoints(&self) -> Vec<f64> {
+        let n = self.nvc();
+        let mut out = vec![0.0; self.nelems() * self.dim];
+        for e in 0..self.nelems() {
+            for &v in self.cell_vertices(e) {
+                for d in 0..self.dim {
+                    out[e * self.dim + d] += self.p[v * self.dim + d] / n as f64;
+                }
+            }
+        }
+        out
     }
 
     pub fn boundary_facets(&self) -> Vec<usize> {
@@ -321,7 +417,72 @@ impl Mesh {
                 t.extend(c);
             }
         }
-        Mesh::new(cell, p, t).unwrap()
+        let mut out = Mesh::new(cell, p, t).unwrap();
+        let nchild = templates.len() + octa.first().map_or(0, |o| o.2.len());
+        // subdomains: the children of element e are e * nchild .. (e + 1) * nchild
+        for (k, v) in &self.tags.subdomains {
+            let c: Vec<usize> = v.iter().flat_map(|&e| e * nchild..(e + 1) * nchild).collect();
+            out.tags.subdomains.insert(k.clone(), c);
+        }
+        if !self.tags.boundaries.is_empty() {
+            // child facets of each local facet, as local P2/Q2 node indices,
+            // collected from the faces of the child templates
+            let on_facet = |n: usize, lf: usize| {
+                let fv = cell.facets()[lf];
+                let (kind, ent) = el.dofs[n];
+                match kind {
+                    0 => fv.contains(&ent),
+                    1 => cell.edges()[ent].iter().all(|v| fv.contains(v)),
+                    2 => ent == lf,
+                    _ => false,
+                }
+            };
+            let mut all: Vec<&Vec<usize>> = templates.iter().collect();
+            if let Some(o) = octa.first() {
+                all.extend(o.2.iter());
+            }
+            let mut fchildren: Vec<Vec<Vec<usize>>> = vec![vec![]; cell.nfacets()];
+            for (lf, fc) in fchildren.iter_mut().enumerate() {
+                for tmpl in &all {
+                    for cf in cell.facets() {
+                        let mut nodes: Vec<usize> = cf.iter().map(|&i| tmpl[i]).collect();
+                        if nodes.iter().all(|&n| on_facet(n, lf)) {
+                            nodes.sort_unstable();
+                            if !fc.contains(&nodes) {
+                                fc.push(nodes);
+                            }
+                        }
+                    }
+                }
+                debug_assert_eq!(fc.len(), 1 << (self.dim - 1));
+            }
+            let topo = self.topo();
+            for (k, v) in &self.tags.boundaries {
+                let ori = self.tags.orientations.get(k);
+                let mut pairs: Vec<(usize, u8)> = vec![];
+                for (i, &f) in v.iter().enumerate() {
+                    let (e, lf) = (topo.f2t[f][0], topo.f2t_local[f][0]);
+                    let ed = &dofs.element_dofs[e * nb..(e + 1) * nb];
+                    let inside = ori.map(|o| topo.f2t[f][o[i] as usize]);
+                    for nodes in &fchildren[lf] {
+                        let verts: Vec<usize> = nodes.iter().map(|&n| ed[n]).collect();
+                        let cf = out.find_facet(&verts).expect("child facet");
+                        let o = match inside {
+                            Some(ie) => (out.topo().f2t[cf][0] / nchild != ie) as u8,
+                            None => 0,
+                        };
+                        pairs.push((cf, o));
+                    }
+                }
+                pairs.sort_unstable();
+                pairs.dedup_by_key(|x| x.0);
+                out.tags.boundaries.insert(k.clone(), pairs.iter().map(|x| x.0).collect());
+                if ori.is_some() {
+                    out.tags.orientations.insert(k.clone(), pairs.iter().map(|x| x.1).collect());
+                }
+            }
+        }
+        out
     }
 }
 
