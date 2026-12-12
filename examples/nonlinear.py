@@ -9,7 +9,7 @@ import numpy as np
 from skfemx import Basis, BilinearForm, ElementHex2, Functional, LinearForm, MeshHex, condense, solve
 from skfemx.helpers import dot, grad
 
-mesh = MeshHex().refined(2)
+mesh = MeshHex().refined(3)
 basis = Basis(mesh, ElementHex2())
 
 

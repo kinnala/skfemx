@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "skfemx"
 version = "0.1.0"
-description = "Prototype scikit-fem-like finite elements with a Rust (PyO3 + faer) core, for CPython and Pyodide"
+description = "Prototype scikit-fem-like finite elements with a Rust core, for CPython and Pyodide"
 requires-python = ">=3.9"
 dependencies = ["numpy>=1.22"]
 classifiers = [

@@ -294,5 +294,12 @@ pub unsafe fn gemm_sub(
             return gemm_avx2(m, n, k, a, lda, b, brs, bcs, c, ldc, lower, w);
         }
     }
+    // aarch64 (Apple Silicon, Graviton): FMA is baseline and NEON has 32 vector
+    // registers, so 8x4 with fused multiply-add fits (16 accumulators of 2 lanes)
+    #[cfg(target_arch = "aarch64")]
+    {
+        return gemm_impl::<Portable<8, 4, true>>(m, n, k, a, lda, b, brs, bcs, c, ldc, lower, &mut w.apack, &mut w.bpack);
+    }
+    #[allow(unreachable_code)]
     gemm_impl::<Portable<4, 4, false>>(m, n, k, a, lda, b, brs, bcs, c, ldc, lower, &mut w.apack, &mut w.bpack)
 }
