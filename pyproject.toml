@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Prototype scikit-fem-like finite elements with a Rust core, for CPython and Pyodide"
 requires-python = ">=3.9"
 dependencies = ["numpy>=1.22"]
+license-files = ["LICENSES/*"]
 classifiers = [
     "Programming Language :: Rust",
     "Programming Language :: Python :: 3",
@@ -16,7 +17,12 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest", "scipy", "scikit-fem"]
+# the test suite needs only pytest; tests comparing with SciPy, scikit-fem
+# and meshio are skipped when those are not installed
+test = ["pytest"]
+compare = ["scipy", "scikit-fem", "meshio"]
+# regenerating the Gmsh test fixtures and Workbench meshes (scripts/make_*.py)
+gmsh = ["gmsh"]
 
 [tool.maturin]
 python-source = "python"

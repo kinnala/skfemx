@@ -2,7 +2,14 @@
 
 A prototype of a scikit-fem-like finite element package with a Rust core
 (PyO3 + [faer](https://github.com/sarah-quinones/faer-rs)), intended to run
-both in CPython and in Pyodide.
+both in CPython and in Pyodide. It is self-contained:
+
+* NumPy is the only runtime dependency. Assembly, sparse direct solvers, Gmsh
+  and VTK mesh I/O and the sampling for plots are written in Rust.
+* An interactive web viewer is included.
+* A browser [Workbench](#workbench) runs everything in Pyodide.
+* SciPy, scikit-fem and meshio are optional: they serve as test oracles,
+  `LazyMatrix.to_scipy()` and benchmarks.
 
 ```python
 from skfemx import *
@@ -31,11 +38,14 @@ same numbers (see `tests/test_vs_skfem.py`).
 
 | Feature | Status |
 |---|---|
-| Meshes | `MeshTri`, `MeshQuad`, `MeshTet`, `MeshHex` (`*1` aliases): default unit square/cube, `(p, t)` constructor, `init_tensor`, `refined(n)`, `with_boundaries`, `boundary_facets`, `facets_satisfying` |
+| Meshes | `MeshTri`, `MeshQuad`, `MeshTet`, `MeshHex` (`*1` aliases): default unit square/cube, `(p, t)` constructor, `init_tensor`, `refined(n)`, `boundary_facets`, `facets_satisfying`, `elements_satisfying`, `nodes_satisfying` |
+| Tags | `with_defaults`, `with_boundaries`, `with_subdomains` (predicates, index arrays, boolean masks, oriented facets); `m.boundaries`, `m.subdomains`, `boundary_tags()`, `subdomain_tags()`; tags survive `refined()` |
+| Mesh files | `Mesh.load` / `Mesh.save`, `skfemx.io`: Gmsh `.msh` 2.2 and 4.1, legacy `.vtk`, `.vtu` (read and write, in Rust); see [Mesh files](#mesh-files-gmsh-vtk) |
+| Plotting | `skfemx.visuals.web`: `plot`, `plot3`, `draw`, `m.draw()`, `basis.plot(x)`; see [Plotting](#plotting) |
 | Elements | `ElementTriP1/P2`, `ElementQuad1/2`, `ElementTetP1/P2`, `ElementHex1/2` |
 | Vector/mixed | `ElementVector(e)`, `ElementComposite(e1, e2, ...)` and `e1 * e2` |
 | Bases | `Basis`/`CellBasis`, `FacetBasis` (boundary or any facet set; `w.n`), `intorder=` |
-| Nonlinear | `NonlinearForm` (as in scikit-fem master's `skfem.autodiff`): residual `form(u, v, w)` or energy `form(u, w)` with `hessian=True`; `assemble(basis, x=..., cache=True)` returns the lazy pair `(J, -F)` |
+| Nonlinear | `NonlinearForm`, imported from `skfemx` and used with the ordinary `skfemx.helpers` (scikit-fem master has it in `skfem.autodiff`): residual `form(u, v, w)` or energy `form(u, w)` with `hessian=True`; `assemble(basis, x=..., cache=True)` returns the lazy pair `(J, -F)` |
 | Forms | `BilinearForm`, `LinearForm`, `Functional`; composite signatures `a(u, p, v, q, w)`; two-basis assembly `asm(form, ubasis, vbasis)` |
 | `w` | `w.x`, `w.n`, `w.h`, constants, dof vectors / `basis.interpolate(x)` as fields (`w['u']`, `w.u`, `grad(w['u'])`) |
 | Helpers | `grad, d, div, curl, sym_grad, dot, ddot, mul, prod, trace, transpose, eye, identity, det, inv, cross, mag`; numpy ufuncs (`np.sin`, `np.exp`, `np.sqrt`, …) inside forms |
@@ -44,6 +54,126 @@ same numbers (see `tests/test_vs_skfem.py`).
 
 Reference cells (vertex, edge and facet orderings) follow scikit-fem, so `p`/`t`
 arrays can be passed between the two libraries and nodal dof numbering agrees.
+
+## Mesh files (Gmsh, VTK)
+
+`Mesh.load(filename)` and `Mesh.save(filename, ...)` read and write meshes
+with Rust code in skfemx. They need neither meshio nor scikit-fem, and they
+behave the same in CPython and in Pyodide.
+
+```python
+from skfemx import *
+
+m = Mesh.load("plate.msh")               # Gmsh 2.2 or 4.1, ASCII or binary
+m.boundaries                             # {'left': facet indices, ...}
+m.subdomains                             # {'plate': element indices, ...}
+basis = Basis(m, ElementVector(ElementTriP2()))
+...
+m.save("u.vtu", point_data={"u": (basis, u)})   # DOF vectors as vertex values
+m.save("u.msh", cell_data={"k": [k]})           # Gmsh 4.1 with physical groups
+
+r = Mesh.load("u.vtu", read_data=True)   # also the fields
+r.data["point_data"]["u"]                # one row per vertex
+```
+
+| Format | Read | Write |
+|---|---|---|
+| Gmsh `.msh` | 2.2 and 4.1, ASCII and binary (both byte orders, 4- or 8-byte sizes), `$PhysicalNames`, `$NodeData`/`$ElementData` | 4.1 (default) or 2.2 (`file_format="gmsh22"` or the `.msh2` extension), ASCII or binary |
+| Legacy VTK `.vtk` | ASCII and binary, classic and 5.1 (`OFFSETS`/`CONNECTIVITY`) cell layouts, point and cell data | 4.2, ASCII or binary |
+| VTK XML `.vtu` | ascii, binary (base64), appended (raw or base64), zlib-compressed, UInt32/UInt64 headers | ascii, binary, compressed (default) |
+
+Tags:
+
+* Gmsh physical groups become named subdomains (groups of cells) and
+  boundaries (groups of facets). Unnamed groups are named by their number.
+* The `gmsh:physical` and `CellEntityIds` cell data of VTK files are read.
+* scikit-fem's `skfem:s:`/`skfem:b:` cell data encoding is read and written,
+  so files are interchangeable with `skfem.Mesh.load`/`save`, including
+  oriented boundaries.
+
+Data:
+
+* `point_data` accepts vertex arrays, `(basis, x)` pairs and DOF vectors of
+  P1/Q1, P2/Q2 or vector bases.
+* `cell_data` takes a list with one array per cell block, as in meshio.
+
+`Mesh.load(filename, read_data=True)` also reads the file's point and cell
+data into `m.data = {'point_data': {...}, 'cell_data': {...}}`, with one row
+per vertex of `m.p` and per element of `m.t`. Without the flag (the default),
+the data is skipped while parsing and `m.data` is `None`. Fields that encode
+tags are always read, into `m.boundaries`/`m.subdomains`, and are not part of
+`m.data`. `with_boundaries` and `with_subdomains` keep `m.data`; `refined()`
+drops it. scikit-fem's `out=` argument is not supported.
+
+`skfemx.io.gmsh.read` and `skfemx.io.vtk.read` return everything as a plain
+dict, and the two modules have per-format options. Second-order
+cells are read as their linear corners, with a warning. Hexahedra use
+scikit-fem's vertex order (`skfemx.io.HEX_MAPPING`). The reader rejects prism
+and pyramid cells, and files that mix triangles and quadrilaterals.
+
+## Plotting
+
+`skfemx.visuals.web` is the interactive viewer of scikit-fem's
+`skfem.visuals.web`. Its dependency-free `viewer.js` (WebGL2, with a canvas
+fallback) ships in the package. skfemx samples the data in Rust and produces
+the same `VisData.to_dict` payload as scikit-fem: tests compare the two
+payloads on triangles, quadrilaterals, tetrahedra and hexahedra.
+
+```python
+from skfemx.visuals.web import plot
+p = plot(basis, u, cmap="turbo")          # displays itself in Jupyter
+p.save("u.html")                          # standalone HTML file
+p.show()                                  # browser (or the Workbench's viewer pane)
+basis.plot({"u": u, "grad u": (u, lambda w: w.grad)}, deform=True)
+m.draw()                                  # the mesh
+plot(*m.boundary_tags())                  # boundaries by tag (3D: facets)
+```
+
+* Higher-order fields are shown on subdivided elements (`nrefs=`).
+* Composite bases are split into one field per component.
+* The toolbar has fields, components, colormaps, bands, warp and deformation,
+  and exact clipping in 3D.
+* `skfemx.visuals.data.sample(...)` returns the sampled `VisData`, which can
+  be saved as VTU (`.save`) or turned into a mesh (`.to_mesh()`).
+
+## Workbench
+
+`web/workbench/` is a browser IDE for skfemx: a Python editor, an output
+console and the viewer. Scripts run in Pyodide inside a module Web Worker
+(Pyodide 314 runs only in module workers).
+
+```bash
+bash scripts/build_wasm.sh                  # the Pyodide wheel, in dist-wasm/
+python web/workbench/build.py               # dist-web/workbench/{index.html, wheels.json}
+python -m skfemx.workbench                  # serve it and open the browser
+```
+
+* At startup only Pyodide, NumPy and the skfemx wheel are downloaded:
+  17.7 MB, measured in Chromium. The previous version (`skfemx-demo`) also
+  loaded SciPy, scikit-fem and meshio for the viewer and mesh I/O, about
+  33.5 MB.
+* Mesh files can be uploaded or dropped on the page and read with
+  `Mesh.load`. Files that scripts write are listed for download.
+* Examples include two that read bundled Gmsh meshes and write VTU and VTK.
+* `plot(...).show()` displays the plot in the viewer pane.
+* A script that imports `skfem` installs SciPy and scikit-fem on demand.
+
+The URL parameters `?pyodide=`, `?skfemx=`, `?skfem=` and `?src=`, the
+`--no-bundle` build for hosts that serve `.whl` files (GitHub Pages), and the
+end-to-end test are described in
+[web/workbench/README.md](web/workbench/README.md).
+
+## Dependencies
+
+| | |
+|---|---|
+| Runtime | `numpy` |
+| `pip install skfemx[test]` | `pytest` |
+| `pip install skfemx[compare]` | `scipy`, `scikit-fem`, `meshio`: comparison tests, `LazyMatrix.to_scipy()`, benchmarks |
+| `pip install skfemx[gmsh]` | `gmsh`, for regenerating the test fixtures and the Workbench meshes |
+
+The tests use `pytest.importorskip` for the optional packages. With only NumPy
+and pytest installed, 153 tests pass and 79 are skipped.
 
 ## Laziness
 
@@ -81,7 +211,8 @@ also be forced explicitly with `.evaluate()`, `np.asarray(...)`, `float(...)`
 
 ## Verification
 
-`pytest tests` (75 tests, natively and inside Pyodide):
+`pytest tests` (270 tests natively with SciPy, scikit-fem master and meshio;
+192 in Pyodide with SciPy and scikit-fem; 144 in Pyodide with NumPy only):
 
 * agreement with scikit-fem to ~1e-12 on identical meshes for all 8 elements,
   with and without facet terms;
@@ -89,7 +220,13 @@ also be forced explicitly with `.evaluate()`, `np.asarray(...)`, `float(...)`
 * divergence theorem on facets, linear-displacement patch tests for
   `ElementVector`, Taylor–Hood Stokes via `ElementComposite` equal to the `bmat`
   formulation, Newton for a nonlinear problem with fields (quadratic
-  convergence), error messages.
+  convergence), error messages;
+* mesh I/O: round trips of every format variant for all four cell types,
+  Gmsh fixtures written by Gmsh itself (`tests/data/`, generated by
+  `scripts/make_gmsh_fixtures.py`), scikit-fem's example meshes, and
+  exchanges with meshio and scikit-fem in both directions;
+* tags under refinement and conversion to and from scikit-fem; viewer
+  payloads equal to scikit-fem's; the Workbench examples.
 
 The full suite passes for both the parallel build and the serial build
 (`--no-default-features`, which is the code path Pyodide uses).
@@ -192,10 +329,39 @@ pyodide-build's cross-build environment (Python 3.14, Emscripten 5.0.3 and
 Rayon is compiled out for `target_os = "emscripten"`. The script needs github.com,
 storage.googleapis.com, static.rust-lang.org and PyPI.
 
-`node scripts/pyodide_test.mjs <pyodide dist> <wheels…>` runs the test suite
-inside Pyodide under Node, from an extracted Pyodide release, so no CDN is
-needed. All 53 tests pass there, including the scikit-fem parity tests. The CI
-workflow `.github/workflows/wheels.yml` runs both steps.
+`node scripts/pyodide_test.mjs <pyodide dist> <skfemx wheel> [scikit-fem wheel]`
+runs the test suite inside Pyodide under Node, from an extracted Pyodide
+release, so no CDN is needed. Only NumPy, micropip and pytest are loaded,
+unless a scikit-fem wheel is given; SciPy is then loaded as well.
+
+CI:
+
+* `.github/workflows/tests.yml` runs pytest on Linux, macOS and Windows
+  (Python 3.10 and 3.13) with only NumPy and pytest installed. It adds a
+  comparison environment (SciPy, scikit-fem master, meshio), the serial build
+  that Pyodide uses (`--no-default-features --features metis`), and
+  `cargo test`.
+* `.github/workflows/wheels.yml` builds:
+  * native wheels on Linux, macOS and Windows;
+  * the Pyodide wheel, tested with NumPy only and with scikit-fem;
+  * the Workbench, built and tested end to end in headless Chromium, and
+    uploaded as an artifact;
+  * on manual dispatch, an optional GitHub Pages deployment (`--no-bundle`).
+
+Wheel sizes, before and after the self-contained mesh I/O and plotting:
+
+| Wheel | before | after |
+|---|---|---|
+| Pyodide (`pyemscripten_2026_0_wasm32`) | 375 049 B | 561 915 B |
+| Linux x86-64 (CPython 3.13) | 1 276 439 B | 1 541 834 B |
+
+## License
+
+skfemx is a prototype without a license file of its own yet.
+`skfemx/visuals/web/viewer.js` and the sampling code in
+`skfemx/visuals/data.py` are adapted from scikit-fem (BSD-3-Clause); the
+license text is in `LICENSES/scikit-fem-BSD-3-Clause.txt` and is included in
+the wheels.
 
 ## Known limitations
 
@@ -213,3 +379,24 @@ workflow `.github/workflows/wheels.yml` runs both steps.
   arbitrary per-quadrature-point arrays.
 * Interior-facet terms (`jump`/`average`) are not implemented; a `FacetBasis`
   on interior facets integrates from one side only.
+* Mesh files:
+  * Second-order Gmsh/VTK cells are read as linear cells.
+  * Meshes that mix cell types (triangles with quadrilaterals) are rejected,
+    as are prisms and pyramids.
+  * XDMF, Abaqus `.inp`, MED and the other meshio formats are not supported.
+    Use meshio and `Mesh(p, t)`, or `Mesh.from_skfem`.
+* `Basis(..., elements=...)` (a basis on a subset of elements) is not
+  implemented. Use subdomain-dependent coefficients in forms, such as
+  `np.sign(...)` of `w.x`.
+* The Workbench needs a browser with module workers, which every current
+  browser has. Some embedding pages block its file downloads.
+
+## Roadmap
+
+* `Basis(mesh, elem, elements=...)` and `FacetBasis(..., facets='name')`
+  with orientation-aware normals for interior interfaces.
+* Read second-order (curved) cells together with higher-order mappings.
+* `skfemx.io` for XDMF (light data plus HDF5 through h5py where available)
+  and mixed-cell meshes.
+* Streaming VTU output for very large results.
+* Workbench: a file tree for outputs, and opening VTU results in the viewer.

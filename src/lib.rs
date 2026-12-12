@@ -6,8 +6,10 @@ pub mod direct;
 pub mod bench;
 pub mod element;
 pub mod form;
+pub mod io;
 pub mod mesh;
 pub mod quadrature;
+pub mod sample;
 pub mod refcell;
 pub mod sparse;
 
@@ -19,8 +21,10 @@ use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict};
 use refcell::CellType;
 use sparse::Csc;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 fn err(e: String) -> PyErr {
@@ -40,6 +44,10 @@ fn to2d_t<'py, T: numpy::Element + Copy + Default>(py: Python<'py>, n: usize, k:
         }
     }
     to2d(py, k, n, out)
+}
+
+fn tag_dict<'py>(py: Python<'py>, t: &BTreeMap<String, Vec<usize>>) -> BTreeMap<String, Bound<'py, PyArray1<i64>>> {
+    t.iter().map(|(k, v)| (k.clone(), v.iter().map(|&x| x as i64).collect::<Vec<_>>().into_pyarray(py))).collect()
 }
 
 #[pyclass(name = "Mesh", module = "skfemx._core", frozen)]
@@ -85,6 +93,46 @@ impl PyMesh {
             m
         });
         PyMesh { inner }
+    }
+
+    /// Copy with tags added or replaced: dicts of index lists.
+    #[pyo3(signature = (boundaries=None, subdomains=None, orientations=None))]
+    fn with_tags(
+        &self,
+        boundaries: Option<BTreeMap<String, Vec<usize>>>,
+        subdomains: Option<BTreeMap<String, Vec<usize>>>,
+        orientations: Option<BTreeMap<String, Vec<u8>>>,
+    ) -> PyResult<PyMesh> {
+        let tags = mesh::Tags {
+            boundaries: boundaries.unwrap_or_default(),
+            subdomains: subdomains.unwrap_or_default(),
+            orientations: orientations.unwrap_or_default(),
+        };
+        Ok(PyMesh { inner: Arc::new(self.inner.with_tags(tags).map_err(err)?) })
+    }
+    fn boundaries<'py>(&self, py: Python<'py>) -> BTreeMap<String, Bound<'py, PyArray1<i64>>> {
+        tag_dict(py, &self.inner.tags.boundaries)
+    }
+    fn subdomains<'py>(&self, py: Python<'py>) -> BTreeMap<String, Bound<'py, PyArray1<i64>>> {
+        tag_dict(py, &self.inner.tags.subdomains)
+    }
+    fn orientations<'py>(&self, py: Python<'py>) -> BTreeMap<String, Bound<'py, PyArray1<u8>>> {
+        self.inner.tags.orientations.iter().map(|(k, v)| (k.clone(), v.clone().into_pyarray(py))).collect()
+    }
+    /// Facet index of each column of vertex indices (shape (nvf, n)), -1 if none.
+    fn find_facets<'py>(&self, py: Python<'py>, verts: PyReadonlyArray2<i64>) -> Bound<'py, PyArray1<i64>> {
+        let v = verts.as_array();
+        let out: Vec<i64> = (0..v.shape()[1])
+            .map(|j| {
+                let col: Vec<usize> = (0..v.shape()[0]).map(|i| v[[i, j]].max(0) as usize).collect();
+                self.inner.find_facet(&col).map_or(-1, |f| f as i64)
+            })
+            .collect();
+        out.into_pyarray(py)
+    }
+    fn element_midpoints<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        let m = self.inner.element_midpoints();
+        to2d_t(py, self.inner.nelems(), self.inner.dim, &m)
     }
 
     #[getter]
@@ -209,6 +257,53 @@ impl PyBasis {
         let l: Vec<i64> = fd.iter().map(|x| x.1 as i64).collect();
         Ok((g.into_pyarray(py), l.into_pyarray(py)))
     }
+    /// sample(x, refpoints (dim, nloc), elements, grads) -> (points
+    /// (nel * nloc, dim), values (ncomp, nel * nloc) or None, gradients
+    /// (ncomp, dim, nel * nloc) or None)
+    #[pyo3(signature = (x, refpoints, elements, grads=false))]
+    fn sample<'py>(
+        &self,
+        py: Python<'py>,
+        x: Option<PyReadonlyArray1<'py, f64>>,
+        refpoints: PyReadonlyArray2<'py, f64>,
+        elements: Vec<usize>,
+        grads: bool,
+    ) -> PyResult<(Bound<'py, PyArray2<f64>>, Option<Bound<'py, PyArray2<f64>>>, Option<Bound<'py, PyAny>>)> {
+        let r = refpoints.as_array();
+        let dim = self.inner.mesh.dim;
+        if r.shape()[0] != dim {
+            return Err(err(format!("refpoints must have shape ({dim}, n)")));
+        }
+        let xi: Vec<[f64; 3]> = (0..r.shape()[1])
+            .map(|q| {
+                let mut a = [0.0; 3];
+                for d in 0..dim {
+                    a[d] = r[[d, q]];
+                }
+                a
+            })
+            .collect();
+        let xv: Option<Vec<f64>> = match &x {
+            Some(a) => Some(a.as_array().iter().copied().collect()),
+            None => None,
+        };
+        let b = Arc::clone(&self.inner);
+        let s = py.detach(move || sample::sample(&b, xv.as_deref(), &xi, &elements, grads)).map_err(err)?;
+        let npts = s.points.len() / dim;
+        let pts = to2d(py, npts, dim, s.points);
+        if x.is_none() {
+            return Ok((pts, None, None));
+        }
+        let vals = to2d(py, s.ncomp, npts, s.values);
+        let g = if grads {
+            let a = numpy::ndarray::Array3::from_shape_vec((s.ncomp, dim, npts), s.grads).unwrap();
+            Some(a.into_pyarray(py).into_any())
+        } else {
+            None
+        };
+        Ok((pts, Some(vals), g))
+    }
+
     /// Map from the global numbering of component `c` (as a standalone
     /// element) to the global dofs of this (composite) basis.
     fn component_dofs<'py>(&self, py: Python<'py>, c: usize) -> PyResult<Bound<'py, PyArray1<i64>>> {
@@ -541,6 +636,118 @@ fn bench_energy<'py>(py: Python<'py>, form: &PyEnergy, model: &str, method: &str
     Ok((to2d(py, n, bench::NOUT, out), t))
 }
 
+fn fields_to_py<'py>(py: Python<'py>, fields: &[io::Field]) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    for f in fields {
+        let n = if f.ncomp == 0 { 0 } else { f.data.len() / f.ncomp };
+        if f.int {
+            let v: Vec<i64> = f.data.iter().map(|&x| x as i64).collect();
+            if f.ncomp == 1 {
+                d.set_item(&f.name, v.into_pyarray(py))?;
+            } else {
+                d.set_item(&f.name, to2d(py, n, f.ncomp, v))?;
+            }
+        } else if f.ncomp == 1 {
+            d.set_item(&f.name, f.data.clone().into_pyarray(py))?;
+        } else {
+            d.set_item(&f.name, to2d(py, n, f.ncomp, f.data.clone()))?;
+        }
+    }
+    Ok(d)
+}
+
+type FieldIn<'py> = (String, PyReadonlyArray2<'py, f64>, bool);
+
+fn fields_from_py(fields: Vec<FieldIn<'_>>) -> PyResult<Vec<io::Field>> {
+    fields
+        .into_iter()
+        .map(|(name, a, int)| {
+            let a = a.as_array();
+            let ncomp = a.shape()[1];
+            Ok(io::Field { name, ncomp, data: a.iter().copied().collect(), int })
+        })
+        .collect()
+}
+
+/// read_mesh(format, data, cell_type=None, read_data=True) -> dict with the
+/// Rust mesh (tags included), p, t, cell_type, point_data, cell_data and
+/// warnings. With read_data=False the point and cell data are skipped (the
+/// fields that carry tags are still read) and returned empty.
+#[pyfunction]
+#[pyo3(signature = (format, data, cell_type=None, read_data=true))]
+fn read_mesh<'py>(py: Python<'py>, format: &str, data: &[u8], cell_type: Option<&str>, read_data: bool) -> PyResult<Bound<'py, PyDict>> {
+    let force = match cell_type {
+        None => None,
+        Some(k) => Some(io::Kind::of_cell(CellType::from_str(k).ok_or_else(|| err(format!("unknown cell type '{k}'")))?)),
+    };
+    let fmt = format.to_string();
+    let bytes = data.to_vec();
+    let out = py
+        .detach(move || {
+            let raw = match fmt.as_str() {
+                "gmsh" => io::gmsh::read(&bytes, read_data),
+                "vtk" => io::vtk::read_legacy(&bytes, read_data),
+                "vtu" => io::vtk::read_xml(&bytes, read_data),
+                _ => Err(format!("unknown mesh format '{fmt}'")),
+            }?;
+            io::build(raw, force)
+        })
+        .map_err(err)?;
+    let d = PyDict::new(py);
+    let m = Arc::new(out.mesh);
+    let pm = PyMesh { inner: Arc::clone(&m) };
+    d.set_item("cell_type", m.cell.name())?;
+    d.set_item("p", pm.p(py))?;
+    d.set_item("t", pm.t(py))?;
+    d.set_item("boundaries", pm.boundaries(py))?;
+    d.set_item("subdomains", pm.subdomains(py))?;
+    d.set_item("orientations", pm.orientations(py))?;
+    d.set_item("point_data", fields_to_py(py, &out.point_data)?)?;
+    d.set_item("cell_data", fields_to_py(py, &out.cell_data)?)?;
+    d.set_item("warnings", out.warnings)?;
+    d.set_item("mesh", Py::new(py, pm)?)?;
+    Ok(d)
+}
+
+/// write_mesh(format, mesh, point_data, cell_data, binary, compress, skfem_tags) -> bytes
+/// where fields are [(name, array of shape (n, ncomp), is_int)].
+#[pyfunction]
+#[pyo3(signature = (format, mesh, point_data, cell_data, binary=false, compress=false, skfem_tags=true))]
+fn write_mesh<'py>(
+    py: Python<'py>,
+    format: &str,
+    mesh: &PyMesh,
+    point_data: Vec<FieldIn<'py>>,
+    cell_data: Vec<FieldIn<'py>>,
+    binary: bool,
+    compress: bool,
+    skfem_tags: bool,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let pd = fields_from_py(point_data)?;
+    let cd = fields_from_py(cell_data)?;
+    let m = Arc::clone(&mesh.inner);
+    let fmt = format.to_string();
+    let buf = py
+        .detach(move || match fmt.as_str() {
+            "msh41" => io::gmsh::write(&m, &pd, &cd, true, binary),
+            "msh22" => io::gmsh::write(&m, &pd, &cd, false, binary),
+            "vtk" => io::vtk::write_legacy(&m, &pd, &cd, binary, skfem_tags),
+            "vtu" => io::vtk::write_xml(&m, &pd, &cd, binary, compress, skfem_tags),
+            _ => Err(format!("unknown mesh format '{fmt}'")),
+        })
+        .map_err(err)?;
+    Ok(PyBytes::new(py, &buf))
+}
+
+/// scikit-fem's point welding (see `skfemx.visuals.data`)
+#[pyfunction]
+fn weld<'py>(py: Python<'py>, points: PyReadonlyArray2<'py, f64>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+    let a = points.as_array();
+    let gdim = a.shape()[1];
+    let v: Vec<f64> = a.iter().copied().collect();
+    Ok(sample::weld(&v, gdim).into_pyarray(py))
+}
+
 #[pyfunction]
 fn func_names() -> Vec<&'static str> {
     form::FUNCS.to_vec()
@@ -565,6 +772,9 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(assemble_linear, m)?)?;
     m.add_function(wrap_pyfunction!(assemble_functional, m)?)?;
     m.add_function(wrap_pyfunction!(func_names, m)?)?;
+    m.add_function(wrap_pyfunction!(read_mesh, m)?)?;
+    m.add_function(wrap_pyfunction!(weld, m)?)?;
+    m.add_function(wrap_pyfunction!(write_mesh, m)?)?;
     m.add_function(wrap_pyfunction!(parallel_enabled, m)?)?;
     #[cfg(feature = "bench")]
     {
