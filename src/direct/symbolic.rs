@@ -154,7 +154,24 @@ pub fn postorder(parent: &[usize]) -> Vec<usize> {
 
 // ------------------------------------------------------------- orderings --
 
-fn amd_order(g: &Graph) -> Option<Vec<usize>> {
+/// AMD ordering of the graph (skfemx's port of SuiteSparse AMD, `amd.rs`).
+fn amd_order(g: &Graph) -> Vec<usize> {
+    super::amd::amd_order(g.n, &g.xadj, &g.adj)
+}
+
+/// AMD ordering of the pattern of A + A^T, by skfemx's port or (temporarily,
+/// for comparisons) by faer.
+pub fn amd_of_csc(n: usize, colptr: &[usize], rowidx: &[usize], faer: bool) -> Vec<usize> {
+    let g = Graph::from_csc(n, colptr, rowidx);
+    if faer {
+        faer_amd_order(&g).expect("faer AMD failed")
+    } else {
+        amd_order(&g)
+    }
+}
+
+/// faer's AMD (reference for the port; removed together with faer)
+pub fn faer_amd_order(g: &Graph) -> Option<Vec<usize>> {
     let n = g.n;
     if n == 0 {
         return Some(vec![]);
@@ -638,15 +655,11 @@ impl Symbolic {
             (parent, cc)
         };
         let run_amd = |cands: &mut Vec<_>| -> f64 {
-            match amd_order(&g) {
-                Some(p) => {
-                    let pc = counts_of(&p);
-                    let fl = flops_of(&pc.1);
-                    cands.push(("amd", p, Some(pc)));
-                    fl
-                }
-                None => f64::INFINITY,
-            }
+            let p = amd_order(&g);
+            let pc = counts_of(&p);
+            let fl = flops_of(&pc.1);
+            cands.push(("amd", p, Some(pc)));
+            fl
         };
         let user_given = user.is_some();
         if let Some(u) = user {
