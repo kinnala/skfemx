@@ -117,6 +117,27 @@ class AbstractBasis:
         x = np.asarray(x)
         return [(x[ix], b) for ix, b in zip(self.split_indices(), self.split_bases())]
 
+    # -- visualization --------------------------------------------------------
+    def plot(self, x, visuals=None, **kwargs):
+        """Interactive plot of a DOF vector (``skfemx.visuals.web.plot``)."""
+        from .visuals import get_backend
+        return get_backend(visuals).plot(self, x, **kwargs)
+
+    def plot3(self, x, visuals=None, **kwargs):
+        """Plot with the field as elevation (two-dimensional meshes)."""
+        from .visuals import get_backend
+        return get_backend(visuals).plot3(self, x, **kwargs)
+
+    def draw(self, visuals=None, **kwargs):
+        """Interactive plot of the mesh."""
+        from .visuals import get_backend
+        return get_backend(visuals).draw(self.mesh, **kwargs)
+
+    def sample(self, x=None, nrefs=None, elements=None):
+        """Sample a DOF vector for visualization (``skfemx.visuals.data.sample``)."""
+        from .visuals.data import sample
+        return sample(self, x, nrefs=nrefs, elements=elements)
+
     def __repr__(self):
         kind = "FacetBasis" if self._is_facet else "CellBasis"
         return f"<{kind}({type(self.mesh).__name__}, {self.elem!r})>"

@@ -369,6 +369,17 @@ class Mesh:
             sm = sm.with_subdomains({k: v for k, v in s.items()})
         return sm
 
+    def draw(self, visuals=None, **kwargs):
+        """Interactive plot of the mesh (``skfemx.visuals.web.draw``)."""
+        from .visuals import get_backend
+        return get_backend(visuals).draw(self, **kwargs)
+
+    def plot(self, x, visuals=None, **kwargs):
+        """Interactive plot of vertex or element values
+        (``skfemx.visuals.web.plot``)."""
+        from .visuals import get_backend
+        return get_backend(visuals).plot(self, x, **kwargs)
+
     @classmethod
     def load(cls, filename, **kwargs):
         """Read a mesh file (Gmsh ``.msh``, VTK ``.vtk``/``.vtu``)."""

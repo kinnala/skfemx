@@ -9,6 +9,7 @@ pub mod form;
 pub mod io;
 pub mod mesh;
 pub mod quadrature;
+pub mod sample;
 pub mod refcell;
 pub mod sparse;
 
@@ -256,6 +257,53 @@ impl PyBasis {
         let l: Vec<i64> = fd.iter().map(|x| x.1 as i64).collect();
         Ok((g.into_pyarray(py), l.into_pyarray(py)))
     }
+    /// sample(x, refpoints (dim, nloc), elements, grads) -> (points
+    /// (nel * nloc, dim), values (ncomp, nel * nloc) or None, gradients
+    /// (ncomp, dim, nel * nloc) or None)
+    #[pyo3(signature = (x, refpoints, elements, grads=false))]
+    fn sample<'py>(
+        &self,
+        py: Python<'py>,
+        x: Option<PyReadonlyArray1<'py, f64>>,
+        refpoints: PyReadonlyArray2<'py, f64>,
+        elements: Vec<usize>,
+        grads: bool,
+    ) -> PyResult<(Bound<'py, PyArray2<f64>>, Option<Bound<'py, PyArray2<f64>>>, Option<Bound<'py, PyAny>>)> {
+        let r = refpoints.as_array();
+        let dim = self.inner.mesh.dim;
+        if r.shape()[0] != dim {
+            return Err(err(format!("refpoints must have shape ({dim}, n)")));
+        }
+        let xi: Vec<[f64; 3]> = (0..r.shape()[1])
+            .map(|q| {
+                let mut a = [0.0; 3];
+                for d in 0..dim {
+                    a[d] = r[[d, q]];
+                }
+                a
+            })
+            .collect();
+        let xv: Option<Vec<f64>> = match &x {
+            Some(a) => Some(a.as_array().iter().copied().collect()),
+            None => None,
+        };
+        let b = Arc::clone(&self.inner);
+        let s = py.detach(move || sample::sample(&b, xv.as_deref(), &xi, &elements, grads)).map_err(err)?;
+        let npts = s.points.len() / dim;
+        let pts = to2d(py, npts, dim, s.points);
+        if x.is_none() {
+            return Ok((pts, None, None));
+        }
+        let vals = to2d(py, s.ncomp, npts, s.values);
+        let g = if grads {
+            let a = numpy::ndarray::Array3::from_shape_vec((s.ncomp, dim, npts), s.grads).unwrap();
+            Some(a.into_pyarray(py).into_any())
+        } else {
+            None
+        };
+        Ok((pts, Some(vals), g))
+    }
+
     /// Map from the global numbering of component `c` (as a standalone
     /// element) to the global dofs of this (composite) basis.
     fn component_dofs<'py>(&self, py: Python<'py>, c: usize) -> PyResult<Bound<'py, PyArray1<i64>>> {
@@ -689,6 +737,15 @@ fn write_mesh<'py>(
     Ok(PyBytes::new(py, &buf))
 }
 
+/// scikit-fem's point welding (see `skfemx.visuals.data`)
+#[pyfunction]
+fn weld<'py>(py: Python<'py>, points: PyReadonlyArray2<'py, f64>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+    let a = points.as_array();
+    let gdim = a.shape()[1];
+    let v: Vec<f64> = a.iter().copied().collect();
+    Ok(sample::weld(&v, gdim).into_pyarray(py))
+}
+
 #[pyfunction]
 fn func_names() -> Vec<&'static str> {
     form::FUNCS.to_vec()
@@ -714,6 +771,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(assemble_functional, m)?)?;
     m.add_function(wrap_pyfunction!(func_names, m)?)?;
     m.add_function(wrap_pyfunction!(read_mesh, m)?)?;
+    m.add_function(wrap_pyfunction!(weld, m)?)?;
     m.add_function(wrap_pyfunction!(write_mesh, m)?)?;
     m.add_function(wrap_pyfunction!(parallel_enabled, m)?)?;
     #[cfg(feature = "bench")]
