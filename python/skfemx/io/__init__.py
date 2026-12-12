@@ -10,6 +10,11 @@ from pathlib import Path
 
 from . import _common, gmsh, vtk
 
+#: scikit-fem's map from its hexahedron vertex order to the VTK/Gmsh order:
+#: ``t_file = t[HEX_MAPPING]``; the inverse is used when reading
+HEX_MAPPING = [0, 3, 6, 2, 1, 5, 7, 4]
+INV_HEX_MAPPING = [0, 4, 3, 1, 7, 5, 2, 6]
+
 _FORMATS = {
     ".msh": "gmsh", ".msh2": "gmsh22", ".msh4": "gmsh", ".vtk": "vtk", ".vtu": "vtu",
 }
@@ -147,4 +152,4 @@ def save(mesh, filename, point_data=None, cell_data=None, file_format=None, bina
                      encode_cell_data=encode_cell_data)
 
 
-__all__ = ["load", "save", "gmsh", "vtk"]
+__all__ = ["load", "save", "gmsh", "vtk", "HEX_MAPPING", "INV_HEX_MAPPING"]

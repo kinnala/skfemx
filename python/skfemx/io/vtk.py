@@ -41,6 +41,8 @@ def write(filename, mesh, point_data=None, cell_data=None, format=None, binary=N
         format = "vtk" if name.lower().endswith(".vtk") else "vtu"
     if format == "vtu":
         b = (not ascii) if binary is None else bool(binary)
+        if compress and not b:
+            raise ValueError("compress=True needs binary output (not ascii=True)")
     elif format == "vtk":
         b = bool(binary)
     else:

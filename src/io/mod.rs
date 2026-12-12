@@ -411,10 +411,15 @@ pub fn build(raw: Raw, force: Option<Kind>) -> Result<Out, String> {
                     let mut pairs: Vec<(usize, u8)> = vec![];
                     for e in 0..ne {
                         let bits = f.data[e] as i64;
-                        for k in 0..nfc {
+                        if bits == 0 {
+                            continue;
+                        }
+                        let lfs = skfem_local_facets(&mesh, e);
+                        for (k, fv) in lfs.iter().enumerate().take(nfc) {
                             if bits & (1 << k) != 0 {
-                                let fi = topo.t2f[e * nfc + k];
-                                pairs.push((fi, (topo.f2t[fi][0] != e) as u8));
+                                if let Some(fi) = mesh.find_facet(fv) {
+                                    pairs.push((fi, (topo.f2t[fi][0] != e) as u8));
+                                }
                             }
                         }
                     }
@@ -500,6 +505,17 @@ pub fn file_cell(mesh: &Mesh, e: usize) -> Vec<usize> {
     }
 }
 
+/// Vertices of the local facets of element `e` as scikit-fem numbers them:
+/// scikit-fem sorts the vertices of each triangle (`MeshTri1.sort_t`), so
+/// for triangles the local facets refer to the sorted vertices.
+pub fn skfem_local_facets(mesh: &Mesh, e: usize) -> Vec<Vec<usize>> {
+    let mut tv = mesh.cell_vertices(e).to_vec();
+    if mesh.cell == CellType::Tri {
+        tv.sort_unstable();
+    }
+    mesh.cell.facets().iter().map(|f| f.iter().map(|&i| tv[i]).collect()).collect()
+}
+
 /// scikit-fem's encoding of tags as integer cell data (`skfem:s:<name>`,
 /// `skfem:b:<name>`), see `Mesh._encode_cell_data` in scikit-fem.
 pub fn encode_tags(mesh: &Mesh) -> Vec<Field> {
@@ -522,7 +538,17 @@ pub fn encode_tags(mesh: &Mesh) -> Vec<Field> {
                 if topo.f2t[f][side] == NONE {
                     side = 0;
                 }
-                let (e, lf) = (topo.f2t[f][side], topo.f2t_local[f][side]);
+                let e = topo.f2t[f][side];
+                let mut fv = topo.facets[f * topo.nvf..(f + 1) * topo.nvf].to_vec();
+                fv.sort_unstable();
+                let lf = skfem_local_facets(mesh, e)
+                    .iter()
+                    .position(|g| {
+                        let mut g = g.clone();
+                        g.sort_unstable();
+                        g == fv
+                    })
+                    .unwrap_or(topo.f2t_local[f][side]);
                 d[e] |= 1 << lf;
             }
             out.push(Field { name: format!("skfem:b:{k}"), ncomp: 1, data: d.iter().map(|&x| x as f64).collect(), int: true });
