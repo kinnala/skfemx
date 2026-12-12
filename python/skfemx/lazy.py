@@ -408,6 +408,8 @@ def condense(A, b=None, x=None, I=None, D=None, expand=True):
         I = as_lazy_dofs(I)
     xl = Zeros(A) if x is None else x
     AII = CondensedMatrix(A, I)
+    if b is None and x is not None:
+        b = Zeros(A)   # as scikit-fem: condense(A, x=x, D=D) has a zero load
     if b is None:
         return AII
     bI = CondensedVector(A, b, xl, I)

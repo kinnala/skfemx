@@ -1,0 +1,1688 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>skfemx Workbench</title>
+<meta name="claude:search" content="A browser workbench for finite element analysis: a Python script editor next to an interactive plot of meshes and solutions. Scripts run skfemx, a scikit-fem-compatible solver written in Rust and compiled to WebAssembly, inside Pyodide. Like a small IDE or notebook for FEM.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: one-screen workbench. Header strip, then script pane | viewer pane (stacked on phones). */
+:root {
+  --bg: #eef1f4;
+  --panel: #ffffff;
+  --panel-2: #f6f8fa;
+  --ink: #18212b;
+  --muted: #5b6876;
+  --line: #d3dae2;
+  --accent: #0d6a86;
+  --accent-ink: #ffffff;
+  --accent-soft: #d9eef4;
+  --ok: #2f8a4c;
+  --warn: #b7791f;
+  --bad: #c03a2b;
+  --canvas: #fbfcfd;
+  --edge: #1b2733;
+  --mesh-face: #c9d6e2;
+  --err-band: rgba(192, 58, 43, 0.12);
+  --sel: rgba(13, 106, 134, 0.22);
+  /* syntax */
+  --sx-kw: #8b2f8f; --sx-str: #2f7d32; --sx-num: #b4540a; --sx-com: #7b8794;
+  --sx-fn: #1d5fb4; --sx-cls: #0d7a7a; --sx-deco: #a0522d; --sx-bi: #6f42c1; --sx-op: #4a5663;
+  --font-ui: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-code: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  --code-size: 13px;
+  --code-lh: 20px;
+  --radius: 6px;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0f1419; --panel: #151b22; --panel-2: #1a222b; --ink: #dce4eb; --muted: #8b99a8;
+    --line: #2a3542; --accent: #4cb2d0; --accent-ink: #062029; --accent-soft: #163845;
+    --ok: #58b878; --warn: #e0a84a; --bad: #ef6f5f;
+    --canvas: #10161c; --edge: #e4ecf3; --mesh-face: #3a4a5a;
+    --err-band: rgba(239, 111, 95, 0.16); --sel: rgba(76, 178, 208, 0.28);
+    --sx-kw: #d58fe0; --sx-str: #8fcf88; --sx-num: #f0a35e; --sx-com: #6d7b8a;
+    --sx-fn: #79b4f2; --sx-cls: #5fd0c8; --sx-deco: #e4a07a; --sx-bi: #b79cf2; --sx-op: #a9b6c3;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0f1419; --panel: #151b22; --panel-2: #1a222b; --ink: #dce4eb; --muted: #8b99a8;
+  --line: #2a3542; --accent: #4cb2d0; --accent-ink: #062029; --accent-soft: #163845;
+  --ok: #58b878; --warn: #e0a84a; --bad: #ef6f5f;
+  --canvas: #10161c; --edge: #e4ecf3; --mesh-face: #3a4a5a;
+  --err-band: rgba(239, 111, 95, 0.16); --sel: rgba(76, 178, 208, 0.28);
+  --sx-kw: #d58fe0; --sx-str: #8fcf88; --sx-num: #f0a35e; --sx-com: #6d7b8a;
+  --sx-fn: #79b4f2; --sx-cls: #5fd0c8; --sx-deco: #e4a07a; --sx-bi: #b79cf2; --sx-op: #a9b6c3;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 14px/1.4 var(--font-ui);
+  display: flex; flex-direction: column; overflow: hidden;
+}
+button, select, input { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* ---------- header ---------- */
+header {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px;
+  padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--panel);
+}
+.brand { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.brand h1 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: 0.01em; white-space: nowrap; }
+.brand h1 span { color: var(--accent); }
+.status {
+  display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted);
+  padding: 3px 10px 3px 8px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel-2);
+  max-width: 46ch; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.status::before {
+  content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--warn); flex: none;
+}
+.status[data-state="ready"]::before { background: var(--ok); }
+.status[data-state="busy"]::before { background: var(--accent); animation: pulse 1s ease-in-out infinite; }
+.status[data-state="loading"]::before { animation: pulse 1.2s ease-in-out infinite; }
+.status[data-state="error"]::before { background: var(--bad); }
+@keyframes pulse { 50% { opacity: 0.3; } }
+@media (prefers-reduced-motion: reduce) { .status::before { animation: none !important; } }
+.controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }
+.field-lbl { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+select, .btn, input[type="number"] {
+  height: 30px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel);
+  padding: 0 8px; font-size: 13px;
+}
+select { padding-right: 4px; max-width: 100%; }
+.btn { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; padding: 0 12px; background: var(--panel-2); }
+.btn:hover { border-color: var(--muted); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.btn.primary:hover { filter: brightness(1.08); }
+.btn:disabled { opacity: 0.5; cursor: default; }
+.btn.danger { color: var(--bad); }
+kbd { font: 11px var(--font-code); opacity: 0.75; }
+
+/* ---------- main split ---------- */
+main {
+  flex: 1; min-height: 0; display: grid;
+  grid-template-columns: minmax(280px, var(--left, 44%)) 6px minmax(0, 1fr);
+}
+.pane { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--panel); }
+.splitter { cursor: col-resize; background: var(--bg); border-left: 1px solid var(--line); border-right: 1px solid var(--line); }
+.splitter:hover, .splitter.drag { background: var(--accent-soft); }
+.pane-head {
+  display: flex; align-items: center; gap: 8px; padding: 6px 12px; min-height: 36px;
+  border-bottom: 1px solid var(--line); font-size: 12px; color: var(--muted);
+}
+.pane-head b { color: var(--ink); font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; font-size: 11px; }
+.pane-head .spacer { flex: 1; }
+
+/* ---------- editor ---------- */
+.editor { flex: 1; min-height: 0; display: flex; position: relative; background: var(--panel-2); font: var(--code-size)/var(--code-lh) var(--font-code); }
+.gutter {
+  flex: none; width: 46px; overflow: hidden; color: var(--muted); text-align: right; user-select: none;
+  border-right: 1px solid var(--line); background: var(--panel);
+}
+.gutter-inner { padding: 10px 8px 10px 0; will-change: transform; }
+.gutter-inner div { height: var(--code-lh); font-variant-numeric: tabular-nums; opacity: 0.7; }
+.gutter-inner div.err { color: var(--bad); opacity: 1; font-weight: 500; }
+.code-wrap { position: relative; flex: 1; min-width: 0; overflow: hidden; }
+.code-wrap pre, .code-wrap textarea {
+  position: absolute; inset: 0; margin: 0; padding: 10px 14px; border: 0;
+  font: inherit; white-space: pre; tab-size: 4; letter-spacing: 0; overflow: auto;
+}
+.code-wrap pre { pointer-events: none; color: var(--ink); overflow: hidden; }
+.code-wrap textarea {
+  resize: none; background: transparent; color: transparent; caret-color: var(--ink);
+  outline: none; -webkit-text-fill-color: transparent;
+}
+.code-wrap textarea::selection { background: var(--sel); -webkit-text-fill-color: transparent; }
+.err-band { position: absolute; left: 0; right: 0; height: var(--code-lh); background: var(--err-band); pointer-events: none; border-left: 3px solid var(--bad); }
+.t-kw { color: var(--sx-kw); font-weight: 500; }
+.t-str { color: var(--sx-str); }
+.t-num { color: var(--sx-num); }
+.t-com { color: var(--sx-com); font-style: italic; }
+.t-fn { color: var(--sx-fn); }
+.t-def { color: var(--sx-fn); font-weight: 500; }
+.t-cls { color: var(--sx-cls); }
+.t-deco { color: var(--sx-deco); }
+.t-bi { color: var(--sx-bi); }
+.t-op { color: var(--sx-op); }
+.t-self { color: var(--sx-kw); font-style: italic; }
+
+/* ---------- console ---------- */
+.console-wrap { flex: none; height: 30%; min-height: 90px; display: flex; flex-direction: column; border-top: 1px solid var(--line); }
+.console {
+  flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 8px 12px; background: var(--panel);
+  font: 12px/1.5 var(--font-code); white-space: pre-wrap; word-break: break-word;
+}
+.console .err { color: var(--bad); }
+.console .info { color: var(--muted); }
+.console .ok { color: var(--ok); }
+
+/* ---------- script source + files ---------- */
+.src-link { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-family: var(--font-code); font-size: 11.5px; }
+a.src-link { color: var(--accent); text-decoration: none; }
+a.src-link:hover { text-decoration: underline; }
+.files {
+  flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 12px;
+  border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); max-height: 84px; overflow: auto;
+}
+.files b { color: var(--ink); font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; font-size: 11px; margin-right: 2px; }
+.btn.small { height: 24px; font-size: 12px; padding: 0 8px; }
+.chip {
+  display: inline-flex; align-items: center; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--panel-2); overflow: hidden; font-family: var(--font-code); font-size: 11.5px; color: var(--ink);
+}
+.chip button { border: 0; background: none; cursor: pointer; height: 22px; padding: 0 8px; font: inherit; color: inherit; }
+.chip button:hover { background: var(--accent-soft); }
+.chip button.x { padding: 0 7px 0 5px; color: var(--muted); border-left: 1px solid var(--line); }
+.chip button.x:hover { color: var(--bad); }
+.chip small { color: var(--muted); margin-left: 6px; font-size: 10.5px; }
+.chip.out { border-style: dashed; }
+.chip.out button:first-child::before { content: "⤓ "; color: var(--accent); }
+.pane.left.dropping { outline: 2px dashed var(--accent); outline-offset: -4px; }
+
+/* ---------- "open from GitHub" dialog ---------- */
+dialog {
+  width: min(640px, calc(100vw - 32px)); max-height: min(640px, calc(100vh - 32px)); padding: 0;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--ink);
+  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.3);
+}
+dialog[open] { display: flex; flex-direction: column; }
+dialog::backdrop { background: rgba(10, 16, 24, 0.45); }
+.dlg-head { display: flex; align-items: center; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+.dlg-head h2 { margin: 0; font-size: 14px; font-weight: 600; flex: 1; }
+.dlg-body { padding: 12px 16px; display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+.dlg-row { display: flex; gap: 8px; }
+.dlg-body > :not(.file-list) { flex: none; }
+.dlg-row input { flex: 1; min-width: 0; }
+input[type="text"], input[type="search"] {
+  height: 30px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel-2);
+  padding: 0 8px; font-size: 13px;
+}
+#srcInput { font-family: var(--font-code); font-size: 12.5px; }
+.dlg-hint { font-size: 12px; color: var(--muted); }
+.dlg-hint code { font: 11.5px var(--font-code); color: var(--ink); }
+.dlg-status { font-size: 12px; color: var(--muted); min-height: 17px; }
+.dlg-status.err { color: var(--bad); }
+.file-list {
+  list-style: none; margin: 0; padding: 0; overflow: auto; min-height: 60px; flex: 1;
+  border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel-2);
+}
+.file-list:empty { display: none; }
+.file-list button {
+  display: flex; width: 100%; gap: 10px; align-items: baseline; text-align: left; border: 0; background: none;
+  cursor: pointer; padding: 5px 10px; font: 12.5px var(--font-code); border-bottom: 1px solid var(--line);
+}
+.file-list li:last-child button { border-bottom: 0; }
+.file-list button:hover, .file-list button:focus-visible { background: var(--accent-soft); }
+.file-list small { margin-left: auto; color: var(--muted); font-size: 11px; white-space: nowrap; }
+.file-list .dir { color: var(--muted); }
+
+/* ---------- viewer (skfemx.visuals.web viewer.js is mounted into #viewerHost) ---------- */
+.viewer-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 4px 12px; min-height: 36px; border-bottom: 1px solid var(--line); }
+.viewer-bar .grp { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); min-width: 0; }
+.viewer-bar b { color: var(--ink); font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; font-size: 11px; }
+.viewer-bar select { height: 26px; font-size: 12px; }
+.viewer-bar .spacer { flex: 1; }
+#dataSel { max-width: 30em; font-family: var(--font-code); }
+.stage { position: relative; flex: 1; min-height: 0; background: var(--canvas); overflow: hidden; }
+#viewerHost { position: absolute; inset: 0; }
+/* blend the viewer into the workbench palette (it follows the same light/dark switch) */
+#viewerHost .skv {
+  --skv-bg: var(--panel); --skv-canvas: var(--canvas); --skv-ink: var(--ink); --skv-muted: var(--muted);
+  --skv-line: var(--line); --skv-accent: var(--accent); --skv-face: var(--mesh-face);
+  --skv-ctl: var(--panel); --skv-ctl-line: var(--line);
+  border: 0; border-radius: 0; font-family: var(--font-ui);
+}
+.empty {
+  position: absolute; inset: 0; display: grid; place-content: center; text-align: center; gap: 6px;
+  color: var(--muted); padding: 24px; pointer-events: none; background: var(--canvas);
+}
+.empty strong { color: var(--ink); font-weight: 600; font-size: 15px; }
+.empty .bar { width: 220px; height: 3px; background: var(--line); border-radius: 2px; overflow: hidden; margin: 6px auto 0; }
+.empty .bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width 0.3s; }
+
+@media (max-width: 820px) {
+  body { overflow: auto; height: auto; }
+  main { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto; }
+  .splitter { display: none; }
+  .pane.left { height: 68vh; }
+  .pane.right { height: 75vh; border-top: 1px solid var(--line); }
+  .controls { margin-left: 0; }
+  #dataSel { max-width: 100%; }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1><span>skfemx</span> Workbench</h1>
+    <div id="status" class="status" data-state="loading" role="status" aria-live="polite">Starting Pyodide…</div>
+  </div>
+  <div class="controls">
+    <label class="field-lbl" for="exSel">Example
+      <select id="exSel" title="Replace the script with a built-in skfemx example"></select>
+    </label>
+    <button id="openBtn" class="btn" title="Load a Python script from a GitHub repository">Open from GitHub…</button>
+    <label class="field-lbl" for="meshSel">Mesh
+      <select id="meshSel" title='Rewrites the "m = …" line of the script'></select>
+    </label>
+    <button id="runBtn" class="btn primary" disabled title="Run script (Ctrl/⌘ + Enter)">Run <kbd>⌘↵</kbd></button>
+    <button id="stopBtn" class="btn danger" hidden title="Terminate the Python worker and restart it">Stop</button>
+  </div>
+</header>
+
+<main id="main">
+  <section class="pane left" id="leftPane" aria-label="Script">
+    <div class="pane-head"><b>Script</b><span id="cursorPos">Ln 1, Col 1</span><span class="spacer"></span><span id="srcLink" class="src-link">built-in starter</span></div>
+    <div class="editor">
+      <div class="gutter"><div class="gutter-inner" id="gutter"></div></div>
+      <div class="code-wrap">
+        <pre id="hl" aria-hidden="true"></pre>
+        <div id="errBand" class="err-band" hidden></div>
+        <textarea id="code" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off" aria-label="Python script"></textarea>
+      </div>
+    </div>
+    <div class="files" id="files">
+      <b>Files</b>
+      <button id="uploadBtn" class="btn small" title="Upload mesh files (Gmsh .msh, legacy .vtk, .vtu); also drop files here. Mesh.load and Mesh.save read and write them in skfemx (Rust)">Upload mesh…</button>
+      <input id="fileInput" type="file" multiple hidden>
+      <span id="fileChips" style="display:contents"></span>
+      <span id="filesHint">Uploaded files can be read by the script, e.g. <code style="font:11.5px var(--font-code);color:var(--ink)">Mesh.load('name.msh')</code>; files the script writes (<code style="font:11.5px var(--font-code);color:var(--ink)">m.save('u.vtu', …)</code>) appear here for download</span>
+    </div>
+    <div class="console-wrap">
+      <div class="pane-head"><b>Output</b><span class="spacer"></span><button id="clearBtn" class="btn small">Clear</button></div>
+      <pre id="console" class="console" aria-live="polite"></pre>
+    </div>
+  </section>
+  <div class="splitter" id="splitter" role="separator" aria-orientation="vertical" aria-label="Resize panes" tabindex="0"></div>
+  <section class="pane right" aria-label="Viewer">
+    <div class="viewer-bar">
+      <b>Viewer</b>
+      <label class="grp" for="dataSel">Plot <select id="dataSel" disabled><option>—</option></select></label>
+      <label class="grp" for="subSel" title="Number of subdivisions of each element when sampling the fields (shows higher-order and curved elements)">Subdivide
+        <select id="subSel">
+          <option value="-1">auto</option>
+          <option value="0">off</option>
+          <option value="1">1×</option>
+          <option value="2">2×</option>
+          <option value="3">3×</option>
+        </select>
+      </label>
+      <span class="spacer"></span>
+      <span class="grp" id="rendererLbl" title="Renderer used by the web viewer (skfemx.visuals.web)"></span>
+    </div>
+    <div class="stage" id="stage">
+      <div id="viewerHost" hidden></div>
+      <div class="empty" id="empty">
+        <strong id="emptyTitle">Loading Python</strong>
+        <span id="emptyMsg">Pyodide, NumPy and skfemx (Rust compiled to WebAssembly, with its own mesh I/O and web viewer) are downloaded on first use (about /*@STARTUP_MB@*/ MB, cached afterwards). SciPy and scikit-fem are installed only if a script imports scikit-fem.</span>
+        <div class="bar"><i id="loadBar"></i></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<dialog id="srcDlg" aria-labelledby="srcDlgTitle">
+  <div class="dlg-head">
+    <h2 id="srcDlgTitle">Open a script from GitHub</h2>
+    <button id="starterBtn" class="btn small" title="Replace the script with the built-in Poisson example">Starter script</button>
+    <button id="srcClose" class="btn small" aria-label="Close">Close</button>
+  </div>
+  <form class="dlg-body" id="srcForm" method="dialog">
+    <div class="dlg-row">
+      <input id="srcInput" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Repository, folder or file" placeholder="owner/repo/folder  or  a github.com URL">
+      <button id="srcGo" class="btn primary" type="submit">List files</button>
+    </div>
+    <div class="dlg-hint">A public repository, folder or file: <code>owner/repo</code>, <code>owner/repo/folder</code>, <code>owner/repo@branch:path/file.py</code> or any <code>github.com</code> link. Only the script itself is fetched. Scripts that import <code>skfem</code> run with scikit-fem itself, which is then installed on demand together with SciPy (about 25 MB more); change the imports to <code>skfemx</code> to run them with the Rust engine.</div>
+    <input id="srcFilter" type="search" placeholder="Filter files…" aria-label="Filter files" hidden>
+    <div id="srcStatus" class="dlg-status" role="status"></div>
+    <ul id="srcList" class="file-list"></ul>
+  </form>
+</dialog>
+
+<!-- ======================= built-in starter script ======================= -->
+<script type="text/plain" id="starter">
+# Poisson problem:  -Δu = 1 in Ω,  u = 0 on ∂Ω
+# skfemx: the scikit-fem API, assembled and solved in Rust (WebAssembly).
+# The line starting with "m =" is rewritten by the Mesh menu.
+import time
+import numpy as np
+from skfemx import *
+from skfemx.helpers import dot, grad
+
+m = MeshTri.init_sqsymmetric().refined(3)
+
+basis = Basis(m, m.elem())   # P1 / Q1
+
+@BilinearForm
+def laplace(u, v, w):
+    return dot(grad(u), grad(v))
+
+@LinearForm
+def load(v, w):
+    return 1.0 * v
+
+t0 = time.perf_counter()
+A = laplace.assemble(basis)   # lazy: nothing is computed yet
+b = load.assemble(basis)
+u = solve(*condense(A, b, D=basis.get_dofs()))   # assembly + faer LU in Rust
+t1 = time.perf_counter()
+
+print(f"{type(m).__name__}: {m.nelements} elements, {basis.N} dofs")
+print(f"assembled and solved in {1e3 * (t1 - t0):.1f} ms")
+print(f"max u = {u.max():.6f}")
+</script>
+<!-- ======================= Python side helper ======================= -->
+<script type="text/plain" id="py-helper">
+# Helper that runs inside Pyodide next to the user's script.
+# _viz_run(code)          -> JSON: the meshes found in the namespace and the arrays plottable on each,
+#                            the web plots the script itself displayed with .show(), and the output files
+# _viz_payload(i, nrefs)  -> JSON for SkfemViewer.mount (skfemx.visuals.web.plot(...).to_json())
+# Everything is sampled by skfemx itself; scikit-fem objects (if a script imports scikit-fem, which is
+# then installed on demand) are converted to skfemx for plotting.
+import os, sys, json, time, traceback, linecache
+import numpy as np
+import skfemx
+from skfemx.mesh import Mesh as _XMesh
+from skfemx.basis import AbstractBasis as _XBasis, CellBasis as _XCellBasis
+from skfemx.visuals import web as _web
+from skfemx.visuals.data import sample as _sample
+
+WORKDIR = os.environ.get('SKFEMX_WORKBENCH_DIR', '/home/pyodide/work')   # uploads; the scripts' working directory
+os.makedirs(WORKDIR, exist_ok=True)
+_GROUPS = []
+_SHOWN = []
+_MAXCOLS = 24
+_UPLOADS = set()                    # names of uploaded files (not listed as outputs)
+
+
+def _on_show(plot):
+    """WebPlot.show() inside the workbench: display the plot in the viewer pane."""
+    if all(plot is not p for p in _SHOWN):
+        _SHOWN.append(plot)
+    return ''
+
+
+_web._show_hook = _on_show
+
+
+def _patch_skfem(code=''):
+    """Route scikit-fem's own WebPlot.show() into the viewer pane as well."""
+    if 'skfem' not in sys.modules and 'skfem' not in code:
+        return
+    try:
+        import skfem.visuals.web as sw
+    except Exception:
+        return
+    if getattr(sw.WebPlot.show, '_workbench', False):
+        return
+    def show(self, filename=None):
+        return _on_show(self)
+    show._workbench = True
+    sw.WebPlot.show = show
+
+
+def _ename(e):
+    n = type(e).__name__
+    inner = getattr(e, 'elem', None)
+    if inner is not None and n in ('ElementVector', 'ElementDG'):
+        return '%s(%s)' % (n, _ename(inner))
+    return n
+
+
+def _walk(ns):
+    """Yield (label, value) for namespace entries, one level into containers."""
+    for k, v in list(ns.items()):
+        if k.startswith('_') or k in ('In', 'Out'):
+            continue
+        yield k, v
+        if isinstance(v, dict) and len(v) <= 32:
+            for kk, vv in v.items():
+                if isinstance(kk, (str, int)):
+                    yield '%s[%r]' % (k, kk), vv
+        elif isinstance(v, (list, tuple)) and len(v) <= 32:
+            for i, vv in enumerate(v):
+                yield '%s[%d]' % (k, i), vv
+
+
+# ---- scikit-fem -> skfemx, for plotting only ---------------------------------
+# Both libraries share reference cells and local dof ordering, so a scikit-fem
+# dof vector is moved to the skfemx basis element by element:
+#     x_skfemx[rb.element_dofs] = x_skfem[sb.element_dofs]
+_CONV = {}
+
+
+def _skfem_types():
+    sk = sys.modules.get('skfem')
+    if sk is None:
+        return None
+    return sk.Mesh, (sk.CellBasis, sk.FacetBasis)
+
+
+def _x_mesh(sm):
+    hit = _CONV.get(id(sm))
+    if hit is None or hit[0] is not sm:
+        _CONV[id(sm)] = hit = (sm, _XMesh.from_skfem(sm))
+    return hit[1]
+
+
+def _x_elem(se):
+    n = type(se).__name__
+    if n == 'ElementVector':
+        return skfemx.ElementVector(_x_elem(se.elem))
+    return getattr(skfemx, n)()
+
+
+def _x_basis(sb):
+    """(skfemx basis, index map) for a scikit-fem basis, or None."""
+    t = getattr(sb, 'tind', None)
+    if t is not None and len(t) != sb.mesh.nelements:
+        return None
+    try:
+        rb = _XCellBasis(_x_mesh(sb.mesh), _x_elem(sb.elem))
+    except Exception:
+        return None
+    if rb.N != sb.N:
+        return None
+    perm = np.zeros(rb.N, dtype=np.int64)
+    perm[np.asarray(rb.element_dofs)] = np.asarray(sb.element_dofs)
+    return rb, perm
+
+
+def _group(groups, mesh, label):
+    """One plot per mesh."""
+    for g in groups:
+        if g['mesh'] is mesh:
+            return g
+    g = dict(mesh=mesh, label=label, fields={})
+    groups.append(g)
+    return g
+
+
+def _add(g, name, spec):
+    """Add a field to the plot if it can be sampled (probed on one element)."""
+    try:
+        d = _sample(g['mesh'], {name: spec}, nrefs=0, elements=[0])
+    except Exception:
+        return False
+    if not d.point_data:
+        return False
+    g['fields'][name] = spec
+    return True
+
+
+def _inspect(ns):
+    meshes, bases, arrays = [], [], []
+    seen = set()
+    sk = _skfem_types()
+    for name, v in _walk(ns):
+        if sk is not None and isinstance(v, sk[0]):
+            try:
+                v = _x_mesh(v)
+            except Exception:
+                continue
+        elif sk is not None and isinstance(v, sk[1]):
+            hit = _x_basis(v) if v.mesh.nelements else None
+            if hit is not None:
+                rb, perm = hit
+                key = (id(rb.mesh), rb.N, _ename(rb.elem))
+                if key not in seen:
+                    seen.add(key)
+                    bases.append((name, rb, v.N, perm))
+            continue
+        if isinstance(v, _XMesh):
+            if all(v is not m for _, m in meshes):
+                meshes.append((name, v))
+        elif isinstance(v, _XBasis):
+            try:
+                if v._is_facet:
+                    v = _XCellBasis(v.mesh, v.elem)
+                    name += '→cell'
+                key = (id(v.mesh), v.N, _ename(v.elem))
+            except Exception:
+                continue
+            if key not in seen:
+                seen.add(key)
+                bases.append((name, v, v.N, None))
+        elif (isinstance(v, np.ndarray) and v.dtype.kind in 'fiuc'
+              and v.ndim in (1, 2) and v.size > 0):
+            arrays.append((name, v))
+    for name, b, _, _ in bases:
+        if all(b.mesh is not m for _, m in meshes):
+            meshes.append(('%s.mesh' % name, b.mesh))
+
+    groups = []
+    for name, m in meshes:
+        if m.nelements > 0:
+            _group(groups, m, name)
+    labels = {id(m): name for name, m in meshes}
+
+    for aname, a in arrays:
+        a = a.real if a.dtype.kind == 'c' else a
+        a = a.astype(np.float64, copy=False)
+        hit = 0
+        for bname, b, n, perm in bases:
+            g = _group(groups, b.mesh, labels[id(b.mesh)])
+            suffix = ' · %s' % bname if hit or perm is not None else ''
+            pick = (lambda x: x) if perm is None else (lambda x, perm=perm: x[perm])
+            if a.ndim == 1 and a.shape[0] == n:
+                hit += _add(g, aname + suffix, (b, pick(a)))
+            elif a.ndim == 2 and a.shape[0] == n:
+                for j in range(min(a.shape[1], _MAXCOLS)):
+                    hit += _add(g, '%s[:, %d]%s' % (aname, j, suffix), (b, pick(a[:, j])))
+            elif a.ndim == 2 and a.shape[1] == n:
+                for j in range(min(a.shape[0], _MAXCOLS)):
+                    hit += _add(g, '%s[%d]%s' % (aname, j, suffix), (b, pick(a[j])))
+        if hit or a.ndim != 1:
+            continue
+        # plain arrays: one value per vertex or element of a mesh
+        for g in groups:
+            m = g['mesh']
+            if a.shape[0] == m.nvertices:
+                _add(g, aname + ' (vertex values)', a)
+            elif a.shape[0] == m.nelements:
+                _add(g, aname + ' (element values)', a)
+    return groups
+
+
+def _public(groups):
+    out = []
+    for i, g in enumerate(groups):
+        if 'plot' in g:
+            d = g['plot'].data
+            out.append(dict(id=i, label=g['label'], shown=True, fields=d.fields,
+                            mesh=d.meta.get('mesh', d.cell_type),
+                            nelements=int(d.meta.get('nelements', d.nelements))))
+        else:
+            out.append(dict(id=i, label=g['label'], shown=False, fields=list(g['fields']),
+                            mesh=type(g['mesh']).__name__,
+                            nelements=int(g['mesh'].nelements)))
+    return out
+
+
+def _outputs():
+    """Files in the working directory that the scripts wrote (not uploads or examples)."""
+    out = []
+    for root, dirs, files in os.walk(WORKDIR):
+        rel = os.path.relpath(root, WORKDIR)
+        if rel == 'examples' or rel.startswith('examples' + os.sep):
+            continue
+        for f in files:
+            name = f if rel == '.' else os.path.join(rel, f)
+            if name in _UPLOADS or name == 'script.py':
+                continue
+            p = os.path.join(root, f)
+            out.append(dict(name=name, size=os.path.getsize(p), mtime=os.path.getmtime(p)))
+    return sorted(out, key=lambda o: o['name'])
+
+
+def _set_uploads(names):
+    _UPLOADS.clear()
+    _UPLOADS.update(names)
+
+
+def _clean_tb(e):
+    tbe = traceback.TracebackException.from_exception(e)
+    stack = [f for f in tbe.stack if f.filename != __file__ and
+             not f.filename.endswith('viz_helper.py') and f.filename != '<exec>']
+    tbe.stack = traceback.StackSummary.from_list(stack)
+    line = None
+    for f in stack:
+        if f.filename == '<editor>':
+            line = f.lineno
+    if isinstance(e, SyntaxError) and e.filename == '<editor>':
+        line = e.lineno
+    return ''.join(tbe.format()), line
+
+
+def _viz_run(code):
+    global _GROUPS
+    ns = {'__name__': '__main__'}
+    sys.argv = [WORKDIR + '/script.py']
+    os.chdir(WORKDIR)
+    del _SHOWN[:]
+    _patch_skfem(code)
+    err, errline = None, None
+    linecache.cache['<editor>'] = (len(code), None, code.splitlines(True), '<editor>')
+    t0 = time.perf_counter()
+    try:
+        exec(compile(code, '<editor>', 'exec'), ns)
+    except BaseException as e:   # noqa
+        err, errline = _clean_tb(e)
+    elapsed = time.perf_counter() - t0
+    sys.stdout.flush()
+    shown = [dict(plot=p, label=p.options.get('title') or 'plot %d shown by the script' % (i + 1))
+             for i, p in enumerate(_SHOWN)]
+    try:
+        _GROUPS = shown + _inspect(ns)
+        ierr = None
+    except Exception as e:
+        _GROUPS = shown
+        ierr = ''.join(traceback.format_exception(type(e), e, e.__traceback__))
+    return json.dumps(dict(error=err, errline=errline, elapsed=elapsed,
+                           items=_public(_GROUPS), inspect_error=ierr, outputs=_outputs()))
+
+
+def _viz_payload(idx, nrefs=-1):
+    g = _GROUPS[int(idx)]
+    if 'plot' in g:
+        return g['plot'].to_json()
+    kwargs = {}
+    if int(nrefs) >= 0:
+        kwargs['nrefs'] = int(nrefs)
+    plot = _web.plot(g['mesh'], g['fields'] or None, **kwargs)
+    return plot.to_json()
+
+</script>
+
+<!-- ======================= Web Worker running Pyodide ======================= -->
+<script type="text/plain" id="worker-src">
+let pyodide = null, vh = null, micropip = null, chain = Promise.resolve();
+const post = (m, t) => self.postMessage(m, t || []);
+// messages are handled strictly one after another
+self.onmessage = (ev) => { chain = chain.then(() => handle(ev.data)); };
+
+async function installSpec(spec, wheel) {
+  if (wheel) {
+    pyodide.FS.mkdirTree('/tmp/wheels');
+    pyodide.FS.writeFile('/tmp/wheels/' + wheel.name, wheel.data);
+    await micropip.install('emfs:/tmp/wheels/' + wheel.name);
+  } else {
+    await micropip.install(spec);
+  }
+}
+
+function writeFiles(files) {
+  for (const f of files) {
+    pyodide.FS.mkdirTree(f.path.slice(0, f.path.lastIndexOf('/')) || '/');
+    pyodide.FS.writeFile(f.path, typeof f.data === 'string' ? f.data : new Uint8Array(f.data));
+  }
+}
+
+let meshioTried = false;
+async function handle(msg) {
+  try {
+    if (msg.cmd === 'init') {
+      post({ type: 'progress', text: 'Loading Pyodide runtime…', frac: 0.05 });
+      // module worker: Pyodide 314+ no longer runs in classic workers (importScripts)
+      const { loadPyodide } = await import(msg.indexURL + 'pyodide.mjs');
+      pyodide = await loadPyodide({ indexURL: msg.indexURL });
+      pyodide.setStdout({ batched: (s) => post({ type: 'stdout', text: s }) });
+      pyodide.setStderr({ batched: (s) => post({ type: 'stderr', text: s }) });
+      post({ type: 'progress', text: 'Loading NumPy…', frac: 0.4 });
+      // NumPy is the only runtime dependency of skfemx
+      await pyodide.loadPackage(['numpy', 'micropip'], { messageCallback: () => {} });
+      micropip = pyodide.pyimport('micropip');
+      post({ type: 'progress', text: 'Waiting for skfemx…', frac: 0.7 });
+    } else if (msg.cmd === 'install') {
+      post({ type: 'progress', text: 'Installing skfemx (Rust → WebAssembly)…', frac: 0.85 });
+      await installSpec(msg.skfemx, msg.skfemxWheel);
+      writeFiles(msg.files || []);
+      pyodide.FS.writeFile('/home/pyodide/viz_helper.py', msg.helper);
+      pyodide.runPython('import sys\nif "/home/pyodide" not in sys.path: sys.path.insert(0, "/home/pyodide")');
+      vh = pyodide.pyimport('viz_helper');
+      const viewer = pyodide.runPython('from skfemx.visuals.web import viewer_js\nviewer_js()');
+      const ver = pyodide.runPython('import skfemx, numpy, sys\n"skfemx %s (Rust/Wasm) · NumPy %s · Python %d.%d" % (skfemx.__version__, numpy.__version__, *sys.version_info[:2])');
+      post({ type: 'ready', version: ver, pyodide: pyodide.version, viewer });
+    } else if (msg.cmd === 'skfem') {
+      // scikit-fem on demand: SciPy from the Pyodide distribution, then the package itself
+      post({ type: 'note', text: 'Loading SciPy for scikit-fem…' });
+      await pyodide.loadPackage(['scipy'], { messageCallback: () => {} });
+      post({ type: 'note', text: 'Installing scikit-fem…' });
+      if (msg.files) {
+        writeFiles(msg.files);
+        pyodide.runPython('import sys, importlib\nsys.path.insert(0, ' + JSON.stringify(msg.root) + ')\nimportlib.invalidate_caches()');
+      } else {
+        await installSpec(msg.spec, msg.skfemWheel);
+      }
+      const ver = pyodide.runPython('import skfem\nskfem.__version__');
+      post({ type: 'done', id: msg.id, version: ver });
+    } else if (msg.cmd === 'files') {
+      writeFiles(msg.files);
+      vh._set_uploads(pyodide.toPy(msg.uploads || []));
+      post({ type: 'done', id: msg.id });
+    } else if (msg.cmd === 'unlink') {
+      try { pyodide.FS.unlink(msg.path); } catch (e) { /* not there */ }
+      post({ type: 'done', id: msg.id });
+    } else if (msg.cmd === 'read') {
+      const data = pyodide.FS.readFile(msg.path);
+      post({ type: 'file', id: msg.id, data }, [data.buffer]);
+    } else if (msg.cmd === 'run') {
+      // packages of the Pyodide distribution that the script imports (sympy, scipy, …)
+      let src = msg.code;
+      try {
+        if (/^\s*(?:from|import)\s+meshio\b/m.test(src) && !meshioTried) {
+          meshioTried = true;
+          post({ type: 'note', text: 'Installing meshio…' });
+          try { await micropip.install('meshio'); } catch (e) { post({ type: 'stderr', text: 'meshio could not be installed: ' + String(e.message || e).split('\n').pop() }); }
+          if (/\.(xdmf|xmf|h5|h5m|med|cgns)\b/i.test(src)) src += '\nimport h5py';
+        }
+        await pyodide.loadPackagesFromImports(src, {
+          messageCallback: (s) => { if (/^Loading /.test(s)) post({ type: 'note', text: s }); },
+        });
+      } catch (e) { /* the import fails in the script with a proper traceback */ }
+      post({ type: 'result', id: msg.id, json: vh._viz_run(msg.code) });
+    } else if (msg.cmd === 'payload') {
+      post({ type: 'payload', id: msg.id, json: vh._viz_payload(msg.item, msg.nrefs) });
+    }
+  } catch (err) {
+    post({ type: 'error', id: msg.id, cmd: msg.cmd, text: String(err && err.message || err) });
+  }
+}
+</script>
+<script>
+'use strict';
+/* =====================================================================
+   Configuration (URL parameters)
+     ?pyodide=<url>   Pyodide distribution to load (default: Pyodide 314.0.8 from jsDelivr); must end in "/"
+     ?skfemx=<url>    skfemx wheel (cp314 pyemscripten_2026_0_wasm32) to install instead of the bundled one:
+                      an absolute or page-relative URL, or anything micropip accepts
+     ?skfem=<spec>    scikit-fem, installed on demand when a script imports skfem: a wheel URL,
+                      "github:owner/repo@ref" (source tree) or a micropip requirement (default: scikit-fem from PyPI)
+     ?src=<source>    script to open: "owner/repo@ref:path/file.py" or a github.com URL
+   ===================================================================== */
+const params = new URLSearchParams(location.search);
+const PYODIDE_URL = params.get('pyodide') || 'https://cdn.jsdelivr.net/pyodide/v314.0.8/full/';
+const SKFEM_SPEC = params.get('skfem') || 'scikit-fem';
+const SKFEMX_SPEC = params.get('skfemx') || /*@SKFEMX_SPEC@*/'bundle:skfemx-0.1.0-cp314-cp314-pyemscripten_2026_0_wasm32.whl';
+// example scripts and mesh files (filled in by build.py)
+const EXAMPLE_FILES = /*@EXAMPLE_FILES@*/{};
+// wheels.json holds the bundled skfemx wheel base64-encoded (served as plain JSON)
+let bundlePromise = null;
+function bundled(spec) {
+  if (!spec.startsWith('bundle:')) return Promise.resolve(null);
+  if (!bundlePromise) bundlePromise = fetch(new URL('wheels.json', location.href)).then((r) => {
+    if (!r.ok) throw new Error('wheels.json: HTTP ' + r.status);
+    return r.json();
+  });
+  const name = spec.slice(7);
+  return bundlePromise.then((b) => {
+    if (!b[name]) throw new Error(name + ' is not in wheels.json');
+    const bin = atob(b[name]), data = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) data[i] = bin.charCodeAt(i);
+    return { name, data };
+  });
+}
+// the worker runs from a blob: URL, so relative wheel URLs are resolved here
+const absSpec = (spec) => /^(\.{0,2}\/|[\w.-]+\.whl$)/.test(spec) ? new URL(spec, location.href).href : spec;
+const DEFAULT_SOURCE = 'kinnala/scikit-fem/docs/examples';
+const PY_HOME = '/home/pyodide', PY_SITE = PY_HOME + '/site', PY_WORK = PY_HOME + '/work';
+
+const MESHES = [
+  { id: 'sq',     label: 'Square · triangles',       code: 'MeshTri.init_sqsymmetric().refined(3)' },
+  { id: 'sqfine', label: 'Square · triangles, fine', code: 'MeshTri.init_sqsymmetric().refined(6)' },
+  { id: 'quad',   label: 'Square · quads',           code: 'MeshQuad().refined(4)' },
+  { id: 'beam',   label: 'Beam 4×1 · triangles',     code: 'MeshTri.init_tensor(np.linspace(0, 4, 33), np.linspace(0, 1, 9))' },
+  { id: 'cube',   label: 'Cube · tetrahedra',        code: 'MeshTet().refined(3)' },
+  { id: 'hex',    label: 'Cube · hexahedra',         code: 'MeshHex().refined(3)' },
+  { id: 'beam3',  label: 'Beam 4×1×1 · hexahedra',   code: 'MeshHex.init_tensor(np.linspace(0, 4, 17), np.linspace(0, 1, 5), np.linspace(0, 1, 5))' },
+  { id: 'plate',  label: 'Plate with hole · Gmsh file', code: "Mesh.load('examples/plate_with_hole.msh')" },
+  { id: 'block',  label: 'Two materials · Gmsh file (tets)', code: "Mesh.load('examples/two_materials.msh')" },
+];
+const M_LINE = /^m\s*=\s*(.*)$/m;
+const EXAMPLES = /*@EXAMPLES@*/[];
+
+const $ = (id) => document.getElementById(id);
+const store = {
+  get(k) { try { return localStorage.getItem('skfemx-wb:' + k); } catch (e) { return null; } },
+  set(k, v) { try { if (v === null) localStorage.removeItem('skfemx-wb:' + k); else localStorage.setItem('skfemx-wb:' + k, v); } catch (e) { /* ignore */ } },
+};
+const fmtSize = (n) => (n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : n >= 1024 ? Math.round(n / 1024) + ' kB' : n + ' B');
+
+/* =====================================================================
+   Python syntax highlighting editor
+   ===================================================================== */
+const KW = new Set('False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case'.split(' '));
+const BI = new Set('print len range enumerate zip abs min max sum float int str list dict tuple set isinstance type map filter sorted reversed any all round open super object property staticmethod classmethod getattr setattr hasattr iter next divmod pow complex bool repr format vars dir id hash slice ValueError TypeError Exception RuntimeError KeyError IndexError NotImplementedError'.split(' '));
+const TOKEN_RX = /(#[^\n]*)|((?:\b[rRbBuUfF]{1,2})?(?:'''[\s\S]*?(?:'''|$)|"""[\s\S]*?(?:"""|$)|'(?:\\.|[^'\\\n])*'?|"(?:\\.|[^"\\\n])*"?))|((?:\b0[xXoObB][\da-fA-F_]+|(?:\b\d[\d_]*\.?[\d_]*|\.\d[\d_]*)(?:[eE][+-]?\d+)?j?))|([A-Za-z_][A-Za-z0-9_]*)|([^\sA-Za-z0-9_])/g;
+const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+function highlight(src) {
+  let out = '', last = 0, prevWord = '', decoLine = false, m;
+  TOKEN_RX.lastIndex = 0;
+  while ((m = TOKEN_RX.exec(src))) {
+    if (m.index > last) {
+      const gap = src.slice(last, m.index);
+      if (gap.includes('\n')) decoLine = false;
+      out += esc(gap);
+    }
+    const t = m[0];
+    let cls = null;
+    if (m[1]) cls = 't-com';
+    else if (m[2]) cls = 't-str';
+    else if (m[3]) cls = 't-num';
+    else if (m[4]) {
+      if (decoLine) cls = 't-deco';
+      else if (KW.has(t)) cls = 't-kw';
+      else if (prevWord === 'def' || prevWord === 'class') cls = 't-def';
+      else if (t === 'self' || t === 'cls') cls = 't-self';
+      else if (BI.has(t) && src[TOKEN_RX.lastIndex] === '(') cls = 't-bi';
+      else if (/^[A-Z][a-z0-9]+[A-Z0-9]\w*$|^[A-Z][a-z]\w*$/.test(t) && !/^[A-Z][A-Z0-9_]*$/.test(t)) cls = 't-cls';
+      else if (src[TOKEN_RX.lastIndex] === '(') cls = 't-fn';
+      prevWord = t;
+    } else if (m[5]) {
+      if (t === '@') {
+        const ls = src.lastIndexOf('\n', m.index - 1) + 1;
+        if (/^[ \t]*$/.test(src.slice(ls, m.index))) { decoLine = true; cls = 't-deco'; }
+        else cls = 't-op';
+      } else if (decoLine && t === '.') cls = 't-deco';
+      else { cls = 't-op'; if (t === '(') decoLine = false; }
+      prevWord = '';
+    }
+    out += cls ? `<span class="${cls}">${esc(t)}</span>` : esc(t);
+    last = TOKEN_RX.lastIndex;
+    if (m[1] || m[2]) decoLine = false;
+  }
+  out += esc(src.slice(last));
+  return out + '\n';
+}
+
+const ta = $('code'), hl = $('hl'), gutter = $('gutter'), errBand = $('errBand');
+let errLine = null, hlQueued = false, nLines = 0;
+
+function refreshEditor() {
+  hlQueued = false;
+  const src = ta.value;
+  hl.innerHTML = highlight(src);
+  const n = src.split('\n').length;
+  if (n !== nLines || gutter.dataset.err !== String(errLine)) {
+    nLines = n;
+    let g = '';
+    for (let i = 1; i <= n; i++) g += i === errLine ? `<div class="err">${i}</div>` : `<div>${i}</div>`;
+    gutter.innerHTML = g;
+    gutter.dataset.err = String(errLine);
+  }
+  syncScroll();
+}
+function queueRefresh() { if (!hlQueued) { hlQueued = true; requestAnimationFrame(refreshEditor); } }
+function syncScroll() {
+  hl.scrollTop = ta.scrollTop; hl.scrollLeft = ta.scrollLeft;
+  gutter.style.transform = `translateY(${-ta.scrollTop}px)`;
+  if (errLine) {
+    const lh = parseFloat(getComputedStyle(ta).lineHeight) || 20;
+    errBand.style.top = (10 + (errLine - 1) * lh - ta.scrollTop) + 'px';
+  }
+}
+function setError(line) {
+  errLine = line || null;
+  errBand.hidden = !errLine;
+  gutter.dataset.err = '';
+  refreshEditor();
+}
+function updateCursor() {
+  const pre = ta.value.slice(0, ta.selectionStart);
+  const ln = pre.split('\n').length, col = pre.length - pre.lastIndexOf('\n');
+  $('cursorPos').textContent = `Ln ${ln}, Col ${col}`;
+}
+function insertText(text) {
+  ta.focus();
+  let ok = false;
+  try { ok = document.execCommand('insertText', false, text); } catch (e) { ok = false; }
+  if (!ok) { ta.setRangeText(text, ta.selectionStart, ta.selectionEnd, 'end'); }
+  onEdit();
+}
+function selectLines() {
+  const v = ta.value, s = ta.selectionStart, e = ta.selectionEnd;
+  const ls = v.lastIndexOf('\n', s - 1) + 1;
+  let le = v.indexOf('\n', e > s && v[e - 1] === '\n' ? e - 1 : e);
+  if (le < 0) le = v.length;
+  return [ls, le];
+}
+function transformLines(fn) {
+  const [ls, le] = selectLines();
+  const block = ta.value.slice(ls, le);
+  const out = block.split('\n').map(fn).join('\n');
+  ta.setSelectionRange(ls, le);
+  insertText(out);
+  ta.setSelectionRange(ls, ls + out.length);
+}
+ta.addEventListener('keydown', (e) => {
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && e.key === 'Enter') { e.preventDefault(); runScript(); return; }
+  if (e.key === 'Tab') {
+    e.preventDefault();
+    const multi = ta.value.slice(ta.selectionStart, ta.selectionEnd).includes('\n');
+    if (e.shiftKey) transformLines((l) => l.replace(/^ {1,4}/, ''));
+    else if (multi) transformLines((l) => '    ' + l);
+    else insertText('    ');
+    return;
+  }
+  if (mod && e.key === '/') {
+    e.preventDefault();
+    const [ls, le] = selectLines();
+    const lines = ta.value.slice(ls, le).split('\n');
+    const allC = lines.filter((l) => l.trim()).every((l) => /^\s*#/.test(l));
+    transformLines((l) => allC ? l.replace(/^(\s*)# ?/, '$1') : (l.trim() ? l.replace(/^(\s*)/, '$1# ') : l));
+    return;
+  }
+  if (e.key === 'Enter' && !e.shiftKey && !mod && !e.altKey) {
+    e.preventDefault();
+    const v = ta.value, s = ta.selectionStart;
+    const ls = v.lastIndexOf('\n', s - 1) + 1;
+    const line = v.slice(ls, s);
+    let ind = line.match(/^[ \t]*/)[0];
+    if (/:\s*(#.*)?$/.test(line)) ind += '    ';
+    else if (/^\s*(return|pass|break|continue|raise)\b/.test(line)) ind = ind.slice(0, Math.max(0, ind.length - 4));
+    insertText('\n' + ind);
+    return;
+  }
+  if (e.key === 'Backspace' && ta.selectionStart === ta.selectionEnd) {
+    const v = ta.value, s = ta.selectionStart;
+    const ls = v.lastIndexOf('\n', s - 1) + 1;
+    const before = v.slice(ls, s);
+    if (before.length >= 4 && /^ +$/.test(before)) {
+      e.preventDefault();
+      const k = before.length % 4 || 4;
+      ta.setSelectionRange(s - k, s);
+      insertText('');
+    }
+  }
+});
+function onEdit() {
+  queueRefresh(); updateCursor(); syncMeshSelect();
+  if (errLine) setError(null);
+  store.set('script', ta.value);
+}
+ta.addEventListener('input', onEdit);
+ta.addEventListener('scroll', syncScroll);
+ta.addEventListener('keyup', updateCursor);
+ta.addEventListener('click', updateCursor);
+
+/* =====================================================================
+   GitHub: listing repositories and fetching files (public repositories, no login)
+   The REST API resolves a branch to a commit and lists its tree; file contents
+   come from raw.githubusercontent.com at that commit and are cached by blob id.
+   ===================================================================== */
+const GH = {
+  api: 'https://api.github.com', raw: 'https://raw.githubusercontent.com',
+  shas: new Map(), trees: new Map(), cachePromise: null,
+
+  /* "owner/repo", "owner/repo/path", "owner/repo@ref:path" or a github.com / raw URL */
+  parse(text) {
+    const s = String(text || '').trim();
+    const mk = (owner, repo, ref, path) => {
+      let p = (path || '').replace(/[?#].*$/, '').replace(/^\/+|\/+$/g, '');
+      try { p = decodeURIComponent(p); } catch (e) { /* keep */ }
+      return { owner, repo: repo.replace(/\.git$/, ''), ref: ref || 'HEAD', path: p };
+    };
+    let m;
+    if ((m = s.match(/^https?:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/(.+)$/))) {
+      const rest = m[3].replace(/^refs\/(heads|tags)\//, ''), i = rest.indexOf('/');
+      return i < 0 ? mk(m[1], m[2], rest, '') : mk(m[1], m[2], rest.slice(0, i), rest.slice(i + 1));
+    }
+    if ((m = s.match(/^(?:https?:\/\/)?(?:www\.)?github\.com\/([^/\s]+)\/([^/?#\s]+)(?:\/(?:tree|blob|raw)\/([^/?#]+)(\/[^?#]*)?)?/))) return mk(m[1], m[2], m[3], m[4]);
+    if ((m = s.match(/^([\w.-]+)\/([\w.-]+?)(?:@([^:/\s]+))?(?:[:/](.*))?$/))) return mk(m[1], m[2], m[3], m[4]);
+    return null;
+  },
+  key(s) { return `${s.owner}/${s.repo}@${s.ref}` + (s.path ? ':' + s.path : ''); },
+  webUrl(s, kind) { return `https://github.com/${s.owner}/${s.repo}/${kind || 'blob'}/${encodeURIComponent(s.ref)}/${s.path.split('/').map(encodeURIComponent).join('/')}`; },
+
+  async apiFetch(path, headers) {
+    let res;
+    try { res = await fetch(this.api + path, { headers: headers || { Accept: 'application/vnd.github+json' } }); }
+    catch (e) { const err = new Error('GitHub could not be reached'); err.soft = true; throw err; }
+    if (res.ok) return res;
+    let err;
+    if ((res.status === 403 || res.status === 429) && res.headers.get('x-ratelimit-remaining') === '0') {
+      const t = +res.headers.get('x-ratelimit-reset'), mins = t ? Math.max(1, Math.ceil((t * 1000 - Date.now()) / 60000)) : 0;
+      err = new Error('GitHub API rate limit reached (60 requests per hour without login)' + (mins ? `; try again in ${mins} min` : ''));
+      err.soft = true;
+    } else if (res.status === 404 || res.status === 422) err = new Error('not found on GitHub (only public repositories can be read)');
+    else err = new Error('GitHub API error ' + res.status);
+    throw err;
+  },
+
+  /* branch, tag or HEAD -> commit id */
+  async resolve(s) {
+    if (/^[0-9a-f]{40}$/.test(s.ref)) return s.ref;
+    const key = `${s.owner}/${s.repo}@${s.ref}`;
+    if (!this.shas.has(key)) {
+      this.shas.set(key, (async () => {
+        try {
+          const res = await this.apiFetch(`/repos/${s.owner}/${s.repo}/commits/${encodeURIComponent(s.ref)}`, { Accept: 'application/vnd.github.sha' });
+          const sha = (await res.text()).trim();
+          if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error('unexpected reply from GitHub');
+          store.set('sha:' + key, sha);
+          return sha;
+        } catch (e) {
+          const old = store.get('sha:' + key);
+          if (old && e.soft) { log(`${e.message}; using the revision of ${key} seen earlier (${old.slice(0, 7)}).`, 'info'); return old; }
+          this.shas.delete(key);
+          throw e;
+        }
+      })());
+    }
+    return this.shas.get(key);
+  },
+
+  cache() {
+    if (!this.cachePromise) this.cachePromise = (async () => { try { return await caches.open('skfemx-wb-github-v1'); } catch (e) { return null; } })();
+    return this.cachePromise;
+  },
+
+  /* all files of a commit: { sha, files: Map(path -> {path, sha, size}), truncated } */
+  async tree(s) {
+    const sha = await this.resolve(s), key = `${s.owner}/${s.repo}/${sha}`;
+    if (!this.trees.has(key)) {
+      this.trees.set(key, (async () => {
+        const cache = await this.cache(), ckey = `https://skfem-wb.invalid/tree/${key}`;
+        let data = null;
+        try { const hit = cache && await cache.match(ckey); if (hit) data = await hit.json(); } catch (e) { data = null; }
+        if (!data) {
+          try {
+            const res = await this.apiFetch(`/repos/${s.owner}/${s.repo}/git/trees/${sha}?recursive=1`);
+            const j = await res.json();
+            data = { truncated: !!j.truncated, files: j.tree.filter((e) => e.type === 'blob').map((e) => [e.path, e.sha, e.size || 0]) };
+          } catch (e) { this.trees.delete(key); throw e; }
+          try { if (cache) await cache.put(ckey, new Response(JSON.stringify(data), { headers: { 'Content-Type': 'application/json' } })); } catch (e) { /* ignore */ }
+        }
+        return { sha, truncated: data.truncated, files: new Map(data.files.map(([path, bsha, size]) => [path, { path, sha: bsha, size }])) };
+      })());
+    }
+    return this.trees.get(key);
+  },
+
+  /* contents of one file of a tree() */
+  async bytes(s, tree, entry) {
+    const cache = await this.cache(), ckey = `https://skfem-wb.invalid/blob/${entry.sha}`;
+    try { const hit = cache && await cache.match(ckey); if (hit) return await hit.arrayBuffer(); } catch (e) { /* refetch */ }
+    const url = `${this.raw}/${s.owner}/${s.repo}/${tree.sha}/${entry.path.split('/').map(encodeURIComponent).join('/')}`;
+    let res;
+    try { res = await fetch(url); } catch (e) { throw new Error(`could not download ${entry.path}`); }
+    if (!res.ok) throw new Error(`could not download ${entry.path} (HTTP ${res.status})`);
+    const buf = await res.arrayBuffer();
+    try { if (cache) await cache.put(ckey, new Response(buf.slice(0))); } catch (e) { /* ignore */ }
+    return buf;
+  },
+};
+async function pool(items, n, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
+    while (next < items.length) { const i = next++; out[i] = await fn(items[i], i); }
+  }));
+  return out;
+}
+
+/* ----- scikit-fem, installed on demand: the source tree of a GitHub branch, or a micropip requirement ----- */
+let skfemLabel = '', skfemSource = '';
+async function fetchSkfem() {
+  const m = SKFEM_SPEC.match(/^github:(.+)$/);
+  if (!m) return { spec: absSpec(SKFEM_SPEC), skfemWheel: await bundled(SKFEM_SPEC) };
+  const src = GH.parse(m[1]);
+  if (!src) throw new Error(`cannot parse "${SKFEM_SPEC}"`);
+  const tree = await GH.tree(src);
+  const entries = [...tree.files.values()].filter((e) => e.path.startsWith('skfem/'));
+  if (!entries.length) throw new Error(`${src.owner}/${src.repo} has no skfem/ folder`);
+  let done = 0;
+  const files = await pool(entries, 12, async (e) => {
+    const data = await GH.bytes(src, tree, e);
+    if (++done % 10 === 0) setStatus('busy', `Fetching scikit-fem from GitHub… ${done}/${entries.length}`);
+    return { path: `${PY_SITE}/${e.path}`, data };
+  });
+  skfemLabel = '+' + tree.sha.slice(0, 7);
+  skfemSource = `github.com/${src.owner}/${src.repo} ${src.ref} (${tree.sha.slice(0, 7)})`;
+  return { files, root: PY_SITE };
+}
+
+/* =====================================================================
+   Script source: a file of a GitHub repository (or the built-in starter)
+   ===================================================================== */
+const STARTER = $('starter').textContent.replace(/^\n/, '').replace(/\s+$/, '') + '\n';
+let origin = null;          // { owner, repo, ref, path } of the script in the editor
+const srcDlg = $('srcDlg'), srcInput = $('srcInput'), srcList = $('srcList'), srcStatus = $('srcStatus'), srcFilter = $('srcFilter');
+let listed = null;          // { src, files } shown in the dialog
+
+function setOrigin(o) {
+  origin = o;
+  store.set('origin', o ? JSON.stringify(o) : null);
+  const old = $('srcLink'), el = document.createElement(o ? 'a' : 'span');
+  el.id = 'srcLink'; el.className = 'src-link';
+  if (o) {
+    el.href = GH.webUrl(o); el.target = '_blank'; el.rel = 'noopener';
+    el.textContent = `${o.owner}/${o.repo} · ${o.path}`;
+    el.title = `${GH.key(o)} — open on GitHub`;
+  } else el.textContent = ta.value === STARTER ? 'built-in starter' : 'local script';
+  old.replaceWith(el);
+  const url = new URL(location.href);
+  if (o) url.searchParams.set('src', GH.key(o)); else url.searchParams.delete('src');
+  try { history.replaceState(null, '', url); } catch (e) { /* ignore */ }
+}
+function setScript(text, o) {
+  ta.value = text.replace(/\r\n?/g, '\n');
+  ta.setSelectionRange(0, 0); ta.scrollTop = 0;
+  onEdit();
+  setOrigin(o);
+  resetViewOptions();
+  lastPlot = null; store.set('plot', null);
+  if (ready) runScript();
+}
+async function openFile(src) {
+  const tree = await GH.tree(src), entry = tree.files.get(src.path);
+  if (!entry) throw new Error(`${src.path} not found in ${src.owner}/${src.repo}`);
+  const text = new TextDecoder().decode(await GH.bytes(src, tree, entry));
+  setScript(text, { owner: src.owner, repo: src.repo, ref: src.ref, path: src.path });
+}
+
+function setSrcStatus(text, isErr) { srcStatus.textContent = text; srcStatus.classList.toggle('err', !!isErr); }
+function renderList() {
+  srcList.innerHTML = '';
+  if (!listed) return;
+  const q = srcFilter.value.trim().toLowerCase(), base = listed.src.path ? listed.src.path + '/' : '';
+  const hits = listed.files.filter((e) => !q || e.path.toLowerCase().includes(q));
+  for (const e of hits.slice(0, 500)) {
+    const li = document.createElement('li'), b = document.createElement('button');
+    b.type = 'button';
+    const rel = e.path.slice(base.length), i = rel.lastIndexOf('/');
+    const dir = document.createElement('span'); dir.className = 'dir'; dir.textContent = rel.slice(0, i + 1);
+    const name = document.createElement('span'); name.append(dir, rel.slice(i + 1));
+    const size = document.createElement('small'); size.textContent = fmtSize(e.size);
+    b.append(name, size);
+    b.addEventListener('click', async () => {
+      setSrcStatus(`Loading ${e.path}…`);
+      try { await openFile(Object.assign({}, listed.src, { path: e.path })); srcDlg.close(); }
+      catch (err) { setSrcStatus(err.message, true); }
+    });
+    li.appendChild(b); srcList.appendChild(li);
+  }
+  const n = listed.files.length;
+  setSrcStatus(n ? `${hits.length === n ? n : hits.length + ' of ' + n} Python file${n === 1 ? '' : 's'} in ${GH.key(listed.src)}` + (listed.truncated ? ' (the repository is too large to list completely)' : '')
+    : `No Python files in ${GH.key(listed.src)}`, !n);
+}
+async function listSource() {
+  const src = GH.parse(srcInput.value);
+  if (!src) { setSrcStatus('Enter owner/repo, owner/repo/folder or a github.com link.', true); return; }
+  store.set('source', srcInput.value.trim());
+  listed = null; srcList.innerHTML = ''; srcFilter.hidden = true;
+  setSrcStatus(`Reading ${src.owner}/${src.repo}…`);
+  try {
+    if (/\.py$/i.test(src.path)) { await openFile(src); srcDlg.close(); return; }
+    const tree = await GH.tree(src), base = src.path ? src.path + '/' : '';
+    const files = [...tree.files.values()].filter((e) => /\.py$/i.test(e.path) && e.path.startsWith(base))
+      .sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
+    listed = { src, files, truncated: tree.truncated };
+    srcFilter.value = ''; srcFilter.hidden = files.length < 8;
+    renderList();
+  } catch (e) { setSrcStatus(`${src.owner}/${src.repo}: ${e.message}`, true); }
+}
+$('openBtn').addEventListener('click', () => {
+  if (!srcInput.value) srcInput.value = store.get('source') || DEFAULT_SOURCE;
+  srcDlg.showModal();
+  if (!listed) listSource();
+});
+$('srcForm').addEventListener('submit', (e) => { e.preventDefault(); listSource(); });
+$('srcClose').addEventListener('click', () => srcDlg.close());
+$('starterBtn').addEventListener('click', () => { srcDlg.close(); setScript(STARTER, null); });
+srcFilter.addEventListener('input', renderList);
+srcDlg.addEventListener('click', (e) => { if (e.target === srcDlg) srcDlg.close(); });
+
+/* =====================================================================
+   Mesh presets and uploaded files
+   ===================================================================== */
+const meshSel = $('meshSel');
+const uploads = new Map();   // name -> Uint8Array; written to the Python working directory
+const pyStr = (s) => "'" + s.replace(/\\/g, '\\\\').replace(/'/g, "\\'") + "'";
+const loadCode = (name) => `Mesh.load(${pyStr(name)})`;
+
+function fillMeshSelect() {
+  meshSel.innerHTML = '';
+  for (const m of MESHES) meshSel.add(new Option(m.label, m.id));
+  if (uploads.size) {
+    const g = document.createElement('optgroup'); g.label = 'Uploaded files';
+    for (const name of uploads.keys()) g.appendChild(new Option(name, 'file:' + name));
+    meshSel.appendChild(g);
+  }
+  meshSel.add(new Option('Upload mesh file…', 'upload'));
+  meshSel.add(new Option('Custom (edited in script)', 'custom'));
+  syncMeshSelect();
+}
+function syncMeshSelect() {
+  const mm = ta.value.match(M_LINE);
+  const code = mm ? mm[1].trim() : null;
+  const hit = MESHES.find((x) => x.code === code);
+  const file = [...uploads.keys()].find((n) => loadCode(n) === code);
+  meshSel.value = hit ? hit.id : file ? 'file:' + file : 'custom';
+}
+function setMeshLine(code) {
+  const v = ta.value;
+  const mm = v.match(M_LINE);
+  let nv;
+  if (mm) nv = v.slice(0, mm.index) + 'm = ' + code + v.slice(mm.index + mm[0].length);
+  else {
+    // no "m = …" line yet: add one after the imports
+    let at = 0;
+    for (const im of v.matchAll(/^(?:import|from)\s.*$/gm)) at = im.index + im[0].length;
+    nv = at ? v.slice(0, at) + '\n\nm = ' + code + v.slice(at) : 'm = ' + code + '\n' + v;
+  }
+  const top = ta.scrollTop;
+  ta.focus();
+  ta.setSelectionRange(0, v.length);
+  insertText(nv);
+  const pos = nv.search(M_LINE);
+  ta.setSelectionRange(pos, pos); ta.scrollTop = top;
+}
+{
+  const exSel = $('exSel');
+  exSel.add(new Option('Starter · Poisson', 'starter'));
+  for (const e of EXAMPLES) exSel.add(new Option(e.label, e.id));
+  exSel.add(new Option('—', 'none'));
+  exSel.value = 'none';
+  exSel.addEventListener('change', () => {
+    const e = EXAMPLES.find((x) => x.id === exSel.value);
+    if (exSel.value === 'starter') setScript(STARTER, null);
+    else if (e) setScript(e.code, null);
+    exSel.value = 'none';
+  });
+}
+meshSel.addEventListener('change', () => {
+  const v = meshSel.value;
+  if (v === 'upload') { syncMeshSelect(); $('fileInput').click(); return; }
+  const m = MESHES.find((x) => x.id === v);
+  const code = m ? m.code : v.startsWith('file:') ? loadCode(v.slice(5)) : null;
+  if (!code) return;
+  setMeshLine(code);
+  if (ready) runScript();
+});
+
+/* uploaded files survive reloads in IndexedDB */
+const filesDb = {
+  open() {
+    if (!this.p) this.p = new Promise((resolve, reject) => {
+      const rq = indexedDB.open('skfemx-wb', 1);
+      rq.onupgradeneeded = () => rq.result.createObjectStore('files');
+      rq.onsuccess = () => resolve(rq.result); rq.onerror = () => reject(rq.error);
+    });
+    return this.p;
+  },
+  async tx(mode, fn) {
+    try {
+      const db = await this.open();
+      return await new Promise((resolve, reject) => {
+        const t = db.transaction('files', mode), rq = fn(t.objectStore('files'));
+        t.oncomplete = () => resolve(rq && rq.result); t.onerror = () => reject(t.error); t.onabort = () => reject(t.error);
+      });
+    } catch (e) { return undefined; }
+  },
+  async all() {
+    const keys = await this.tx('readonly', (s) => s.getAllKeys()), vals = await this.tx('readonly', (s) => s.getAll());
+    return keys && vals ? keys.map((k, i) => [k, vals[i]]) : [];
+  },
+  put(name, bytes) { return this.tx('readwrite', (s) => s.put(bytes, name)); },
+  del(name) { return this.tx('readwrite', (s) => s.delete(name)); },
+};
+function renderFiles() {
+  const box = $('fileChips'); box.innerHTML = '';
+  for (const [name, bytes] of uploads) {
+    const chip = document.createElement('span'); chip.className = 'chip';
+    const use = document.createElement('button'); use.type = 'button';
+    use.title = `Use in the script: m = ${loadCode(name)}`;
+    const sz = document.createElement('small'); sz.textContent = fmtSize(bytes.length);
+    use.append(name, sz);
+    use.addEventListener('click', () => { setMeshLine(loadCode(name)); if (ready) runScript(); });
+    const x = document.createElement('button'); x.type = 'button'; x.className = 'x'; x.textContent = '×';
+    x.title = `Remove ${name}`; x.setAttribute('aria-label', `Remove ${name}`);
+    x.addEventListener('click', () => {
+      uploads.delete(name); filesDb.del(name);
+      if (ready) call('unlink', { path: `${PY_WORK}/${name}` }).catch(() => {});
+      renderFiles(); fillMeshSelect();
+    });
+    chip.append(use, x); box.appendChild(chip);
+  }
+  for (const o of outputs) {
+    if (uploads.has(o.name)) continue;
+    const chip = document.createElement('span'); chip.className = 'chip out';
+    const get = document.createElement('button'); get.type = 'button';
+    get.title = `Written by the script: download ${o.name}`;
+    const sz = document.createElement('small'); sz.textContent = fmtSize(o.size);
+    get.append(o.name, sz);
+    get.addEventListener('click', () => downloadOutput(o.name));
+    chip.append(get); box.appendChild(chip);
+  }
+  $('filesHint').hidden = uploads.size > 0 || outputs.length > 0;
+}
+let outputs = [];            // files the last run left in the working directory
+function renderOutputs(list) { outputs = list; renderFiles(); }
+async function downloadOutput(name) {
+  try {
+    const r = await call('read', { path: `${PY_WORK}/${name}` });
+    const url = URL.createObjectURL(new Blob([r.data], { type: 'application/octet-stream' }));
+    const a = document.createElement('a');
+    a.href = url; a.download = name.replace(/^.*\//, '');
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    log(`Downloading ${name} (${fmtSize(r.data.length)}); some embedding pages block downloads.`, 'info');
+  } catch (e) { log(`Could not download ${name}: ${e.message}`, 'err'); }
+}
+async function addFiles(fileList) {
+  const added = [];
+  for (const f of fileList) {
+    const name = f.name.replace(/^.*[\\/]/, '').replace(/[^\w.+-]/g, '_') || 'mesh';
+    const bytes = new Uint8Array(await f.arrayBuffer());
+    uploads.set(name, bytes); filesDb.put(name, bytes);
+    added.push(name);
+    log(`Uploaded ${name} (${fmtSize(bytes.length)}) — read it with ${loadCode(name)}`, 'ok');
+  }
+  if (!added.length) return;
+  renderFiles(); fillMeshSelect();
+  if (worker && installed) {
+    try { await call('files', { files: added.map((n) => ({ path: `${PY_WORK}/${n}`, data: uploads.get(n) })), uploads: [...uploads.keys()] }); }
+    catch (e) { log('Upload failed: ' + e.message, 'err'); }
+  }
+}
+$('uploadBtn').addEventListener('click', () => $('fileInput').click());
+$('fileInput').addEventListener('change', (e) => { addFiles([...e.target.files]); e.target.value = ''; });
+const leftPane = $('leftPane');
+leftPane.addEventListener('dragover', (e) => { if ([...e.dataTransfer.types].includes('Files')) { e.preventDefault(); leftPane.classList.add('dropping'); } });
+leftPane.addEventListener('dragleave', (e) => { if (!leftPane.contains(e.relatedTarget)) leftPane.classList.remove('dropping'); });
+leftPane.addEventListener('drop', (e) => { if (!e.dataTransfer.files.length) return; e.preventDefault(); leftPane.classList.remove('dropping'); addFiles([...e.dataTransfer.files]); });
+
+/* =====================================================================
+   Console
+   ===================================================================== */
+const con = $('console');
+function log(text, cls) {
+  const span = document.createElement('span');
+  if (cls) span.className = cls;
+  span.textContent = text.endsWith('\n') ? text : text + '\n';
+  con.appendChild(span);
+  con.scrollTop = con.scrollHeight;
+}
+$('clearBtn').addEventListener('click', () => { con.textContent = ''; });
+
+/* =====================================================================
+   Worker
+   ===================================================================== */
+const statusEl = $('status'), runBtn = $('runBtn'), stopBtn = $('stopBtn');
+let worker = null, ready = false, installed = false, busy = false, reqId = 0, runCount = 0;
+let skfemReady = null, bootSource = Promise.resolve();   // skfemReady: promise of the on-demand scikit-fem install
+let autoRun = true;          // run the script once Python is first ready, but not after Stop restarts it
+const pending = new Map();
+function setStatus(state, text) { statusEl.dataset.state = state; statusEl.textContent = text; statusEl.title = text; }
+function bootError(text) {
+  setStatus('error', 'Failed to start Python');
+  $('viewerHost').hidden = true; $('empty').hidden = false;
+  $('emptyTitle').textContent = 'Python could not be loaded';
+  $('emptyMsg').textContent = text + ' — check the network connection and reload the page.';
+  log(text, 'err');
+}
+
+function startWorker() {
+  ready = false; installed = false;
+  const blob = new Blob([$('worker-src').textContent], { type: 'text/javascript' });
+  const w = worker = new Worker(URL.createObjectURL(blob), { type: 'module' });
+  w.onmessage = onWorkerMessage;
+  w.onerror = (e) => { setStatus('error', 'Worker error'); log(String(e.message || e), 'err'); };
+  setStatus('loading', 'Starting Pyodide…');
+  w.postMessage({ cmd: 'init', indexURL: PYODIDE_URL });
+  skfemReady = null;
+  // the skfemx wheel is downloaded here while the worker boots Pyodide
+  bundled(SKFEMX_SPEC).then((skfemxWheel) => {
+    if (w !== worker) return;
+    const files = Object.entries(EXAMPLE_FILES).map(([n, text]) => ({ path: `${PY_WORK}/${n}`, data: text }));
+    w.postMessage({ cmd: 'install', helper: $('py-helper').textContent, skfemx: absSpec(SKFEMX_SPEC), skfemxWheel, files });
+    w.postMessage({ cmd: 'files', files: [...uploads].map(([n, b]) => ({ path: `${PY_WORK}/${n}`, data: b })), uploads: [...uploads.keys()] });
+    installed = true;
+  }).catch((e) => { if (w === worker) bootError('The skfemx wheel could not be loaded: ' + e.message); });
+}
+function call(cmd, args) {
+  return new Promise((resolve, reject) => {
+    const id = ++reqId;
+    pending.set(id, { resolve, reject });
+    worker.postMessage(Object.assign({ cmd, id }, args));
+  });
+}
+let versionText = '';
+function onWorkerMessage(ev) {
+  const m = ev.data;
+  if (m.type === 'progress') {
+    setStatus('loading', m.text);
+    $('emptyMsg').textContent = m.text;
+    $('loadBar').style.width = Math.round(m.frac * 100) + '%';
+  } else if (m.type === 'ready') {
+    const skv = m.version.split(' · ')[0];
+    try { loadViewer(m.viewer); } catch (e) { bootError('The web viewer failed to load: ' + e.message); return; }
+    ready = true;
+    versionText = `${skv} · Pyodide ${m.pyodide}`;
+    setStatus('ready', versionText);
+    $('loadBar').style.width = '100%';
+    statusEl.title = `${m.version} · Pyodide ${m.pyodide}`;
+    log(`Ready: ${statusEl.title}`, 'info');
+    runBtn.disabled = false;
+    if (autoRun) { autoRun = false; bootSource.then(() => runScript()); }
+  } else if (m.type === 'stdout') {
+    log(m.text);
+  } else if (m.type === 'stderr') {
+    log(m.text, 'err');
+  } else if (m.type === 'note') {
+    if (busy) setStatus('busy', m.text.length > 60 ? m.text.slice(0, 60) + '…' : m.text);
+  } else if (m.type === 'error' && !m.id) {
+    bootError(m.text);
+  } else {
+    const p = pending.get(m.id);
+    if (!p) return;
+    pending.delete(m.id);
+    if (m.type === 'error') p.reject(new Error(m.text)); else p.resolve(m);
+  }
+}
+function setBusy(b, text) {
+  busy = b;
+  runBtn.disabled = b || !ready;
+  stopBtn.hidden = !b;
+  setStatus(b ? 'busy' : 'ready', b ? text : versionText);
+}
+stopBtn.addEventListener('click', () => {
+  worker.terminate();
+  for (const p of pending.values()) p.reject(new Error('Stopped'));
+  pending.clear();
+  busy = false; stopBtn.hidden = true; runBtn.disabled = true;
+  log('Stopped. Restarting Python…', 'err');
+  startWorker();
+});
+runBtn.addEventListener('click', () => runScript());
+
+let items = [], lastPlot = store.get('plot');
+async function runScript() {
+  if (!ready || busy) return;
+  runCount++;
+  setBusy(true, 'Running script…');
+  con.textContent = '';
+  log(`Run ${runCount}`, 'info');
+  setError(null);
+  const code = ta.value;
+  let res;
+  try {
+    if (/^\s*(?:from|import)\s+skfem\b/m.test(code)) await ensureSkfem();
+    const r = await call('run', { code });
+    res = JSON.parse(r.json);
+  } catch (e) {
+    if (e.message !== 'Stopped') { log(String(e.message || e), 'err'); setBusy(false); }
+    return;
+  }
+  setBusy(false);
+  if (res.error) {
+    log(res.error, 'err');
+    if (res.errline) setError(res.errline);
+  }
+  if (res.inspect_error) log('Inspection failed:\n' + res.inspect_error, 'err');
+  const nf = res.items.reduce((a, i) => a + i.fields.length, 0);
+  log(`${res.error ? 'Failed' : 'Finished'} in ${res.elapsed.toFixed(3)} s · ${nf} plottable field${nf === 1 ? '' : 's'}`, res.error ? 'err' : 'ok');
+  renderOutputs(res.outputs || []);
+  setItems(res.items);
+}
+async function ensureSkfem() {
+  if (!skfemReady) {
+    const w = worker;
+    skfemReady = (async () => {
+      setStatus('busy', 'Installing scikit-fem (on demand)…');
+      log('The script imports skfem: installing scikit-fem and SciPy (once per session)…', 'info');
+      const pkg = await fetchSkfem();
+      const r = await call('skfem', pkg);
+      log(`scikit-fem ${r.version} installed` + (skfemSource ? ` from ${skfemSource}` : ''), 'ok');
+      setStatus('busy', 'Running script…');
+    })();
+    skfemReady.catch((e) => {
+      if (w === worker) skfemReady = null;
+      log('scikit-fem could not be installed: ' + e.message, 'err');
+    });
+  }
+  return skfemReady;
+}
+
+/* =====================================================================
+   Viewer: skfemx.visuals.web
+   The Python side samples a mesh and every array that fits one of its bases with
+   skfemx.visuals.web.plot(); viewer.js, shipped inside skfemx, draws the result
+   and provides the field, colormap, warp, deformation and clipping controls.
+   ===================================================================== */
+const dataSel = $('dataSel'), subSel = $('subSel'), viewerHost = $('viewerHost');
+let handle = null;           // SkfemViewer.mount() handle
+let shownPlot = false;       // the viewer displays a plot the script created itself
+let vopts = {};              // viewer options carried from one run to the next
+
+function loadViewer(src) {
+  if (window.SkfemViewer) return;
+  const s = document.createElement('script');
+  s.textContent = src;
+  document.head.appendChild(s);
+  if (!window.SkfemViewer) throw new Error('SkfemViewer is not defined');
+}
+function resetViewOptions() { vopts = { cmap: vopts.cmap }; }
+/* remember what was chosen in the viewer's toolbar */
+function snapshotView() {
+  try {
+    const v = handle.viewer, st = v.st, f = v.scene.fields;
+    vopts = {
+      cmap: st.cmap, bands: st.bands, edges: st.edges,
+      field: st.field >= 0 && f[st.field] ? f[st.field].name : vopts.field,
+      component: st.comp, warp: st.warp ? st.warpAmt : false,
+      deform: st.deform >= 0 && f[st.deform] ? f[st.deform].name : false,
+      clip: st.clipAxis >= 0 ? 'xyz'[st.clipAxis] : null, clip_position: st.clipPos, clip_flip: st.clipFlip,
+    };
+    store.set('cmap', st.cmap);
+  } catch (e) { /* viewer internals changed: fall back to its defaults */ }
+}
+function showEmpty(title, msg) {
+  viewerHost.hidden = true; $('empty').hidden = false;
+  $('emptyTitle').textContent = title; $('emptyMsg').textContent = msg;
+  $('loadBar').parentElement.hidden = true;
+  $('rendererLbl').textContent = '';
+}
+function showPlot(plot, item) {
+  if (handle && !shownPlot) snapshotView();
+  shownPlot = !!item.shown;
+  const names = plot.data.fields.map((f) => f.name);
+  const field = names.includes(vopts.field) ? vopts.field
+    : names.find((n) => /^u\b/.test(n)) || names.find((n) => !/^(b|f)\b/.test(n)) || names[0];
+  const theme = document.documentElement.dataset.theme;
+  const defaults = {
+    cmap: 'viridis', bands: 0, edges: true, field: null, component: 'mag', warp: false, warp_scale: null,
+    deform: false, deform_scale: null, clip: null, clip_position: 0.5, clip_flip: false, vmin: null, vmax: null, view: null,
+    toolbar: true, info: true, hint: true, colorbar: true, renderer: 'auto',
+    theme: theme === 'light' || theme === 'dark' ? theme : null,
+  };
+  // a plot shown by the script keeps the options it was created with
+  const options = item.shown ? Object.assign(defaults, { title: item.label }, plot.options)
+    : Object.assign(defaults, vopts, { field, title: `${item.label} · ${item.mesh}` });
+  viewerHost.hidden = false; $('empty').hidden = true;
+  if (handle) handle.update(plot.data, options);
+  else handle = SkfemViewer.mount(viewerHost, plot.data, options);
+  $('rendererLbl').textContent = handle.renderer;
+}
+function setItems(list) {
+  items = list;
+  dataSel.innerHTML = '';
+  if (!list.length) {
+    dataSel.add(new Option('No mesh in namespace', ''));
+    dataSel.disabled = true;
+    showEmpty('Nothing to show', 'The script did not leave a mesh or a solution array in its namespace.');
+    return;
+  }
+  dataSel.disabled = false;
+  for (const it of list) {
+    const nf = it.fields.length;
+    dataSel.add(new Option(`${it.label} · ${it.mesh}, ${it.nelements.toLocaleString()} elements · ${nf ? nf + ' field' + (nf === 1 ? '' : 's') : 'mesh only'}`, it.id));
+  }
+  const pick = list.find((i) => i.label === lastPlot) || list.find((i) => i.fields.length) || list[0];
+  dataSel.value = String(pick.id);
+  loadItem();
+}
+dataSel.addEventListener('change', () => {
+  const it = items.find((i) => String(i.id) === dataSel.value);
+  if (it) { lastPlot = it.label; store.set('plot', it.label); }
+  loadItem();
+});
+subSel.addEventListener('change', loadItem);
+
+let loadSeq = 0;
+async function loadItem() {
+  const it = items.find((i) => String(i.id) === dataSel.value);
+  if (!it || !ready) return;
+  const seq = ++loadSeq;
+  subSel.disabled = !!it.shown;
+  setBusy(true, 'Preparing view…');
+  try {
+    const r = await call('payload', { item: it.id, nrefs: +subSel.value });
+    if (seq !== loadSeq) return;
+    showPlot(JSON.parse(r.json), it);
+  } catch (e) {
+    if (e.message !== 'Stopped') { log('Visualization failed: ' + e.message, 'err'); showEmpty('Nothing to show', 'The plot could not be created; see the output.'); }
+  } finally {
+    if (seq === loadSeq && ready) setBusy(false);
+  }
+}
+
+
+/* ----- pane splitter ----- */
+const splitter = $('splitter'), mainEl = $('main');
+splitter.addEventListener('pointerdown', (e) => {
+  splitter.setPointerCapture(e.pointerId); splitter.classList.add('drag');
+  const move = (ev) => {
+    const r = mainEl.getBoundingClientRect();
+    const f = Math.min(0.75, Math.max(0.2, (ev.clientX - r.left) / r.width));
+    mainEl.style.setProperty('--left', (f * 100).toFixed(1) + '%');
+  };
+  const up = () => { splitter.classList.remove('drag'); splitter.removeEventListener('pointermove', move); splitter.removeEventListener('pointerup', up); };
+  splitter.addEventListener('pointermove', move); splitter.addEventListener('pointerup', up);
+});
+splitter.addEventListener('keydown', (e) => {
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  const cur = parseFloat(getComputedStyle(mainEl).getPropertyValue('--left')) || 44;
+  mainEl.style.setProperty('--left', Math.min(75, Math.max(20, cur + (e.key === 'ArrowLeft' ? -2 : 2))) + '%');
+});
+
+/* =====================================================================
+   Boot
+   ===================================================================== */
+(async function boot() {
+  const cm = store.get('cmap');
+  if (cm) vopts.cmap = cm;
+  const saved = store.get('script');
+  let savedOrigin = null;
+  try { savedOrigin = JSON.parse(store.get('origin') || 'null'); } catch (e) { savedOrigin = null; }
+  ta.value = saved && saved.trim() ? saved : STARTER;
+  onEdit();
+  // ?src=… opens that file, unless it is the (possibly edited) script already in the editor
+  const want = GH.parse(params.get('src') || '');
+  if (want && /\.py$/i.test(want.path) && !(saved && savedOrigin && GH.key(savedOrigin) === GH.key(want))) {
+    bootSource = openFile(want).catch((e) => { log(`Could not open ${GH.key(want)}: ${e.message}`, 'err'); setOrigin(null); });
+  } else setOrigin(saved && saved.trim() ? savedOrigin : null);
+  refreshEditor();
+  fillMeshSelect();
+  startWorker();
+  for (const [name, bytes] of await filesDb.all()) if (!uploads.has(name)) uploads.set(name, bytes);
+  if (uploads.size) {
+    renderFiles(); fillMeshSelect();
+    if (installed) call('files', { files: [...uploads].map(([n, b]) => ({ path: `${PY_WORK}/${n}`, data: b })), uploads: [...uploads.keys()] }).catch(() => {});
+  }
+})();
+</script>
+</body>
+</html>

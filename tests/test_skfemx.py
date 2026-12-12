@@ -226,3 +226,17 @@ def test_errors():
         LinearForm(lambda v, w: w.n[0] * v).assemble(b).evaluate()
     with pytest.raises(ValueError):
         Basis(MeshTri(), ElementQuad1())
+
+
+def test_condense_x_without_load():
+    # scikit-fem: condense(A, x=x, D=D) has a zero right-hand side
+    import skfemx as X
+    m = X.MeshTri().refined(3)
+    basis = X.Basis(m, X.ElementTriP1())
+    A = X.BilinearForm(lambda u, v, w: X.helpers.dot(X.helpers.grad(u), X.helpers.grad(v))).assemble(basis)
+    x = basis.zeros()
+    left = basis.get_dofs(lambda p: p[0] == 0.0)
+    x[left] = 1.0
+    u = X.solve(*X.condense(A, x=x, D=basis.get_dofs()))
+    assert np.allclose(u[left], 1.0)
+    assert np.all(u >= -1e-12) and np.all(u <= 1 + 1e-12)
