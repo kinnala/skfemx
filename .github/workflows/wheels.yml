@@ -16,18 +16,13 @@ env:
 
 jobs:
   native:
-    name: native (${{ matrix.os }}, ${{ matrix.env }})
+    # wheels for upload; the native test suite runs in tests.yml
+    name: native wheel (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        env: [minimal]
-        include:
-          # the comparison environment: SciPy, scikit-fem (master, for
-          # skfem.visuals and skfem.autodiff) and meshio as test oracles
-          - os: ubuntu-latest
-            env: compare
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -38,20 +33,12 @@ jobs:
         run: |
           python -m pip install maturin
           maturin build --release -o dist
-      - name: Install (minimal) — the runtime dependency is NumPy only
+      - name: Smoke test — the runtime dependency is NumPy only
         shell: bash
         run: |
-          python -m pip install pytest dist/*.whl
-          python -c "import skfemx, sys; assert 'scipy' not in sys.modules"
-      - name: Install the comparison packages
-        if: matrix.env == 'compare'
-        run: python -m pip install scipy meshio "scikit-fem @ git+https://github.com/kinnala/scikit-fem"
-      - name: Test
-        shell: bash
-        # run from outside the checkout so that the installed wheel is tested
-        run: cd "$RUNNER_TEMP" && python -m pytest -q -rs "$GITHUB_WORKSPACE/tests"
+          python -m pip install dist/*.whl
+          cd "$RUNNER_TEMP" && python -c "import sys, skfemx; m = skfemx.MeshTri().refined(2); print(m); assert 'scipy' not in sys.modules"
       - uses: actions/upload-artifact@v4
-        if: matrix.env == 'minimal'
         with:
           name: wheel-${{ matrix.os }}
           path: dist/*.whl

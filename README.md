@@ -323,14 +323,19 @@ runs the test suite inside Pyodide under Node, from an extracted Pyodide
 release, so no CDN is needed. Only NumPy, micropip and pytest are loaded,
 unless a scikit-fem wheel is given; SciPy is then loaded as well.
 
-The CI workflow `.github/workflows/wheels.yml` has these jobs:
+CI:
 
-* native wheels on Linux, macOS and Windows, tested with only NumPy and pytest;
-* a comparison environment with SciPy, scikit-fem master and meshio;
-* the Pyodide wheel, tested both ways;
-* the Workbench, built and tested end to end in headless Chromium, and
-  uploaded as an artifact;
-* on manual dispatch, an optional GitHub Pages deployment (`--no-bundle`).
+* `.github/workflows/tests.yml` runs pytest on Linux, macOS and Windows
+  (Python 3.10 and 3.13) with only NumPy and pytest installed. It adds a
+  comparison environment (SciPy, scikit-fem master, meshio), the serial build
+  that Pyodide uses (`--no-default-features --features metis`), and
+  `cargo test`.
+* `.github/workflows/wheels.yml` builds:
+  * native wheels on Linux, macOS and Windows;
+  * the Pyodide wheel, tested with NumPy only and with scikit-fem;
+  * the Workbench, built and tested end to end in headless Chromium, and
+    uploaded as an artifact;
+  * on manual dispatch, an optional GitHub Pages deployment (`--no-bundle`).
 
 Wheel sizes, before and after the self-contained mesh I/O and plotting:
 
