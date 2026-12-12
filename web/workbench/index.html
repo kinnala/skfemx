@@ -373,7 +373,7 @@ def load(v, w):
 t0 = time.perf_counter()
 A = laplace.assemble(basis)   # lazy: nothing is computed yet
 b = load.assemble(basis)
-u = solve(*condense(A, b, D=basis.get_dofs()))   # assembly + faer LU in Rust
+u = solve(*condense(A, b, D=basis.get_dofs()))   # assembly + sparse LU in Rust
 t1 = time.perf_counter()
 
 print(f"{type(m).__name__}: {m.nelements} elements, {basis.N} dofs")

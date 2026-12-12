@@ -1,14 +1,16 @@
 """Fill-reducing orderings of skfemx's Cholesky on a fixed set of matrices.
 
 For each matrix: the ordering picked under the default policy (``auto``), and
-nnz(L) and predicted flops with ``SKFEMX_ORDERING=amd`` and ``auto``. Used as
-the reference when the AMD implementation changes: the results must not.
+nnz(L) and predicted flops with ``SKFEMX_ORDERING=amd`` and ``auto``. A
+regression check for changes to the orderings (AMD, nested dissection, the
+selection policy): save a reference with ``--json``, compare with ``--check``.
 
-    python benchmarks/amd_baseline.py [--json out.json] [--check ref.json] [--timing]
+    python benchmarks/orderings_check.py [--json out.json] [--check ref.json] [--timing]
 
 ``--check`` compares with an earlier ``--json`` output (same orderings; nnz(L)
 and flops within 1 %). ``--timing`` also reports the ordering time of AMD
-alone on the large P2 triangle and Q2 hexahedron matrices. NumPy only, so it
+alone (``SparseMatrix.amd_order``) on the large P2 triangle and Q2
+hexahedron matrices. NumPy only, so it
 runs in Pyodide as well.
 """
 import argparse
@@ -49,7 +51,7 @@ def stokes_pattern():
 def csc_pattern(M):
     _, ri, cp = M.csc()
     n = M.shape[0]
-    cols = np.repeat(np.arange(n), np.diff(cp))
+    cols = np.repeat(np.arange(n), np.diff(cp).astype(np.intp))
     return n, np.asarray(ri), cols
 
 
@@ -145,8 +147,7 @@ def run(timing=False):
     for name, mk in matrices():
         M = mk()
         r = dict(n=M.shape[0], nnz=M.nnz, amd=bench(M, "amd"), auto=bench(M, "auto"))
-        if hasattr(M, "amd_order"):
-            r["amd_perm_sum"] = int(np.dot(np.asarray(M.amd_order(), dtype=np.int64), np.arange(M.shape[0]) % 9973))
+        r["amd_perm_sum"] = int(np.dot(np.asarray(M.amd_order(), dtype=np.int64), np.arange(M.shape[0]) % 9973))
         out[name] = r
         print(f"{name:28s} n={r['n']:7d}  auto={r['auto']['ordering']:6s} nnzL={r['auto']['nnz_l']:10d} "
               f"flops={r['auto']['flops']:.3e} | amd nnzL={r['amd']['nnz_l']:10d} flops={r['amd']['flops']:.3e} "
@@ -175,23 +176,17 @@ def check(out, ref):
 
 
 def timing():
-    """AMD alone (SKFEMX_ORDERING=amd analysis minus nothing: the ordering is
-    timed through SparseMatrix.amd_order when available)."""
+    """Time the AMD ordering alone on the largest matrices."""
     for name, mk in matrices():
         if not name.endswith(("66k", "36k")):
             continue
         M = mk()
-        for impl in ("skfemx", "faer"):
-            try:
-                M.amd_order(impl)
-            except (AttributeError, TypeError, ValueError, RuntimeError):
-                continue
-            ts = []
-            for _ in range(5):
-                t = time.perf_counter()
-                M.amd_order(impl)
-                ts.append(time.perf_counter() - t)
-            print(f"AMD {impl:6s} {name:24s} {1e3 * min(ts):8.1f} ms")
+        ts = []
+        for _ in range(5):
+            t = time.perf_counter()
+            M.amd_order()
+            ts.append(time.perf_counter() - t)
+        print(f"AMD {name:24s} {1e3 * min(ts):8.1f} ms")
 
 
 if __name__ == "__main__":

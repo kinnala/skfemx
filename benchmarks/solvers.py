@@ -1,5 +1,5 @@
 """Sparse direct solvers on assembled FEM matrices:
-skfemx's own LU and Cholesky vs faer's vs scipy spsolve.
+skfemx's own LU and Cholesky vs scipy spsolve.
 
 "one-shot" includes the symbolic analysis (cache cleared before each run);
 "repeated" reuses the analysis, as in Newton or time stepping with cache=True.
@@ -44,8 +44,8 @@ def main():
     ap.add_argument("--full", action="store_true")
     ap.add_argument("--reps", type=int, default=3)
     a = ap.parse_args()
-    header("sparse direct solvers (ms): skfemx own vs faer vs scipy spsolve")
-    print(f"{'problem':24s} {'N':>7s} | {'LU':>8s} {'faer LU':>8s} {'spsolve':>8s} | {'Chol':>8s} {'faer Ch':>8s} | {'LU rep':>8s} {'Chol rep':>8s}")
+    header("sparse direct solvers (ms): skfemx vs scipy spsolve")
+    print(f"{'problem':24s} {'N':>7s} | {'LU':>8s} {'spsolve':>8s} | {'Chol':>8s} | {'LU rep':>8s} {'Chol rep':>8s}")
     for name, form, b, D, spd in cases(a.quick and not a.full):
         AII, bI, _, _ = fx.condense(form.assemble(b), np.sin(np.arange(b.N)), D=D)
         M = AII.evaluate()
@@ -60,20 +60,18 @@ def main():
             return f
 
         t_lu, x = best_of(one_shot("lu"), reps)
-        t_flu, _ = best_of(lambda: M.solve(rhs, "faer-lu"), reps)
         t_sp, xs = best_of(lambda: spla.spsolve(As, rhs), reps)
         assert np.abs(x - xs).max() <= 1e-6 * np.abs(xs).max(), name
         M.solve(rhs, "lu")
         t_lur, _ = best_of(lambda: M.solve(rhs, "lu"), reps)
-        row = f"{name:24s} {M.shape[0]:7d} | {ms(t_lu)} {ms(t_flu)} {ms(t_sp)} | "
+        row = f"{name:24s} {M.shape[0]:7d} | {ms(t_lu)} {ms(t_sp)} | "
         if spd:
             t_ch, _ = best_of(one_shot("cholesky"), reps)
-            t_fch, _ = best_of(lambda: M.solve(rhs, "faer-cholesky"), reps)
             M.solve(rhs, "cholesky")
             t_chr, _ = best_of(lambda: M.solve(rhs, "cholesky"), reps)
-            row += f"{ms(t_ch)} {ms(t_fch)} | {ms(t_lur)} {ms(t_chr)}"
+            row += f"{ms(t_ch)} | {ms(t_lur)} {ms(t_chr)}"
         else:
-            row += f"{'':8s} {'':8s} | {ms(t_lur)}"
+            row += f"{'':8s} | {ms(t_lur)}"
         print(row, flush=True)
 
 

@@ -3,7 +3,8 @@
 | Script | What it measures | Needs |
 |---|---|---|
 | `vs_skfem.py` | scikit-fem vs skfemx end to end (mesh, basis, assembly, condense, solve), same code for both | scikit-fem |
-| `solvers.py` | skfemx's own sparse LU/Cholesky vs faer vs `scipy.sparse.linalg.spsolve`, one-shot and with a reused analysis | — |
+| `solvers.py` | skfemx's own sparse LU/Cholesky vs `scipy.sparse.linalg.spsolve`, one-shot and with a reused analysis | — |
+| `orderings_check.py` | ordering chosen, nnz(L) and flops per matrix (AMD and default policy); `--json`/`--check` for regression checks, `--timing` for AMD alone | — |
 | `metis_ordering.py` | fill-reducing orderings for the Cholesky on 3D meshes: auto, BFS nested dissection, built-in METIS, AMD | `pymetis` (optional reference) |
 | `../examples/matbench.py` | material-model derivatives: symbolic tape vs dual numbers vs num-dual vs analytic | a build with `--features bench` |
 

@@ -1,8 +1,8 @@
 """skfemx: a scikit-fem-like finite element package with a Rust core.
 
 Meshes, bases, assembly and solves are lazy: building a mesh, a basis, or
-calling ``asm``/``condense`` only records what to do. The work happens in Rust
-(assembly) and faer (sparse direct solve) when ``solve`` is called or a result
+calling ``asm``/``condense`` only records what to do. The work (assembly and
+the sparse direct solve) happens in Rust when ``solve`` is called or a result
 is explicitly requested.
 """
 
