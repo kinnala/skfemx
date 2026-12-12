@@ -47,7 +47,7 @@ def _format(source, file_format, data=None):
     raise ValueError("cannot tell the file format; pass file_format='gmsh', 'vtk' or 'vtu'")
 
 
-def load(source, out=None, force_meshio_type=None, file_format=None, ignore_orientation=False,
+def load(source, read_data=False, force_meshio_type=None, file_format=None, ignore_orientation=False,
          ignore_interior_facets=False, **kwargs):
     """Read a mesh with its named boundaries and subdomains.
 
@@ -56,11 +56,15 @@ def load(source, out=None, force_meshio_type=None, file_format=None, ignore_orie
     source
         A file name or ``pathlib.Path`` (``.msh``, ``.vtk``, ``.vtu``), bytes
         or a file object; the format of bytes is detected from the content.
-    out
-        As in scikit-fem: a list of names among ``'point_data'``,
-        ``'cell_data'``, ``'points'``; each is replaced by the data read.
-        ``cell_data`` values are given meshio-style, as a list with one
-        array for the cells of the mesh.
+    read_data
+        Also read the point and cell data of the file into ``Mesh.data``, a
+        dict ``{'point_data': {name: array}, 'cell_data': {name: array}}``
+        with one row per vertex of ``m.p`` and per element of ``m.t``
+        (shape ``(n,)`` or ``(n, ncomp)``). The fields that encode tags
+        (``gmsh:physical``, ``CellEntityIds``, ``skfem:s:``/``skfem:b:``)
+        become ``m.boundaries``/``m.subdomains`` and are not included. By
+        default the data is skipped while parsing and ``Mesh.data`` is
+        ``None``.
     force_meshio_type
         Cell type to use (``'triangle'``, ``'quad'``, ``'tetra'``,
         ``'hexahedron'``) when the file has several.
@@ -73,6 +77,9 @@ def load(source, out=None, force_meshio_type=None, file_format=None, ignore_orie
     ``MeshHex1``).
     """
     for k in kwargs:
+        if k == "out":
+            raise TypeError("Mesh.load(out=...) is not supported by skfemx; use Mesh.load(..., read_data=True) "
+                            "and Mesh.data['point_data'] / Mesh.data['cell_data']")
         if k in _UNSUPPORTED_LOAD:
             raise NotImplementedError(f"Mesh.load({k}=...) is not supported by skfemx")
         raise TypeError(f"Mesh.load got an unexpected keyword argument '{k}'")
@@ -82,18 +89,8 @@ def load(source, out=None, force_meshio_type=None, file_format=None, ignore_orie
         fmt = "gmsh"
     if force_meshio_type is not None and force_meshio_type not in _common.MESHIO_TYPES:
         raise NotImplementedError(f"force_meshio_type='{force_meshio_type}' is not supported by skfemx")
-    d = _common.read(fmt, data, force_meshio_type)
-    if out is not None:
-        for i, name in enumerate(out):
-            if name == "point_data":
-                out[i] = d["point_data"]
-            elif name == "cell_data":
-                out[i] = {k: [v] for k, v in d["cell_data"].items()}
-            elif name == "points":
-                out[i] = d["p"].T
-            else:
-                raise NotImplementedError(f"Mesh.load(out=[...'{name}'...]) is not supported by skfemx")
-    m = _common.to_mesh(d)
+    d = _common.read(fmt, data, force_meshio_type, read_data=bool(read_data))
+    m = _common.to_mesh(d, read_data=bool(read_data))
     if ignore_orientation or ignore_interior_facets:
         m = _strip(m, ignore_orientation, ignore_interior_facets)
     return m
@@ -110,6 +107,7 @@ def _strip(m, no_ori, no_interior):
         keep = np.isin(v, bf) if bf is not None else np.ones(len(v), bool)
         new[k] = _Oriented(v[keep], oris[k][keep]) if k in oris else v[keep]
     base = type(m)(m.p, m.t)
+    base.data = m.data
     base = base.with_boundaries(new)
     if m.subdomains:
         base = base.with_subdomains(m.subdomains)

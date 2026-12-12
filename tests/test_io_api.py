@@ -47,9 +47,10 @@ def test_save_targets(tmp_path):
 
 def test_load_options():
     f = DATA / "tet_p1_v41_ascii.msh"
-    out = ["point_data", "cell_data", "points"]
-    m = Mesh.load(f, out=out)
-    assert out[0] == {} and out[1] == {} and out[2].shape == (m.nvertices, 3)
+    m = Mesh.load(f)
+    assert m.data is None
+    with pytest.raises(TypeError, match="read_data"):
+        Mesh.load(f, out=["point_data"])
     m2 = Mesh.load(f, force_meshio_type="tetra")
     assert m2.nelements == m.nelements
     with pytest.raises(ValueError):
@@ -107,3 +108,48 @@ def test_no_skfem_import_on_load(tmp_path):
     r = subprocess.run([sys.executable, "-c", code, str(DATA / "hex_p1_v41_bin.msh"), str(tmp_path / "h.vtu")],
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
+
+
+@pytest.mark.parametrize("ext,kw", [(".msh", {}), (".msh", {"binary": True}), (".msh2", {}),
+                                    (".vtk", {}), (".vtk", {"binary": True}),
+                                    (".vtu", {}), (".vtu", {"compress": False}), (".vtu", {"ascii": True})])
+def test_read_data(tmp_path, ext, kw):
+    m = MeshTet().refined(1).with_defaults().with_subdomains({"lower": lambda x: x[2] < 0.5})
+    u = m.p[0] + 2 * m.p[1]
+    v = m.p.T.copy()
+    k = np.arange(m.nelements, dtype=np.float64)
+    path = tmp_path / ("m" + ext)
+    m.save(path, point_data={"u": u, "v": v}, cell_data={"k": [k]}, **kw)
+
+    m0 = Mesh.load(path)
+    assert m0.data is None
+    assert set(m0.boundaries) == set(m.boundaries) and set(m0.subdomains) == {"lower"}
+
+    m1 = Mesh.load(path, read_data=True)
+    pd, cd = m1.data["point_data"], m1.data["cell_data"]
+    assert set(pd) == {"u", "v"} and set(cd) == {"k"}   # tag fields are not data
+    assert np.allclose(pd["u"].ravel(), u) and np.allclose(pd["v"], v)
+    assert np.allclose(cd["k"].ravel(), k)
+    assert set(m1.subdomains) == {"lower"} and set(m1.boundaries) == set(m.boundaries)
+
+    # kept with the same p and t, dropped by refinement
+    m2 = m1.with_boundaries({"x0": lambda x: x[0] < 1e-12})
+    assert m2.data is not m1.data and np.allclose(m2.data["point_data"]["u"].ravel(), u)
+    m2.data["point_data"]["w"] = u
+    assert "w" not in m1.data["point_data"]
+    assert m1.refined().data is None
+    assert m1.refined(0).data is m1.data
+    stripped = Mesh.load(path, read_data=True, ignore_interior_facets=True)
+    assert set(stripped.data["point_data"]) == {"u", "v"}
+
+
+def test_read_data_format_modules(tmp_path):
+    from skfemx.io import gmsh, vtk
+    m = MeshTri().refined(2)
+    m.save(tmp_path / "a.msh", point_data={"u": m.p[0]})
+    m.save(tmp_path / "a.vtu", point_data={"u": m.p[0]})
+    assert gmsh.load(tmp_path / "a.msh").data is None
+    assert np.allclose(gmsh.load(tmp_path / "a.msh", read_data=True).data["point_data"]["u"].ravel(), m.p[0])
+    assert np.allclose(vtk.load(tmp_path / "a.vtu", read_data=True).data["point_data"]["u"].ravel(), m.p[0])
+    # the plain readers return everything
+    assert "u" in gmsh.read(tmp_path / "a.msh")["point_data"]

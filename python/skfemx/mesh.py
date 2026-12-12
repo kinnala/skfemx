@@ -15,6 +15,12 @@ from .element import ElementHex1, ElementQuad1, ElementTetP1, ElementTriP1
 class Mesh:
     _kind = None
     _dim = None
+    #: Point and cell data read from a mesh file by ``Mesh.load(...,
+    #: read_data=True)``: ``{'point_data': {name: array}, 'cell_data': {name:
+    #: array}}``, rows aligned with ``p`` and ``t``. ``None`` otherwise. Kept by
+    #: ``with_boundaries``/``with_subdomains``/``with_defaults`` (same ``p``,
+    #: ``t``), dropped by ``refined`` and conversions.
+    data = None
 
     def __init__(self, p=None, t=None, _boundaries=None, _subdomains=None, *, _parent=None, _nref=0):
         if _parent is None:
@@ -115,6 +121,8 @@ class Mesh:
         m.__dict__.update(self.__dict__)
         m._boundaries = dict(self._boundaries)
         m._subdomains = dict(self._subdomains)
+        if self.data is not None:
+            m.data = {k: dict(v) for k, v in self.data.items()}
         m._rs = None  # tags are resolved again; the geometry is kept
         return m
 

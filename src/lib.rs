@@ -669,11 +669,13 @@ fn fields_from_py(fields: Vec<FieldIn<'_>>) -> PyResult<Vec<io::Field>> {
         .collect()
 }
 
-/// read_mesh(format, data, cell_type=None) -> dict with the Rust mesh (tags
-/// included), p, t, cell_type, point_data, cell_data and warnings.
+/// read_mesh(format, data, cell_type=None, read_data=True) -> dict with the
+/// Rust mesh (tags included), p, t, cell_type, point_data, cell_data and
+/// warnings. With read_data=False the point and cell data are skipped (the
+/// fields that carry tags are still read) and returned empty.
 #[pyfunction]
-#[pyo3(signature = (format, data, cell_type=None))]
-fn read_mesh<'py>(py: Python<'py>, format: &str, data: &[u8], cell_type: Option<&str>) -> PyResult<Bound<'py, PyDict>> {
+#[pyo3(signature = (format, data, cell_type=None, read_data=true))]
+fn read_mesh<'py>(py: Python<'py>, format: &str, data: &[u8], cell_type: Option<&str>, read_data: bool) -> PyResult<Bound<'py, PyDict>> {
     let force = match cell_type {
         None => None,
         Some(k) => Some(io::Kind::of_cell(CellType::from_str(k).ok_or_else(|| err(format!("unknown cell type '{k}'")))?)),
@@ -683,9 +685,9 @@ fn read_mesh<'py>(py: Python<'py>, format: &str, data: &[u8], cell_type: Option<
     let out = py
         .detach(move || {
             let raw = match fmt.as_str() {
-                "gmsh" => io::gmsh::read(&bytes),
-                "vtk" => io::vtk::read_legacy(&bytes),
-                "vtu" => io::vtk::read_xml(&bytes),
+                "gmsh" => io::gmsh::read(&bytes, read_data),
+                "vtk" => io::vtk::read_legacy(&bytes, read_data),
+                "vtu" => io::vtk::read_xml(&bytes, read_data),
                 _ => Err(format!("unknown mesh format '{fmt}'")),
             }?;
             io::build(raw, force)

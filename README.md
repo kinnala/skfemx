@@ -71,6 +71,9 @@ basis = Basis(m, ElementVector(ElementTriP2()))
 ...
 m.save("u.vtu", point_data={"u": (basis, u)})   # DOF vectors as vertex values
 m.save("u.msh", cell_data={"k": [k]})           # Gmsh 4.1 with physical groups
+
+r = Mesh.load("u.vtu", read_data=True)   # also the fields
+r.data["point_data"]["u"]                # one row per vertex
 ```
 
 | Format | Read | Write |
@@ -94,8 +97,16 @@ Data:
   P1/Q1, P2/Q2 or vector bases.
 * `cell_data` takes a list with one array per cell block, as in meshio.
 
-`skfemx.io.load` also returns the file's point and cell data (`out=...`), and
-`skfemx.io.gmsh` and `skfemx.io.vtk` have per-format options. Second-order
+`Mesh.load(filename, read_data=True)` also reads the file's point and cell
+data into `m.data = {'point_data': {...}, 'cell_data': {...}}`, with one row
+per vertex of `m.p` and per element of `m.t`. Without the flag (the default),
+the data is skipped while parsing and `m.data` is `None`. Fields that encode
+tags are always read, into `m.boundaries`/`m.subdomains`, and are not part of
+`m.data`. `with_boundaries` and `with_subdomains` keep `m.data`; `refined()`
+drops it. scikit-fem's `out=` argument is not supported.
+
+`skfemx.io.gmsh.read` and `skfemx.io.vtk.read` return everything as a plain
+dict, and the two modules have per-format options. Second-order
 cells are read as their linear corners, with a warning. Hexahedra use
 scikit-fem's vertex order (`skfemx.io.HEX_MAPPING`). The reader rejects prism
 and pyramid cells, and files that mix triangles and quadrilaterals.

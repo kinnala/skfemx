@@ -16,15 +16,15 @@ def read(source, cell_type=None, format=None):
     return _common.public(_read(source, cell_type, format))
 
 
-def load(source, cell_type=None, format=None):
-    """Read a ``.vtk`` or ``.vtu`` file into a skfemx mesh."""
-    return _common.to_mesh(_read(source, cell_type, format))
+def load(source, cell_type=None, format=None, read_data=False):
+    """Read a ``.vtk`` or ``.vtu`` file into a skfemx mesh (``read_data``: see ``Mesh.load``)."""
+    return _common.to_mesh(_read(source, cell_type, format, read_data), read_data=read_data)
 
 
-def _read(source, cell_type, format):
+def _read(source, cell_type, format, read_data=True):
     data, suffix = _common.read_bytes(source)
     fmt = format or {".vtk": "vtk", ".vtu": "vtu"}.get(suffix) or _common.sniff(data)
-    return _common.read(fmt, data, cell_type)
+    return _common.read(fmt, data, cell_type, read_data=read_data)
 
 
 def write(filename, mesh, point_data=None, cell_data=None, format=None, binary=None, ascii=False,

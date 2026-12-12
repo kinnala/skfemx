@@ -158,7 +158,9 @@ impl Cursor<'_> {
     }
 }
 
-pub fn read_legacy(bytes: &[u8]) -> Result<Raw, String> {
+/// Read a legacy `.vtk` file; with `data == false` only the point and cell
+/// data that carry tags are kept.
+pub fn read_legacy(bytes: &[u8], data: bool) -> Result<Raw, String> {
     let mut c = Cursor::new(bytes);
     let l = c.line()?;
     if !l.starts_with("# vtk DataFile") {
@@ -270,11 +272,11 @@ pub fn read_legacy(bytes: &[u8]) -> Result<Raw, String> {
                         (k, if c.binary { "unsigned_char".to_string() } else { "float".to_string() })
                     }
                 };
-                let (data, int) = legacy_array(&mut c, n * ncomp, &ty)?;
-                let f = Field { name, ncomp, data, int };
-                if nodal {
+                let (values, int) = legacy_array(&mut c, n * ncomp, &ty)?;
+                let f = Field { name, ncomp, data: values, int };
+                if nodal && data {
                     raw.point_data.push(f)
-                } else {
+                } else if !nodal && (data || super::is_tag_field(&f.name)) {
                     raw.cell_data.push(f)
                 }
             }
@@ -294,12 +296,20 @@ pub fn read_legacy(bytes: &[u8]) -> Result<Raw, String> {
                     let ncomp: usize = c.parse()?;
                     let ntup: usize = c.parse()?;
                     let ty = c.token()?.to_string();
-                    let (data, int) = legacy_array(&mut c, ncomp * ntup, &ty)?;
-                    let f = Field { name, ncomp, data, int };
+                    let (values, int) = legacy_array(&mut c, ncomp * ntup, &ty)?;
+                    let f = Field { name, ncomp, data: values, int };
                     match section {
                         None => {} // field data of the dataset
-                        Some(_) if nodal => raw.point_data.push(f),
-                        Some(_) => raw.cell_data.push(f),
+                        Some(_) if nodal => {
+                            if data {
+                                raw.point_data.push(f)
+                            }
+                        }
+                        Some(_) => {
+                            if data || super::is_tag_field(&f.name) {
+                                raw.cell_data.push(f)
+                            }
+                        }
                     }
                 }
             }
@@ -674,7 +684,9 @@ impl XmlCtx<'_> {
     }
 }
 
-pub fn read_xml(doc: &[u8]) -> Result<Raw, String> {
+/// Read a `.vtu` file; with `data == false` the point and cell data arrays
+/// that do not carry tags are not decoded.
+pub fn read_xml(doc: &[u8], data: bool) -> Result<Raw, String> {
     // the appended section may hold raw bytes: cut it out before tokenizing
     let (head, appended, app_b64) = match find(doc, b"<AppendedData") {
         Some(s) => {
@@ -748,8 +760,19 @@ pub fn read_xml(doc: &[u8]) -> Result<Raw, String> {
         }
         if t.name == "DataArray" {
             let parent = stack.last().copied().unwrap_or("");
-            let (v, int, ncomp) = ctx.array(t, head)?;
             let name = t.get("Name").unwrap_or("").to_string();
+            let skip = match parent {
+                "PointData" => !data,
+                "CellData" => !data && !super::is_tag_field(&name),
+                _ => false,
+            };
+            if skip {
+                if !t.self_closing {
+                    stack.push(t.name);
+                }
+                continue;
+            }
+            let (v, int, ncomp) = ctx.array(t, head)?;
             match parent {
                 "Points" => raw.points.extend(v.chunks_exact(ncomp.max(1)).map(|x| [x[0], *x.get(1).unwrap_or(&0.0), *x.get(2).unwrap_or(&0.0)])),
                 "Cells" => match name.as_str() {

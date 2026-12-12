@@ -41,12 +41,12 @@ def sniff(data):
     raise ValueError("unknown mesh file format; use a .msh, .vtk or .vtu file or pass file_format=")
 
 
-def read(fmt, source, cell_type=None):
+def read(fmt, source, cell_type=None, read_data=True):
     """Read with the Rust reader and return the raw dict (warnings issued)."""
     data, _ = read_bytes(source)
     if cell_type is not None and cell_type in MESHIO_TYPES:
         cell_type = MESHIO_TYPES[cell_type]
-    d = _core.read_mesh(fmt, data, cell_type)
+    d = _core.read_mesh(fmt, data, cell_type, read_data)
     for w in d.pop("warnings"):
         warnings.warn(w, stacklevel=3)
     return d
@@ -57,8 +57,23 @@ def public(d):
     return {k: v for k, v in d.items() if k != "mesh"}
 
 
-def to_mesh(d):
-    """A skfemx Mesh from a raw dict (reusing the Rust mesh if present)."""
+def mesh_data(d):
+    """``Mesh.data``: the point and cell data of a raw dict."""
+    return {"point_data": dict(d.get("point_data") or {}), "cell_data": dict(d.get("cell_data") or {})}
+
+
+def to_mesh(d, read_data=False):
+    """A skfemx Mesh from a raw dict (reusing the Rust mesh if present).
+
+    With ``read_data``, ``Mesh.data`` holds the point and cell data of ``d``.
+    """
+    m = _to_mesh(d)
+    if read_data:
+        m.data = mesh_data(d)
+    return m
+
+
+def _to_mesh(d):
     from ..mesh import MeshHex1, MeshQuad1, MeshTet1, MeshTri1
     cls = {"tri": MeshTri1, "quad": MeshQuad1, "tet": MeshTet1, "hex": MeshHex1}[d["cell_type"]]
     m = cls(d["p"], d["t"])

@@ -131,6 +131,12 @@ pub struct Raw {
     pub warnings: Vec<String>,
 }
 
+/// Fields that carry tags (physical groups, scikit-fem's encoding): read
+/// even when the other point and cell data are skipped.
+pub fn is_tag_field(name: &str) -> bool {
+    name.starts_with("skfem:") || matches!(name, "gmsh:physical" | "gmsh:geometrical" | "CellEntityIds")
+}
+
 /// A mesh read from a file.
 pub struct Out {
     pub mesh: Mesh,

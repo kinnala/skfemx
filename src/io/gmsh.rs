@@ -92,7 +92,9 @@ impl NodeMap {
     }
 }
 
-pub fn read(bytes: &[u8]) -> Result<Raw, String> {
+/// Read a `.msh` file. With `data == false`, `$NodeData` and the
+/// `$ElementData` that do not carry tags are skipped without being parsed.
+pub fn read(bytes: &[u8], data: bool) -> Result<Raw, String> {
     let mut c = Cursor::new(bytes);
     let mut raw = Raw::default();
     let mut version = 0.0;
@@ -178,7 +180,7 @@ pub fn read(bytes: &[u8]) -> Result<Raw, String> {
                 end(&mut c, &name)?;
             }
             "NodeData" | "ElementData" => {
-                read_data(&mut c, &mut raw, &nodes, name == "NodeData")?;
+                read_data(&mut c, &mut raw, &nodes, name == "NodeData", data)?;
                 end(&mut c, &name)?;
             }
             _ => c.skip_past(format!("$End{name}").as_bytes())?,
@@ -400,7 +402,7 @@ fn read_elements4(c: &mut Cursor, raw: &mut Raw, nodes: &NodeMap, ents: &[HashMa
     Ok(())
 }
 
-fn read_data(c: &mut Cursor, raw: &mut Raw, nodes: &NodeMap, nodal: bool) -> Result<(), String> {
+fn read_data(c: &mut Cursor, raw: &mut Raw, nodes: &NodeMap, nodal: bool, keep: bool) -> Result<(), String> {
     let ns: usize = c.next_line()?.parse().map_err(|_| "bad data header")?;
     let mut name = String::from("data");
     for i in 0..ns {
@@ -420,6 +422,23 @@ fn read_data(c: &mut Cursor, raw: &mut Raw, nodes: &NodeMap, nodal: bool) -> Res
     }
     let ncomp = *ints.get(1).unwrap_or(&1) as usize;
     let n = *ints.get(2).unwrap_or(&0) as usize;
+    if !keep && (nodal || !super::is_tag_field(&name)) {
+        // skip the values: whole lines in ASCII files, fixed-size records in binary ones
+        if c.binary {
+            for _ in 0..n {
+                c.int()?;
+                for _ in 0..ncomp {
+                    c.dbl()?;
+                }
+            }
+            c.skip_ws();
+        } else {
+            for _ in 0..n {
+                c.next_line()?;
+            }
+        }
+        return Ok(());
+    }
     let mut ids = Vec::with_capacity(n);
     let mut data = Vec::with_capacity(n * ncomp);
     for _ in 0..n {

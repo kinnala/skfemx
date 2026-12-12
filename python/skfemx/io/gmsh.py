@@ -14,9 +14,9 @@ def read(source, cell_type=None):
     return _common.public(_common.read("gmsh", source, cell_type))
 
 
-def load(source, cell_type=None):
-    """Read a ``.msh`` file into a skfemx mesh."""
-    return _common.to_mesh(_common.read("gmsh", source, cell_type))
+def load(source, cell_type=None, read_data=False):
+    """Read a ``.msh`` file into a skfemx mesh (``read_data``: see ``Mesh.load``)."""
+    return _common.to_mesh(_common.read("gmsh", source, cell_type, read_data=read_data), read_data=read_data)
 
 
 def write(filename, mesh, point_data=None, cell_data=None, version="4.1", binary=False):
