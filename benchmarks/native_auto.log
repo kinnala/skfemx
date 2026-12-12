@@ -1,0 +1,27 @@
+0 Tet P1 Laplace       n=  24335 skfemx auto         [nd  ] nnzL=   7.93M flops=    5.78G order=    126ms analyze=    126ms factor=     199ms solve=    28ms res=5.4e-14
+0 Tet P1 Laplace       n=  24335 skfemx ND           [nd  ] nnzL=   7.93M flops=    5.78G order=     63ms analyze=     63ms factor=     204ms solve=    27ms res=5.4e-14
+0 Tet P1 Laplace       n=  24335 METIS in skfemx     [metis] nnzL=   5.56M flops=    2.64G order=    280ms analyze=    280ms factor=     109ms solve=    21ms res=4.6e-14
+1 Tet P1 Laplace       n= 206367 skfemx auto         [metis] nnzL= 108.87M flops=  205.87G order=   4900ms analyze=   4900ms factor=    6305ms solve=   378ms res=2.4e-13
+1 Tet P1 Laplace       n= 206367 skfemx ND           [nd  ] nnzL= 162.69M flops=  484.17G order=    884ms analyze=    884ms factor=   13865ms solve=   617ms res=3.4e-13
+1 Tet P1 Laplace       n= 206367 METIS in skfemx     [metis] nnzL= 108.87M flops=  205.87G order=   3051ms analyze=   3051ms factor=    5727ms solve=   390ms res=2.4e-13
+2 Tet P2 Laplace       n=  24335 skfemx auto         [nd  ] nnzL=   7.85M flops=    5.50G order=    139ms analyze=    139ms factor=     181ms solve=    27ms res=6.3e-14
+2 Tet P2 Laplace       n=  24335 skfemx ND           [nd  ] nnzL=   7.85M flops=    5.50G order=     78ms analyze=     78ms factor=     174ms solve=    27ms res=6.3e-14
+2 Tet P2 Laplace       n=  24335 METIS in skfemx     [metis] nnzL=   6.28M flops=    3.25G order=    402ms analyze=    402ms factor=     130ms solve=    22ms res=5.7e-14
+3 Tet P2 Laplace       n= 206367 skfemx auto         [metis] nnzL= 127.00M flops=  270.34G order=   6434ms analyze=   6434ms factor=    8177ms solve=   456ms res=3.1e-13
+3 Tet P2 Laplace       n= 206367 skfemx ND           [nd  ] nnzL= 173.44M flops=  518.85G order=   1293ms analyze=   1293ms factor=   16289ms solve=   618ms res=3.5e-13
+3 Tet P2 Laplace       n= 206367 METIS in skfemx     [metis] nnzL= 127.00M flops=  270.34G order=   4248ms analyze=   4248ms factor=    7455ms solve=   443ms res=3.1e-13
+4 Hex Q1 elasticity    n=  10125 skfemx auto         [nd  ] nnzL=   4.26M flops=    2.85G order=     58ms analyze=     58ms factor=     110ms solve=    16ms res=1.3e-14
+4 Hex Q1 elasticity    n=  10125 skfemx ND           [nd  ] nnzL=   4.26M flops=    2.85G order=     37ms analyze=     37ms factor=      95ms solve=    13ms res=1.3e-14
+4 Hex Q1 elasticity    n=  10125 METIS in skfemx     [metis] nnzL=   3.45M flops=    1.74G order=     50ms analyze=     50ms factor=      65ms solve=     9ms res=1.1e-14
+5 Hex Q1 elasticity    n=  89373 skfemx auto         [metis] nnzL=  77.00M flops=  148.56G order=   1022ms analyze=   1022ms factor=    4231ms solve=   263ms res=5.6e-14
+5 Hex Q1 elasticity    n=  89373 skfemx ND           [nd  ] nnzL=  97.09M flops=  244.12G order=    431ms analyze=    431ms factor=    5840ms solve=   325ms res=7.4e-14
+5 Hex Q1 elasticity    n=  89373 METIS in skfemx     [metis] nnzL=  77.00M flops=  148.56G order=    677ms analyze=    677ms factor=    4059ms solve=   255ms res=5.6e-14
+6 Tet P2 elasticity    n=  73005 skfemx auto         [metis] nnzL=  53.58M flops=   84.26G order=    806ms analyze=    806ms factor=    2350ms solve=   178ms res=9.7e-14
+6 Tet P2 elasticity    n=  73005 skfemx ND           [nd  ] nnzL=  67.90M flops=  146.51G order=    370ms analyze=    370ms factor=    3720ms solve=   224ms res=1.1e-13
+6 Tet P2 elasticity    n=  73005 METIS in skfemx     [metis] nnzL=  53.58M flops=   84.26G order=    597ms analyze=    597ms factor=    2566ms solve=   218ms res=9.7e-14
+7 Hex Q2 Laplace       n=  29791 skfemx auto         [nd  ] nnzL=  12.28M flops=   11.09G order=    267ms analyze=    267ms factor=     353ms solve=    44ms res=7.0e-14
+7 Hex Q2 Laplace       n=  29791 skfemx ND           [nd  ] nnzL=  12.28M flops=   11.09G order=    162ms analyze=    162ms factor=     342ms solve=    41ms res=7.0e-14
+7 Hex Q2 Laplace       n=  29791 METIS in skfemx     [metis] nnzL=   8.91M flops=    5.59G order=    674ms analyze=    674ms factor=     206ms solve=    32ms res=5.9e-14
+8 Tet P1 beam 8:1:1    n=  57399 skfemx auto         [nd  ] nnzL=  14.73M flops=    7.56G order=    120ms analyze=    120ms factor=     260ms solve=    51ms res=4.2e-14
+8 Tet P1 beam 8:1:1    n=  57399 skfemx ND           [nd  ] nnzL=  14.73M flops=    7.56G order=    108ms analyze=    108ms factor=     251ms solve=    52ms res=4.2e-14
+8 Tet P1 beam 8:1:1    n=  57399 METIS in skfemx     [metis] nnzL=  13.68M flops=    6.71G order=    604ms analyze=    604ms factor=     247ms solve=    50ms res=3.8e-14

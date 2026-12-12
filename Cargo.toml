@@ -1,0 +1,40 @@
+[package]
+name = "skfemx"
+version = "0.1.0"
+edition = "2021"
+description = "Prototype scikit-fem-like finite element assembly in Rust, usable from CPython and Pyodide"
+
+[lib]
+name = "_core"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["parallel", "metis"]
+metis = ["dep:metis-sys"]
+# rayon-based parallel assembly (never used on wasm32-unknown-emscripten / Pyodide,
+# which has no threads; the serial code path is selected automatically there)
+parallel = ["dep:rayon"]
+# material-model benchmark (symbolic tape vs dual numbers vs compiled num-dual)
+bench = ["dep:num-dual", "dep:nalgebra"]
+
+[dependencies]
+metis-sys = { version = "0.3", optional = true }
+pyo3 = { version = "0.30", features = ["extension-module"] }
+numpy = "0.30"
+faer = { version = "0.24", default-features = false, features = ["std", "linalg", "sparse", "sparse-linalg"] }
+num-dual = { version = "0.16.0", optional = true }
+nalgebra = { version = "0.35", optional = true }
+
+# WebAssembly: gemm (faer's dense kernels) keeps its simd128 kernels disabled
+# unless this feature is set, even when the simd128 target feature is on
+# (found in adtzlr/felupe-faer)
+[target.'cfg(target_family = "wasm")'.dependencies]
+gemm-common = { version = "0.19", default-features = false, features = ["wasm-simd128-enable"] }
+
+[target.'cfg(not(target_os = "emscripten"))'.dependencies]
+rayon = { version = "1", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,576 @@
+//! skfemx core: PyO3 bindings.
+
+pub mod assemble;
+pub mod direct;
+#[cfg(feature = "bench")]
+pub mod bench;
+pub mod element;
+pub mod form;
+pub mod mesh;
+pub mod quadrature;
+pub mod refcell;
+pub mod sparse;
+
+use assemble::{assemble, Assembled, Basis, Field};
+use element::Element;
+use form::{compile, compile_nonlinear, CompiledForm, FormKind, TNode};
+use mesh::{Dofs, Mesh};
+use numpy::ndarray::Array2;
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use refcell::CellType;
+use sparse::Csc;
+use std::sync::Arc;
+
+fn err(e: String) -> PyErr {
+    PyValueError::new_err(e)
+}
+
+fn to2d<'py, T: numpy::Element>(py: Python<'py>, rows: usize, cols: usize, v: Vec<T>) -> Bound<'py, PyArray2<T>> {
+    Array2::from_shape_vec((rows, cols), v).unwrap().into_pyarray(py)
+}
+
+/// Transpose a row-major (n x k) buffer into a (k x n) array (skfem layout).
+fn to2d_t<'py, T: numpy::Element + Copy + Default>(py: Python<'py>, n: usize, k: usize, v: &[T]) -> Bound<'py, PyArray2<T>> {
+    let mut out = vec![T::default(); n * k];
+    for i in 0..n {
+        for j in 0..k {
+            out[j * n + i] = v[i * k + j];
+        }
+    }
+    to2d(py, k, n, out)
+}
+
+#[pyclass(name = "Mesh", module = "skfemx._core", frozen)]
+struct PyMesh {
+    inner: Arc<Mesh>,
+}
+
+#[pymethods]
+impl PyMesh {
+    /// Mesh(kind, p, t) with p of shape (dim, nverts) and t of shape (nvc, nelems).
+    #[new]
+    fn new(kind: &str, p: PyReadonlyArray2<f64>, t: PyReadonlyArray2<i64>) -> PyResult<Self> {
+        let cell = CellType::from_str(kind).ok_or_else(|| err(format!("unknown cell type '{kind}'")))?;
+        let p = p.as_array();
+        let t = t.as_array();
+        if p.shape()[0] != cell.dim() || t.shape()[0] != cell.nverts() {
+            return Err(err(format!(
+                "expected p of shape ({}, N) and t of shape ({}, M)",
+                cell.dim(),
+                cell.nverts()
+            )));
+        }
+        let pv: Vec<f64> = (0..p.shape()[1]).flat_map(|v| (0..p.shape()[0]).map(move |d| (v, d))).map(|(v, d)| p[[d, v]]).collect();
+        let mut tv = Vec::with_capacity(t.len());
+        for e in 0..t.shape()[1] {
+            for i in 0..t.shape()[0] {
+                let x = t[[i, e]];
+                if x < 0 {
+                    return Err(err("negative vertex index".into()));
+                }
+                tv.push(x as usize);
+            }
+        }
+        Ok(PyMesh { inner: Arc::new(Mesh::new(cell, pv, tv).map_err(err)?) })
+    }
+
+    fn refined(&self, py: Python<'_>, n: usize) -> PyMesh {
+        let inner = py.detach(|| {
+            let mut m = Arc::clone(&self.inner);
+            for _ in 0..n {
+                m = Arc::new(m.refined());
+            }
+            m
+        });
+        PyMesh { inner }
+    }
+
+    #[getter]
+    fn kind(&self) -> &'static str {
+        self.inner.cell.name()
+    }
+    #[getter]
+    fn dim(&self) -> usize {
+        self.inner.dim
+    }
+    #[getter]
+    fn nverts(&self) -> usize {
+        self.inner.nverts()
+    }
+    #[getter]
+    fn nelems(&self) -> usize {
+        self.inner.nelems()
+    }
+    #[getter]
+    fn nfacets(&self) -> usize {
+        self.inner.topo().nfacets()
+    }
+    #[getter]
+    fn nedges(&self) -> usize {
+        self.inner.topo().edges.len()
+    }
+    fn p<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        to2d_t(py, self.inner.nverts(), self.inner.dim, &self.inner.p)
+    }
+    fn t<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<i64>> {
+        let t: Vec<i64> = self.inner.t.iter().map(|&x| x as i64).collect();
+        to2d_t(py, self.inner.nelems(), self.inner.nvc(), &t)
+    }
+    fn facets<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<i64>> {
+        let topo = self.inner.topo();
+        let f: Vec<i64> = topo.facets.iter().map(|&x| x as i64).collect();
+        to2d_t(py, topo.nfacets(), topo.nvf, &f)
+    }
+    fn t2f<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<i64>> {
+        let topo = self.inner.topo();
+        let f: Vec<i64> = topo.t2f.iter().map(|&x| x as i64).collect();
+        to2d_t(py, self.inner.nelems(), self.inner.cell.nfacets(), &f)
+    }
+    fn f2t<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<i64>> {
+        let topo = self.inner.topo();
+        let f: Vec<i64> = topo.f2t.iter().flat_map(|x| x.iter().map(|&y| if y == mesh::NONE { -1 } else { y as i64 })).collect();
+        to2d_t(py, topo.nfacets(), 2, &f)
+    }
+    fn boundary_facets<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
+        let b: Vec<i64> = self.inner.boundary_facets().into_iter().map(|x| x as i64).collect();
+        b.into_pyarray(py)
+    }
+    fn facet_midpoints<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        let m = self.inner.facet_midpoints();
+        to2d_t(py, self.inner.topo().nfacets(), self.inner.dim, &m)
+    }
+}
+
+#[pyclass(name = "Basis", module = "skfemx._core", frozen)]
+struct PyBasis {
+    inner: Arc<Basis>,
+}
+
+#[pymethods]
+impl PyBasis {
+    #[new]
+    #[pyo3(signature = (mesh, element, intorder=None, facets=None))]
+    fn new(py: Python<'_>, mesh: &PyMesh, element: &str, intorder: Option<usize>, facets: Option<Vec<usize>>) -> PyResult<Self> {
+        let elem = Arc::new(Element::parse(element).map_err(err)?);
+        let m = Arc::clone(&mesh.inner);
+        let b = py.detach(|| Basis::new(m, elem, intorder, facets)).map_err(err)?;
+        Ok(PyBasis { inner: Arc::new(b) })
+    }
+    #[getter(N)]
+    fn n(&self) -> usize {
+        self.inner.dofs.n
+    }
+    #[getter]
+    fn nbfun(&self) -> usize {
+        self.inner.elem.nbfun()
+    }
+    #[getter]
+    fn nelems(&self) -> usize {
+        self.inner.items.len()
+    }
+    #[getter]
+    fn intorder(&self) -> usize {
+        self.inner.order
+    }
+    #[getter]
+    fn nqp(&self) -> usize {
+        self.inner.nq()
+    }
+    #[getter]
+    fn ncomps(&self) -> usize {
+        self.inner.elem.comps.len()
+    }
+    /// For each component: (is_vector, vdim, spec)
+    fn components(&self) -> Vec<(bool, usize, String)> {
+        let e = &self.inner.elem;
+        e.comps.iter().enumerate().map(|(i, c)| (c.vector, c.vdim, e.component_spec(i))).collect()
+    }
+    fn dofnames(&self) -> Vec<String> {
+        self.inner.elem.local.iter().map(|l| l.name.clone()).collect()
+    }
+    fn element_dofs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<i64>> {
+        let d: Vec<i64> = self.inner.dofs.element_dofs.iter().map(|&x| x as i64).collect();
+        to2d_t(py, self.inner.mesh.nelems(), self.inner.dofs.nbfun, &d)
+    }
+    fn doflocs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        let d = self.inner.dofs.doflocs(&self.inner.mesh, &self.inner.elem);
+        to2d_t(py, self.inner.dofs.n, self.inner.mesh.dim, &d)
+    }
+    /// Dofs on the given facets: (global dofs, local dof index of each).
+    fn facet_dofs<'py>(&self, py: Python<'py>, facets: Vec<usize>) -> PyResult<(Bound<'py, PyArray1<i64>>, Bound<'py, PyArray1<i64>>)> {
+        let nf = self.inner.mesh.topo().nfacets();
+        if facets.iter().any(|&f| f >= nf) {
+            return Err(err("facet index out of range".into()));
+        }
+        let fd = self.inner.dofs.facet_dofs(&self.inner.mesh, &self.inner.elem, &facets);
+        let g: Vec<i64> = fd.iter().map(|x| x.0 as i64).collect();
+        let l: Vec<i64> = fd.iter().map(|x| x.1 as i64).collect();
+        Ok((g.into_pyarray(py), l.into_pyarray(py)))
+    }
+    /// Map from the global numbering of component `c` (as a standalone
+    /// element) to the global dofs of this (composite) basis.
+    fn component_dofs<'py>(&self, py: Python<'py>, c: usize) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        let elem = &self.inner.elem;
+        if c >= elem.comps.len() {
+            return Err(err("component index out of range".into()));
+        }
+        let sub = Element::parse(&elem.component_spec(c)).map_err(err)?;
+        let mesh = &self.inner.mesh;
+        let sd = Dofs::new(mesh, &sub);
+        let mut out = vec![-1i64; sd.n];
+        let nb = elem.nbfun();
+        for e in 0..mesh.nelems() {
+            let mut jj = 0;
+            for (j, ld) in elem.local.iter().enumerate() {
+                if ld.comp == c {
+                    out[sd.element_dofs[e * sd.nbfun + jj]] = self.inner.dofs.element_dofs[e * nb + j] as i64;
+                    jj += 1;
+                }
+            }
+        }
+        Ok(out.into_pyarray(py))
+    }
+}
+
+#[pyclass(name = "Form", module = "skfemx._core", frozen)]
+struct PyForm {
+    inner: CompiledForm,
+}
+
+#[pymethods]
+impl PyForm {
+    #[getter]
+    fn ncoefficients(&self) -> usize {
+        self.inner.outputs.len()
+    }
+    #[getter]
+    fn tape_length(&self) -> usize {
+        self.inner.tape.len()
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "<compiled {:?} form: {} coefficient(s), {} registers, {} instructions>",
+            self.inner.kind,
+            self.inner.outputs.len(),
+            self.inner.nregs,
+            self.inner.tape.len()
+        )
+    }
+}
+
+/// compile_nonlinear_form(nodes, root, hessian) -> (jacobian form, residual form)
+#[pyfunction]
+fn compile_nonlinear_form(nodes: Vec<(String, Vec<usize>, Vec<i64>, Vec<f64>, Vec<usize>)>, root: usize, hessian: bool) -> PyResult<(PyForm, PyForm)> {
+    let nodes: Vec<TNode> = nodes
+        .into_iter()
+        .map(|(op, args, ints, floats, shape)| TNode { op, args, ints, floats, shape })
+        .collect();
+    let (j, r) = compile_nonlinear(&nodes, root, hessian).map_err(err)?;
+    Ok((PyForm { inner: j }, PyForm { inner: r }))
+}
+
+/// (symbolic factorisations built, reused, numeric factorisations)
+#[pyfunction]
+fn solver_stats() -> (usize, usize, usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (sparse::SYMBOLIC_BUILT.load(Relaxed), sparse::SYMBOLIC_REUSED.load(Relaxed), sparse::NUMERIC_FACTORIZATIONS.load(Relaxed))
+}
+
+#[pyfunction]
+fn clear_symbolic_cache() {
+    sparse::clear_symbolic_cache()
+}
+
+/// compile_form(nodes, root, kind) where nodes = [(op, args, ints, floats, shape)].
+#[pyfunction]
+fn compile_form(nodes: Vec<(String, Vec<usize>, Vec<i64>, Vec<f64>, Vec<usize>)>, root: usize, kind: &str) -> PyResult<PyForm> {
+    let kind = match kind {
+        "bilinear" => FormKind::Bilinear,
+        "linear" => FormKind::Linear,
+        "functional" => FormKind::Functional,
+        _ => return Err(err(format!("unknown form kind '{kind}'"))),
+    };
+    let nodes: Vec<TNode> = nodes
+        .into_iter()
+        .map(|(op, args, ints, floats, shape)| TNode { op, args, ints, floats, shape })
+        .collect();
+    Ok(PyForm { inner: compile(&nodes, root, kind).map_err(err)? })
+}
+
+#[pyclass(name = "SparseMatrix", module = "skfemx._core", frozen)]
+struct PySparse {
+    inner: Arc<Csc>,
+}
+
+impl PySparse {
+    fn wrap(c: Csc) -> PySparse {
+        PySparse { inner: Arc::new(c) }
+    }
+}
+
+#[pymethods]
+impl PySparse {
+    #[getter]
+    fn shape(&self) -> (usize, usize) {
+        (self.inner.nrows, self.inner.ncols)
+    }
+    #[getter]
+    fn nnz(&self) -> usize {
+        self.inner.nnz()
+    }
+    /// whether solves may reuse the symbolic factorisation
+    #[getter]
+    fn reuses_symbolic(&self) -> bool {
+        self.inner.reuse
+    }
+    /// alpha * self + beta * other
+    #[pyo3(signature = (other, alpha=1.0, beta=1.0))]
+    fn add(&self, other: &PySparse, alpha: f64, beta: f64) -> PyResult<PySparse> {
+        Ok(PySparse::wrap(self.inner.add(&other.inner, alpha, beta).map_err(err)?))
+    }
+    fn scale(&self, a: f64) -> PySparse {
+        PySparse::wrap(self.inner.scale(a))
+    }
+    fn transpose(&self) -> PySparse {
+        PySparse::wrap(self.inner.transpose())
+    }
+    fn submatrix(&self, rows: Vec<usize>, cols: Vec<usize>) -> PyResult<PySparse> {
+        if rows.iter().any(|&r| r >= self.inner.nrows) || cols.iter().any(|&c| c >= self.inner.ncols) {
+            return Err(err("submatrix: index out of range".into()));
+        }
+        Ok(PySparse::wrap(self.inner.submatrix(&rows, &cols)))
+    }
+    fn matvec<'py>(&self, py: Python<'py>, x: PyReadonlyArray1<f64>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let x = x.as_slice()?;
+        Ok(self.inner.matvec(x).map_err(err)?.into_pyarray(py))
+    }
+    /// CSC arrays (data, indices, indptr) for scipy.sparse.csc_matrix.
+    fn csc<'py>(&self, py: Python<'py>) -> (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<i64>>, Bound<'py, PyArray1<i64>>) {
+        let c = &self.inner;
+        (
+            c.vals.clone().into_pyarray(py),
+            c.rowidx.iter().map(|&x| x as i64).collect::<Vec<_>>().into_pyarray(py),
+            c.colptr.iter().map(|&x| x as i64).collect::<Vec<_>>().into_pyarray(py),
+        )
+    }
+    fn toarray<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        let c = &self.inner;
+        let mut d = vec![0.0; c.nrows * c.ncols];
+        for j in 0..c.ncols {
+            for k in c.colptr[j]..c.colptr[j + 1] {
+                d[c.rowidx[k] * c.ncols + j] += c.vals[k];
+            }
+        }
+        to2d(py, c.nrows, c.ncols, d)
+    }
+    #[pyo3(signature = (b, method="auto"))]
+    fn solve<'py>(&self, py: Python<'py>, b: PyReadonlyArray1<f64>, method: &str) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let b = b.as_slice()?.to_vec();
+        let a = Arc::clone(&self.inner);
+        let m = method.to_string();
+        let x = py.detach(move || a.solve(&b, &m)).map_err(err)?;
+        Ok(x.into_pyarray(py))
+    }
+    /// (ordering, nnz(L), predicted flops, supernodes) of skfemx's symbolic analysis
+    fn symbolic_info(&self) -> (String, usize, f64, usize) {
+        let c = &self.inner;
+        let s = direct::Symbolic::analyze(c.nrows, &c.colptr, &c.rowidx);
+        (s.ordering.to_string(), s.nnz_l, s.flops, s.nsuper())
+    }
+    /// benchmark Cholesky with skfemx's own order or a user order:
+    /// (ordering, nnz(L), flops, nsuper, t_analyze, t_factor, t_solve, rel. residual)
+    #[pyo3(signature = (b, order=None, reps=3))]
+    fn bench_cholesky(&self, py: Python<'_>, b: Vec<f64>, order: Option<Vec<usize>>, reps: usize) -> PyResult<(String, usize, f64, usize, f64, f64, f64, f64)> {
+        let c = Arc::clone(&self.inner);
+        py.detach(move || {
+            use std::time::Instant;
+            let t = Instant::now();
+            let s = Arc::new(direct::Symbolic::analyze_with(c.nrows, &c.colptr, &c.rowidx, order));
+            let ta = t.elapsed().as_secs_f64();
+            let (mut tf, mut ts) = (f64::INFINITY, f64::INFINITY);
+            let mut x = vec![];
+            for _ in 0..reps.max(1) {
+                let t = Instant::now();
+                let f = direct::CholFactor::factor(Arc::clone(&s), &c.colptr, &c.rowidx, &c.vals).map_err(err)?;
+                tf = tf.min(t.elapsed().as_secs_f64());
+                let t = Instant::now();
+                x = f.solve(&b);
+                ts = ts.min(t.elapsed().as_secs_f64());
+            }
+            let mut r = b.clone();
+            for j in 0..c.ncols { for k in c.colptr[j]..c.colptr[j+1] { r[c.rowidx[k]] -= c.vals[k]*x[j]; } }
+            let nr = r.iter().map(|v| v*v).sum::<f64>().sqrt() / b.iter().map(|v| v*v).sum::<f64>().sqrt();
+            Ok((s.ordering.to_string(), s.nnz_l, s.flops, s.nsuper(), ta, tf, ts, nr))
+        })
+    }
+    /// number of delayed pivots in skfemx's LU of this matrix
+    fn lu_delayed(&self) -> PyResult<usize> {
+        let c = &self.inner;
+        let s = std::sync::Arc::new(direct::Symbolic::analyze(c.nrows, &c.colptr, &c.rowidx));
+        Ok(direct::LuFactor::factor(s, &c.colptr, &c.rowidx, &c.vals).map_err(err)?.delayed)
+    }
+    #[staticmethod]
+    fn bmat(blocks: Vec<Vec<Option<PyRef<PySparse>>>>) -> PyResult<PySparse> {
+        let grid: Vec<Vec<Option<&Csc>>> =
+            blocks.iter().map(|r| r.iter().map(|b| b.as_ref().map(|b| &*b.inner)).collect()).collect();
+        Ok(PySparse::wrap(Csc::bmat(&grid).map_err(err)?))
+    }
+    #[staticmethod]
+    fn from_triplets(nrows: usize, ncols: usize, rows: Vec<usize>, cols: Vec<usize>, vals: Vec<f64>) -> PySparse {
+        PySparse::wrap(Csc::from_triplets(nrows, ncols, &rows, &cols, &vals))
+    }
+}
+
+type FieldArg<'py> = (PyRef<'py, PyBasis>, PyReadonlyArray1<'py, f64>);
+
+fn run(
+    py: Python<'_>,
+    form: &PyForm,
+    ubasis: &PyBasis,
+    vbasis: &PyBasis,
+    fields: Vec<FieldArg<'_>>,
+    keep_zeros: bool,
+) -> PyResult<Assembled> {
+    let fdata: Vec<(Arc<Basis>, Vec<f64>)> = fields
+        .iter()
+        .map(|(b, x)| Ok((Arc::clone(&b.inner), x.as_slice()?.to_vec())))
+        .collect::<PyResult<_>>()?;
+    let (u, v) = (Arc::clone(&ubasis.inner), Arc::clone(&vbasis.inner));
+    let f = &form.inner;
+    py.detach(|| {
+        let fs: Vec<Field> = fdata.iter().map(|(b, x)| Field { basis: b, x }).collect();
+        // same object => share physical gradient tables
+        if Arc::ptr_eq(&u, &v) {
+            assemble(f, &u, &u, &fs, keep_zeros)
+        } else {
+            assemble(f, &u, &v, &fs, keep_zeros)
+        }
+    })
+    .map_err(err)
+}
+
+/// With `cache=True` the full element blocks (explicit zeros included) are
+/// kept, so the pattern is value-independent: the COO->CSC map is cached on
+/// the trial basis and solves reuse the symbolic factorisation.
+#[pyfunction]
+#[pyo3(signature = (form, ubasis, vbasis, fields, cache=false))]
+fn assemble_bilinear(py: Python<'_>, form: &PyForm, ubasis: &PyBasis, vbasis: &PyBasis, fields: Vec<FieldArg<'_>>, cache: bool) -> PyResult<PySparse> {
+    let t = std::time::Instant::now();
+    let assembled = run(py, form, ubasis, vbasis, fields, cache)?;
+    if std::env::var("SKFEMX_PROFILE").is_ok() {
+        eprintln!("  element loop: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+    }
+    match assembled {
+        Assembled::Matrix { nrows, ncols, rows, cols, vals } => {
+            if !cache {
+                let t = std::time::Instant::now();
+                let c = py.detach(|| Csc::from_triplets(nrows, ncols, &rows, &cols, &vals));
+                if std::env::var("SKFEMX_PROFILE").is_ok() {
+                    eprintln!("  triplets -> CSC ({} entries): {:.1} ms", vals.len(), t.elapsed().as_secs_f64() * 1e3);
+                }
+                return Ok(PySparse::wrap(c));
+            }
+            let key = Arc::as_ptr(&vbasis.inner) as usize;
+            let cached = ubasis.inner.patterns.lock().unwrap().get(&key).cloned();
+            let c = py.detach(|| {
+                if let Some(p) = cached.as_ref().and_then(|p| p.assemble(&vals)) {
+                    return p;
+                }
+                let p = Arc::new(sparse::Pattern::from_triplets(nrows, ncols, &rows, &cols));
+                ubasis.inner.patterns.lock().unwrap().insert(key, Arc::clone(&p));
+                p.assemble(&vals).unwrap()
+            });
+            Ok(PySparse::wrap(c))
+        }
+        _ => Err(err("not a bilinear form".into())),
+    }
+}
+
+#[pyfunction]
+fn assemble_linear<'py>(py: Python<'py>, form: &PyForm, vbasis: &PyBasis, fields: Vec<FieldArg<'py>>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    match run(py, form, vbasis, vbasis, fields, false)? {
+        Assembled::Vector(b) => Ok(b.into_pyarray(py)),
+        _ => Err(err("not a linear form".into())),
+    }
+}
+
+#[pyfunction]
+fn assemble_functional(py: Python<'_>, form: &PyForm, basis: &PyBasis, fields: Vec<FieldArg<'_>>) -> PyResult<f64> {
+    match run(py, form, basis, basis, fields, false)? {
+        Assembled::Scalar(s) => Ok(s),
+        _ => Err(err("not a functional".into())),
+    }
+}
+
+#[cfg(feature = "bench")]
+#[pyclass(name = "EnergyForm", module = "skfemx._core", frozen)]
+struct PyEnergy {
+    inner: bench::EnergyForm,
+}
+
+#[cfg(feature = "bench")]
+#[pymethods]
+impl PyEnergy {
+    /// (instructions in the derivative tape, instructions in the primal tape)
+    #[getter]
+    fn tape_lengths(&self) -> (usize, usize) {
+        (self.inner.sym.tape.len(), self.inner.primal.tape.len())
+    }
+}
+
+#[cfg(feature = "bench")]
+#[pyfunction]
+fn compile_energy(nodes: Vec<(String, Vec<usize>, Vec<i64>, Vec<f64>, Vec<usize>)>, root: usize) -> PyResult<PyEnergy> {
+    let nodes: Vec<TNode> = nodes
+        .into_iter()
+        .map(|(op, args, ints, floats, shape)| TNode { op, args, ints, floats, shape })
+        .collect();
+    Ok(PyEnergy { inner: bench::compile_energy(&nodes, root).map_err(err)? })
+}
+
+/// Returns (outputs of shape (npts, 55), seconds spent in Rust).
+#[cfg(feature = "bench")]
+#[pyfunction]
+fn bench_energy<'py>(py: Python<'py>, form: &PyEnergy, model: &str, method: &str, x: PyReadonlyArray2<f64>) -> PyResult<(Bound<'py, PyArray2<f64>>, f64)> {
+    let xs = x.as_slice()?.to_vec();
+    let n = xs.len() / bench::NV;
+    let mut out = vec![0.0; n * bench::NOUT];
+    let t = py.detach(|| bench::run(&form.inner, model, method, &xs, &mut out)).map_err(err)?;
+    Ok((to2d(py, n, bench::NOUT, out), t))
+}
+
+#[pyfunction]
+fn func_names() -> Vec<&'static str> {
+    form::FUNCS.to_vec()
+}
+
+#[pyfunction]
+fn parallel_enabled() -> bool {
+    cfg!(all(feature = "parallel", not(target_os = "emscripten")))
+}
+
+#[pymodule]
+fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyMesh>()?;
+    m.add_class::<PyBasis>()?;
+    m.add_class::<PyForm>()?;
+    m.add_class::<PySparse>()?;
+    m.add_function(wrap_pyfunction!(compile_form, m)?)?;
+    m.add_function(wrap_pyfunction!(compile_nonlinear_form, m)?)?;
+    m.add_function(wrap_pyfunction!(solver_stats, m)?)?;
+    m.add_function(wrap_pyfunction!(clear_symbolic_cache, m)?)?;
+    m.add_function(wrap_pyfunction!(assemble_bilinear, m)?)?;
+    m.add_function(wrap_pyfunction!(assemble_linear, m)?)?;
+    m.add_function(wrap_pyfunction!(assemble_functional, m)?)?;
+    m.add_function(wrap_pyfunction!(func_names, m)?)?;
+    m.add_function(wrap_pyfunction!(parallel_enabled, m)?)?;
+    #[cfg(feature = "bench")]
+    {
+        m.add_class::<PyEnergy>()?;
+        m.add_function(wrap_pyfunction!(compile_energy, m)?)?;
+        m.add_function(wrap_pyfunction!(bench_energy, m)?)?;
+    }
+    Ok(())
+}

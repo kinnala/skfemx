@@ -1,0 +1,31 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "skfemx"
+version = "0.1.0"
+description = "Prototype scikit-fem-like finite elements with a Rust (PyO3 + faer) core, for CPython and Pyodide"
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.22"]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Mathematics",
+    "Environment :: WebAssembly :: Emscripten",
+]
+
+[project.optional-dependencies]
+test = ["pytest", "scipy", "scikit-fem"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "skfemx._core"
+features = ["pyo3/extension-module"]
+
+
+[tool.pyodide.build]
+# Pyodide's default flags plus WebAssembly SIMD (simd128): the frontal-matrix
+# kernels of skfemx's direct solvers are 20-35% faster with it. All browsers
+# and Node versions that run Pyodide 314 support Wasm SIMD.
+rustflags = "-C link-arg=-sSIDE_MODULE=2 -C target-feature=+simd128"
