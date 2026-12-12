@@ -12,6 +12,8 @@ RAYON_NUM_THREADS set before skfemx is imported. Stages:
   factor      numeric factorization (Cholesky, or LU for Stokes)
   solve       triangular solves (included in "factor" for LU)
 
+Peak resident memory (RSS) of each run is printed as well.
+
 The solution's SHA-256 is printed per thread count: it must be the same for
 every thread count (bitwise determinism).
 
@@ -103,8 +105,15 @@ def worker(case, reps):
         t["analyze"], t["factor"], t["solve"] = res[4], res[5], res[6]
         x = M.solve(rhs, "cholesky")
     t["total"] = sum(t[s] for s in STAGES[:-1])
+    try:
+        import resource
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0     # KiB -> MiB (Linux)
+        if sys.platform == "darwin":
+            rss /= 1024.0                                                      # bytes there
+    except ImportError:
+        rss = float("nan")
     out = dict(case=case, n=int(M.shape[0]), times=t, sha256=hashlib.sha256(np.asarray(x).tobytes()).hexdigest(),
-               parallel=bool(_core.parallel_enabled()))
+               parallel=bool(_core.parallel_enabled()), peak_rss_mib=rss)
     print("RESULT " + json.dumps(out), flush=True)
 
 
@@ -134,7 +143,7 @@ def main():
     results = []
     for ci in cases:
         print(f"\n## {CASES[ci]}")
-        print(f"{'threads':>7s} " + " ".join(f"{s:>9s}" for s in STAGES) + "  sha256")
+        print(f"{'threads':>7s} " + " ".join(f"{s:>9s}" for s in STAGES) + f" {'RSS MiB':>8s}  sha256")
         hashes = set()
         for nt in threads:
             env = dict(os.environ, RAYON_NUM_THREADS=str(nt))
@@ -148,7 +157,7 @@ def main():
             r["threads"] = nt
             results.append(r)
             hashes.add(r["sha256"])
-            print(f"{nt:7d} " + " ".join(f"{1e3 * r['times'][s]:9.1f}" for s in STAGES) + f"  {r['sha256'][:12]}",
+            print(f"{nt:7d} " + " ".join(f"{1e3 * r['times'][s]:9.1f}" for s in STAGES) + f" {r['peak_rss_mib']:8.0f}  {r['sha256'][:12]}",
                   flush=True)
         print(f"# n = {results[-1]['n'] if results else '?'}; solutions "
               + ("bitwise identical for all thread counts" if len(hashes) == 1 else f"DIFFER ({len(hashes)} distinct)"))

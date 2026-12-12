@@ -7,6 +7,7 @@ pub mod cholesky;
 pub mod kernels;
 pub mod lu;
 pub mod symbolic;
+pub mod tree;
 
 pub use cholesky::CholFactor;
 pub use lu::LuFactor;

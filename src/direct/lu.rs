@@ -3,9 +3,17 @@
 //! pivots (a fully summed column without an acceptable pivot is passed to the
 //! parent front, as in MUMPS). Ids below are elimination positions.
 
-use super::kernels::{gemm_sub, Work};
+use super::kernels::{gemm_sub_par, Work};
 use super::symbolic::{Symbolic, NONE};
+use super::tree::{self, Fronts};
+use std::cell::RefCell;
 use std::sync::Arc;
+
+thread_local! {
+    /// row/column position -> local index of the current front (length n),
+    /// borrowed only while a front is assembled (see cholesky::LMAP)
+    static MAPS: RefCell<(Vec<usize>, Vec<usize>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+}
 
 /// Relative pivot threshold: |pivot| >= U * max |column entry|.
 const THRESHOLD: f64 = 0.01;
@@ -45,6 +53,7 @@ unsafe fn lu_partial(
     cols: &mut [usize],
     force: bool,
     w: &mut Work,
+    par: bool,
 ) -> Result<usize, String> {
     let ld = nf;
     let at = |i: usize, j: usize| f.add(i + j * ld);
@@ -142,7 +151,7 @@ unsafe fn lu_partial(
                     }
                 }
                 if npiv < nf {
-                    gemm_sub(nf - npiv, c1 - c0, nb, at(npiv, b0), ld, at(b0, c0), 1, ld, at(npiv, c0), ld, false, w);
+                    gemm_sub_par(nf - npiv, c1 - c0, nb, at(npiv, b0), ld, at(b0, c0), 1, ld, at(npiv, c0), ld, false, w, par);
                 }
             }
         }
@@ -150,10 +159,133 @@ unsafe fn lu_partial(
     Ok(npiv)
 }
 
+struct Lu<'a> {
+    pool: tree::BufPool,
+    sym: &'a Symbolic,
+    colptr: &'a [usize],
+    rowidx: &'a [usize],
+    vals: &'a [f64],
+    rowptr: Vec<usize>,
+    colidx: Vec<usize>,
+    rvals: Vec<f64>,
+}
+
+impl Fronts for Lu<'_> {
+    type Up = Contribution;
+    /// the front's factors and its number of delayed pivots received
+    type Out = (Front, usize);
+
+    fn front(&self, s: usize, kids: Vec<Contribution>, w: &mut Work, par: bool) -> Result<(Self::Out, Option<Contribution>), String> {
+        let sym = self.sym;
+        let (f, l) = (sym.sn_start[s], sym.sn_start[s + 1]);
+        let below = &sym.sn_rows[s];
+        // delayed rows/columns of the children (in decreasing supernode order)
+        let mut rows: Vec<usize> = vec![];
+        let mut cols: Vec<usize> = vec![];
+        for c in &kids {
+            rows.extend_from_slice(&c.rows[..c.ndel]);
+            cols.extend_from_slice(&c.cols[..c.ndel]);
+        }
+        let ndel = rows.len();
+        rows.extend(f..l);
+        cols.extend(f..l);
+        let kf = rows.len();
+        rows.extend_from_slice(below);
+        cols.extend_from_slice(below);
+        let nf = rows.len();
+        let mut front = self.pool.zeros(nf * nf);
+        // original entries: the lower part of each own column and the
+        // strictly upper part of each own row, in elimination positions;
+        // then the children's rows/columns translated to local indices
+        let locs: Vec<(Vec<usize>, Vec<usize>)> = MAPS.with(|mp| {
+            let mut mp = mp.borrow_mut();
+            let (rmap, cmap) = &mut *mp;
+            if rmap.len() < sym.n {
+                rmap.resize(sym.n, NONE);
+                cmap.resize(sym.n, NONE);
+            }
+            for (k, &r) in rows.iter().enumerate() {
+                rmap[r] = k;
+            }
+            for (k, &c) in cols.iter().enumerate() {
+                cmap[c] = k;
+            }
+            for j in f..l {
+                let v = sym.order[j];
+                let cj = cmap[j] * nf;
+                for p in self.colptr[v]..self.colptr[v + 1] {
+                    let i = sym.pos[self.rowidx[p]];
+                    if i >= j {
+                        front[cj + rmap[i]] += self.vals[p];
+                    }
+                }
+                let rj = rmap[j];
+                for p in self.rowptr[v]..self.rowptr[v + 1] {
+                    let c = sym.pos[self.colidx[p]];
+                    if c > j {
+                        front[cmap[c] * nf + rj] += self.rvals[p];
+                    }
+                }
+            }
+            kids.iter()
+                .map(|c| (c.rows.iter().map(|&r| rmap[r]).collect(), c.cols.iter().map(|&q| cmap[q]).collect()))
+                .collect()
+        });
+        let ea: usize = kids.iter().map(|c| c.rows.len() * c.rows.len()).sum();
+        // SAFETY: writes only front columns lo..hi; concurrent calls get
+        // disjoint ranges
+        let extend_add = |lo: usize, hi: usize, fr: *mut f64| unsafe {
+            for (c, (lr, lc)) in kids.iter().zip(&locs) {
+                let mc = lr.len();
+                for jj in 0..mc {
+                    let dc = lc[jj];
+                    if dc < lo || dc >= hi {
+                        continue;
+                    }
+                    let dst = fr.add(dc * nf);
+                    let src = &c.m[jj * mc..(jj + 1) * mc];
+                    for ii in 0..mc {
+                        *dst.add(lr[ii]) += src[ii];
+                    }
+                }
+            }
+        };
+        let fp = front.as_mut_ptr();
+        if !(par && tree::par_columns(ea, nf, |lo, hi, p| extend_add(lo, hi, p.0), fp)) {
+            extend_add(0, nf, fp);
+        }
+        for c in kids {
+            self.pool.give(c.m);
+        }
+        let force = sym.sn_parent[s] == NONE;
+        let np = unsafe { lu_partial(front.as_mut_ptr(), nf, kf, &mut rows, &mut cols, force, w, par)? };
+        let mut lpan = tree::zeros_huge(nf * np);
+        for q in 0..np {
+            lpan[q * nf..(q + 1) * nf].copy_from_slice(&front[q * nf..(q + 1) * nf]);
+        }
+        let mut upan = tree::zeros_huge(np * (nf - np));
+        for c in np..nf {
+            upan[(c - np) * np..(c - np + 1) * np].copy_from_slice(&front[c * nf..c * nf + np]);
+        }
+        let up = if sym.sn_parent[s] != NONE && nf > np {
+            let m = nf - np;
+            let mut cb = self.pool.zeros(m * m);
+            for jj in 0..m {
+                let src = (np + jj) * nf + np;
+                cb[jj * m..(jj + 1) * m].copy_from_slice(&front[src..src + m]);
+            }
+            Some(Contribution { rows: rows[np..].to_vec(), cols: cols[np..].to_vec(), ndel: kf - np, m: cb })
+        } else {
+            None
+        };
+        self.pool.give(front);
+        Ok(((Front { np, nf, rows, cols, l: lpan, u: upan }, ndel), up))
+    }
+}
+
 impl LuFactor {
     pub fn factor(sym: Arc<Symbolic>, colptr: &[usize], rowidx: &[usize], vals: &[f64]) -> Result<LuFactor, String> {
         let n = sym.n;
-        let ns = sym.nsuper();
         // CSR of A (rows), for the upper parts of the fronts
         let nnz = colptr[n];
         let mut rowptr = vec![0usize; n + 1];
@@ -174,96 +306,11 @@ impl LuFactor {
                 fill[i] += 1;
             }
         }
-        let mut nchild = vec![0usize; ns];
-        for s in 0..ns {
-            if sym.sn_parent[s] != NONE {
-                nchild[sym.sn_parent[s]] += 1;
-            }
-        }
-        let mut rmap = vec![NONE; n];
-        let mut cmap = vec![NONE; n];
-        let mut stack: Vec<Contribution> = vec![];
-        let mut fronts = Vec::with_capacity(ns);
-        let mut front: Vec<f64> = vec![];
-        let mut w = Work::default();
-        let mut delayed_total = 0usize;
-        for s in 0..ns {
-            let (f, l) = (sym.sn_start[s], sym.sn_start[s + 1]);
-            let below = &sym.sn_rows[s];
-            let kids: Vec<Contribution> = (0..nchild[s]).map(|_| stack.pop().expect("assembly tree")).collect();
-            let mut rows: Vec<usize> = vec![];
-            let mut cols: Vec<usize> = vec![];
-            for c in &kids {
-                rows.extend_from_slice(&c.rows[..c.ndel]);
-                cols.extend_from_slice(&c.cols[..c.ndel]);
-            }
-            delayed_total += rows.len();
-            rows.extend(f..l);
-            cols.extend(f..l);
-            let kf = rows.len();
-            rows.extend_from_slice(below);
-            cols.extend_from_slice(below);
-            let nf = rows.len();
-            for (k, &r) in rows.iter().enumerate() {
-                rmap[r] = k;
-            }
-            for (k, &c) in cols.iter().enumerate() {
-                cmap[c] = k;
-            }
-            front.clear();
-            front.resize(nf * nf, 0.0);
-            // original entries: the lower part of each own column and the
-            // strictly upper part of each own row, in elimination positions
-            for j in f..l {
-                let v = sym.order[j];
-                let cj = cmap[j] * nf;
-                for p in colptr[v]..colptr[v + 1] {
-                    let i = sym.pos[rowidx[p]];
-                    if i >= j {
-                        front[cj + rmap[i]] += vals[p];
-                    }
-                }
-                let rj = rmap[j];
-                for p in rowptr[v]..rowptr[v + 1] {
-                    let c = sym.pos[colidx[p]];
-                    if c > j {
-                        front[cmap[c] * nf + rj] += rvals[p];
-                    }
-                }
-            }
-            for c in &kids {
-                let mc = c.rows.len();
-                for jj in 0..mc {
-                    let dst = cmap[c.cols[jj]] * nf;
-                    let src = &c.m[jj * mc..(jj + 1) * mc];
-                    for ii in 0..mc {
-                        front[dst + rmap[c.rows[ii]]] += src[ii];
-                    }
-                }
-            }
-            drop(kids);
-            let force = sym.sn_parent[s] == NONE;
-            let np = unsafe { lu_partial(front.as_mut_ptr(), nf, kf, &mut rows, &mut cols, force, &mut w)? };
-            let mut lpan = vec![0.0; nf * np];
-            for q in 0..np {
-                lpan[q * nf..(q + 1) * nf].copy_from_slice(&front[q * nf..(q + 1) * nf]);
-            }
-            let mut upan = vec![0.0; np * (nf - np)];
-            for c in np..nf {
-                upan[(c - np) * np..(c - np + 1) * np].copy_from_slice(&front[c * nf..c * nf + np]);
-            }
-            if sym.sn_parent[s] != NONE && nf > np {
-                let m = nf - np;
-                let mut cb = vec![0.0; m * m];
-                for jj in 0..m {
-                    let src = (np + jj) * nf + np;
-                    cb[jj * m..(jj + 1) * m].copy_from_slice(&front[src..src + m]);
-                }
-                stack.push(Contribution { rows: rows[np..].to_vec(), cols: cols[np..].to_vec(), ndel: kf - np, m: cb });
-            }
-            fronts.push(Front { np, nf, rows, cols, l: lpan, u: upan });
-        }
-        Ok(LuFactor { sym, fronts, delayed: delayed_total })
+        let lu = Lu { pool: tree::BufPool::new(), sym: &sym, colptr, rowidx, vals, rowptr, colidx, rvals };
+        let outs = tree::run(&sym, &lu)?;
+        let delayed = outs.iter().map(|o| o.1).sum();
+        let fronts = outs.into_iter().map(|o| o.0).collect();
+        Ok(LuFactor { sym, fronts, delayed })
     }
 
     pub fn solve(&self, b: &[f64]) -> Vec<f64> {
@@ -324,3 +371,4 @@ impl LuFactor {
         x
     }
 }
+
