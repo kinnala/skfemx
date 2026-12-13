@@ -534,7 +534,7 @@ struct Group {
 }
 
 fn groups(mesh: &Mesh) -> (Vec<Group>, Vec<(usize, i64, String)>) {
-    let dim = mesh.dim;
+    let dim = mesh.tdim();
     let mut names = vec![];
     let mut tag = 0i64;
     let mut sub_tag: BTreeMap<&str, i64> = BTreeMap::new();
@@ -597,6 +597,7 @@ fn groups(mesh: &Mesh) -> (Vec<Group>, Vec<(usize, i64, String)>) {
 
 fn facet_kind(c: CellType) -> Kind {
     match c {
+        CellType::Line => Kind::Vertex,
         CellType::Tri | CellType::Quad => Kind::Line,
         CellType::Tet => Kind::Tri,
         CellType::Hex => Kind::Quad,
@@ -605,7 +606,8 @@ fn facet_kind(c: CellType) -> Kind {
 
 /// Write MSH 4.1 (`version41`) or 2.2, ASCII or binary.
 pub fn write(mesh: &Mesh, point_data: &[Field], cell_data: &[Field], version41: bool, binary: bool) -> Result<Vec<u8>, String> {
-    let dim = mesh.dim;
+    let dim = mesh.tdim();
+    let gdim = mesh.gdim;
     let nv = mesh.nverts();
     let ne = mesh.nelems();
     let (groups, names) = groups(mesh);
@@ -626,7 +628,7 @@ pub fn write(mesh: &Mesh, point_data: &[Field], cell_data: &[Field], version41: 
     }
     let main_kind = Kind::of_cell(mesh.cell);
     let fkind = facet_kind(mesh.cell);
-    let x = |v: usize, d: usize| if d < dim { mesh.p[v * dim + d] } else { 0.0 };
+    let x = |v: usize, d: usize| if d < gdim { mesh.p[v * gdim + d] } else { 0.0 };
     o.binary = binary;
     if version41 {
         // entities: no points or bounding entities, a box per entity
@@ -856,12 +858,12 @@ pub fn write(mesh: &Mesh, point_data: &[Field], cell_data: &[Field], version41: 
 fn bbox(mesh: &Mesh) -> ([f64; 3], [f64; 3]) {
     let mut lo = [0.0f64; 3];
     let mut hi = [0.0f64; 3];
-    for d in 0..mesh.dim {
+    for d in 0..mesh.gdim {
         lo[d] = f64::INFINITY;
         hi[d] = f64::NEG_INFINITY;
         for v in 0..mesh.nverts() {
-            lo[d] = lo[d].min(mesh.p[v * mesh.dim + d]);
-            hi[d] = hi[d].max(mesh.p[v * mesh.dim + d]);
+            lo[d] = lo[d].min(mesh.p[v * mesh.gdim + d]);
+            hi[d] = hi[d].max(mesh.p[v * mesh.gdim + d]);
         }
     }
     (lo, hi)

@@ -64,6 +64,7 @@ impl Kind {
     }
     pub fn cell(&self) -> Option<CellType> {
         match self {
+            Kind::Line => Some(CellType::Line),
             Kind::Tri => Some(CellType::Tri),
             Kind::Quad => Some(CellType::Quad),
             Kind::Tet => Some(CellType::Tet),
@@ -73,6 +74,7 @@ impl Kind {
     }
     pub fn of_cell(c: CellType) -> Kind {
         match c {
+            CellType::Line => Kind::Line,
             CellType::Tri => Kind::Tri,
             CellType::Quad => Kind::Quad,
             CellType::Tet => Kind::Tet,
@@ -149,6 +151,7 @@ pub struct Out {
 
 fn facet_kind(cell: CellType) -> Kind {
     match cell {
+        CellType::Line => Kind::Vertex,
         CellType::Tri | CellType::Quad => Kind::Line,
         CellType::Tet => Kind::Tri,
         CellType::Hex => Kind::Quad,
@@ -274,7 +277,7 @@ pub fn build(raw: Raw, force: Option<Kind>) -> Result<Out, String> {
         }
         ne += b.n;
     }
-    let mesh = Mesh::new(cell, p, t)?;
+    let mesh = Mesh::new(cell, dim, p, t)?;
     if cell == CellType::Hex {
         check_hex_orientation(&mesh, &mut warnings);
     }

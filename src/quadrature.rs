@@ -205,6 +205,7 @@ fn hex_rule(order: usize) -> Rule {
 
 pub fn cell_rule(cell: CellType, order: usize) -> Rule {
     match cell {
+        CellType::Line => line_rule(order),
         CellType::Tri => tri_rule(order),
         CellType::Quad => quad_rule(order),
         CellType::Tet => tet_rule(order),
@@ -214,6 +215,8 @@ pub fn cell_rule(cell: CellType, order: usize) -> Rule {
 
 pub fn facet_rule(ft: FacetType, order: usize) -> Rule {
     match ft {
+        // a vertex: one point of weight 1 (its coordinates are not used)
+        FacetType::Point => Rule { points: vec![[0.0; 3]], weights: vec![1.0] },
         FacetType::Line => line_rule(order),
         FacetType::Tri => tri_rule(order),
         FacetType::Quad => quad_rule(order),

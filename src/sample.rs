@@ -2,45 +2,26 @@
 //! visualization (`skfemx.visuals.data.sample`).
 
 use crate::assemble::Basis;
-use crate::mesh::det3;
+use crate::geometry::{affine_point, compute, push_forward, GeoTab, Geom, Needs, QTable};
+use crate::mesh::NONE;
 
 pub struct Sampled {
-    /// `(nel * nloc, dim)` physical points, element by element
+    /// `(nel * nloc, gdim)` physical points, element by element
     pub points: Vec<f64>,
     /// `(ncomp, nel * nloc)` values of every scalar component
     pub values: Vec<f64>,
-    /// `(ncomp, dim, nel * nloc)` physical gradients (if requested)
+    /// `(ncomp, gdim, nel * nloc)` physical gradients (if requested;
+    /// tangential gradients on curves and surfaces)
     pub grads: Vec<f64>,
     pub ncomp: usize,
 }
 
-fn invert(j: &[[f64; 3]; 3], dim: usize) -> [[f64; 3]; 3] {
-    let mut inv = [[0.0; 3]; 3];
-    if dim == 2 {
-        let det = j[0][0] * j[1][1] - j[0][1] * j[1][0];
-        inv[0][0] = j[1][1] / det;
-        inv[0][1] = -j[0][1] / det;
-        inv[1][0] = -j[1][0] / det;
-        inv[1][1] = j[0][0] / det;
-    } else {
-        let det = det3(j);
-        for a in 0..3 {
-            for b in 0..3 {
-                let (a1, a2) = ((b + 1) % 3, (b + 2) % 3);
-                let (b1, b2) = ((a + 1) % 3, (a + 2) % 3);
-                inv[a][b] = (j[a1][b1] * j[a2][b2] - j[a1][b2] * j[a2][b1]) / det;
-            }
-        }
-    }
-    inv
-}
-
 /// Points (and, with `x`, field values) at the reference points `xi` of the
-/// elements `elems`.
+/// elements `elems`, through the same geometry code as the assembly.
 pub fn sample(basis: &Basis, x: Option<&[f64]>, xi: &[[f64; 3]], elems: &[usize], grads: bool) -> Result<Sampled, String> {
     let mesh = &basis.mesh;
     let elem = &basis.elem;
-    let dim = mesh.dim;
+    let (gdim, tdim) = (mesh.gdim, mesh.tdim());
     let nloc = xi.len();
     let nel = elems.len();
     let npts = nel * nloc;
@@ -52,35 +33,26 @@ pub fn sample(basis: &Basis, x: Option<&[f64]>, xi: &[[f64; 3]], elems: &[usize]
     if elems.iter().any(|&e| e >= mesh.nelems()) {
         return Err("element index out of range".into());
     }
-    // geometry tabulated at the reference points
-    let nvc = mesh.nvc();
-    let mut gv = vec![vec![0.0; nvc]; nloc];
-    let mut gg = vec![vec![[0.0; 3]; nvc]; nloc];
-    for q in 0..nloc {
-        mesh.cell.geom_basis(&xi[q], &mut gv[q], &mut gg[q]);
+    if let Some(c) = elem.comps.iter().find(|c| c.map() != crate::element::MapKind::Identity) {
+        return Err(format!("the {:?} map is not implemented yet", c.map()));
     }
-    let affine = mesh.cell.is_simplex();
-    let mut points = vec![0.0; npts * dim];
+    let tab = QTable { points: xi.to_vec(), weights: vec![0.0; nloc], nref: [0.0; 3] };
+    let gtab = GeoTab::new(mesh, xi, false);
+    let mut geom = Geom::default();
+    let need_geom = !mesh.affine() || (grads && x.is_some());
+    if need_geom {
+        compute(mesh, nel, |r| (elems[r], NONE), std::slice::from_ref(&tab), std::slice::from_ref(&gtab), Needs::default(), &mut geom);
+    }
+    let mut points = vec![0.0; npts * gdim];
     for (ie, &e) in elems.iter().enumerate() {
-        let tv = mesh.cell_vertices(e);
         for q in 0..nloc {
-            let out = &mut points[(ie * nloc + q) * dim..(ie * nloc + q + 1) * dim];
-            if affine {
+            let pt = ie * nloc + q;
+            let out = &mut points[pt * gdim..(pt + 1) * gdim];
+            if mesh.affine() {
                 // p0 + A xi, as scikit-fem's affine mapping
-                for d in 0..dim {
-                    let p0 = mesh.p[tv[0] * dim + d];
-                    let mut s = 0.0;
-                    for k in 0..dim {
-                        s += (mesh.p[tv[k + 1] * dim + d] - p0) * xi[q][k];
-                    }
-                    out[d] = s + p0;
-                }
+                affine_point(mesh, e, &xi[q], out);
             } else {
-                for (i, &v) in tv.iter().enumerate() {
-                    for d in 0..dim {
-                        out[d] += mesh.p[v * dim + d] * gv[q][i];
-                    }
-                }
+                out.copy_from_slice(&geom.x[pt][..gdim]);
             }
         }
     }
@@ -108,43 +80,32 @@ pub fn sample(basis: &Basis, x: Option<&[f64]>, xi: &[[f64; 3]], elems: &[usize]
             (v, g)
         })
         .collect();
+    // physical gradients of every component
+    let mut pg: Vec<Vec<[f64; 3]>> = vec![vec![]; elem.comps.len()];
+    if grads {
+        for (ci, c) in elem.comps.iter().enumerate() {
+            let g = &tabs[ci].1;
+            push_forward(c.map(), &geom, gdim, tdim, nel, nloc, c.scalar.nbfun(), |_| g, &mut pg[ci])?;
+        }
+    }
     let mut values = vec![0.0; ncomp * npts];
-    let mut gout = if grads { vec![0.0; ncomp * dim * npts] } else { vec![] };
+    let mut gout = if grads { vec![0.0; ncomp * gdim * npts] } else { vec![] };
     let nb = elem.nbfun();
     for (ie, &e) in elems.iter().enumerate() {
         let ed = &basis.dofs.element_dofs[e * nb..(e + 1) * nb];
-        let tv = mesh.cell_vertices(e);
         for q in 0..nloc {
             let pt = ie * nloc + q;
-            let inv = if grads {
-                let mut j = [[0.0; 3]; 3];
-                for (i, &v) in tv.iter().enumerate() {
-                    for d in 0..dim {
-                        for k in 0..dim {
-                            j[d][k] += mesh.p[v * dim + d] * gg[q][i][k];
-                        }
-                    }
-                }
-                invert(&j, dim)
-            } else {
-                [[0.0; 3]; 3]
-            };
             for (jl, ld) in elem.local.iter().enumerate() {
                 let c = &elem.comps[ld.comp];
                 let snb = c.scalar.nbfun();
-                let (tv_, tg) = &tabs[ld.comp];
+                let tv_ = &tabs[ld.comp].0;
                 let comp = offset[ld.comp] + ld.k;
                 let coef = x[ed[jl]];
                 values[comp * npts + pt] += coef * tv_[q * snb + ld.s];
                 if grads {
-                    let g = tg[q * snb + ld.s];
-                    for d in 0..dim {
-                        // physical gradient: J^{-T} reference gradient
-                        let mut s = 0.0;
-                        for k in 0..dim {
-                            s += inv[k][d] * g[k];
-                        }
-                        gout[(comp * dim + d) * npts + pt] += coef * s;
+                    let g = pg[ld.comp][pt * snb + ld.s];
+                    for d in 0..gdim {
+                        gout[(comp * gdim + d) * npts + pt] += coef * g[d];
                     }
                 }
             }

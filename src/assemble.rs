@@ -1,8 +1,10 @@
 //! Bases (cell and facet integration) and batched assembly.
 
-use crate::element::Element;
+use crate::element::{Element, MapKind, Sparsity};
 use crate::form::{CompiledForm, FormKind, Term};
-use crate::mesh::{det3, Dofs, Mesh, NONE};
+pub use crate::geometry::QTable;
+use crate::geometry::{push_forward, GeoTab, Geom, Needs};
+use crate::mesh::{Dofs, Mesh, NONE};
 use crate::quadrature::{cell_rule, facet_rule};
 use crate::partition::{Partition, Plan, SyncPtr};
 use crate::sparse::Csr;
@@ -11,16 +13,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 
 const CHUNK: usize = 128;
-
-/// Quadrature table in reference cell coordinates.
-#[derive(Clone, Debug)]
-pub struct QTable {
-    pub points: Vec<[f64; 3]>,
-    /// reference weights (including the facet parametrisation scale)
-    pub weights: Vec<f64>,
-    /// reference outward normal (facets only)
-    pub nref: [f64; 3],
-}
 
 #[derive(Debug)]
 pub struct Basis {
@@ -31,6 +23,8 @@ pub struct Basis {
     /// integration items: (cell, local facet or NONE)
     pub items: Vec<(usize, usize)>,
     pub facets: Option<Vec<usize>>,
+    /// facet bases: the side of the facets (0: `f2t[0]`, 1: `f2t[1]`)
+    pub side: usize,
     pub tables: Vec<QTable>,
     /// sparsity patterns (with entry positions) of matrices assembled with
     /// `cache=True`, keyed by the address of the test basis
@@ -41,6 +35,12 @@ pub struct Basis {
 
 impl Basis {
     pub fn new(mesh: Arc<Mesh>, elem: Arc<Element>, order: Option<usize>, facets: Option<Vec<usize>>) -> Result<Basis, String> {
+        Basis::with_side(mesh, elem, order, facets, 0)
+    }
+
+    /// A facet basis integrating on side `side` of the facets (1: the
+    /// element `f2t[1]`, which interior facets only have).
+    pub fn with_side(mesh: Arc<Mesh>, elem: Arc<Element>, order: Option<usize>, facets: Option<Vec<usize>>, side: usize) -> Result<Basis, String> {
         if elem.cell != mesh.cell {
             return Err(format!(
                 "element cell type '{}' does not match mesh cell type '{}'",
@@ -71,14 +71,19 @@ impl Basis {
                     if f >= topo.nfacets() {
                         return Err(format!("facet index {f} out of range"));
                     }
-                    items.push((topo.f2t[f][0], topo.f2t_local[f][0]));
+                    if side > 1 || topo.f2t[f][side] == NONE {
+                        return Err(format!("facet {f} has no side {side}"));
+                    }
+                    items.push((topo.f2t[f][side], topo.f2t_local[f][side]));
                 }
                 let r = facet_rule(cell.facet_type(), order);
                 let mut tables = vec![];
                 for lf in 0..cell.nfacets() {
                     let (a, cols) = cell.facet_param(lf);
                     // sqrt(det(A^T A))
-                    let scale = if cols.len() == 1 {
+                    let scale = if cols.is_empty() {
+                        1.0
+                    } else if cols.len() == 1 {
                         norm(&cols[0])
                     } else {
                         let g11 = dot(&cols[0], &cols[0]);
@@ -105,13 +110,13 @@ impl Basis {
                 (items, tables)
             }
         };
-        Ok(Basis { mesh, elem, dofs, order, items, facets, tables, patterns: Mutex::new(HashMap::new()), partition: OnceLock::new() })
+        Ok(Basis { mesh, elem, dofs, order, items, facets, side, tables, patterns: Mutex::new(HashMap::new()), partition: OnceLock::new() })
     }
 
     pub fn nq(&self) -> usize {
         self.tables[0].points.len()
     }
-    fn table(&self, item: usize) -> usize {
+    pub fn table(&self, item: usize) -> usize {
         let lf = self.items[item].1;
         if lf == NONE {
             0
@@ -159,144 +164,21 @@ fn ref_tables(elem: &Element, tab: &QTable) -> RefTab {
     RefTab { vals, grads }
 }
 
-/// Geometry of a batch of items.
-#[derive(Default)]
-struct Geom {
-    /// W[r * nq + q]: integration weight
-    w: Vec<f64>,
-    /// inverse jacobian: invj[(r*nq+q)][e][d] = d xi_e / d x_d
-    invj: Vec<[[f64; 3]; 3]>,
-    x: Vec<[f64; 3]>,
-    n: Vec<[f64; 3]>,
-    h: Vec<f64>,
-}
-
-/// Fill `g` (buffers reused between calls) for the given items.
-fn geometry(basis: &Basis, items: &[usize], gtabs: &[(Vec<f64>, Vec<[f64; 3]>)], g: &mut Geom) {
-    let mesh = &basis.mesh;
-    let dim = mesh.dim;
+/// Physical derivatives of every component: `grads[c][(r * nq + q) * ns + s]`.
+fn phys_grads(elem: &Element, rt: &[RefTab], basis: &Basis, items: &[usize], geom: &Geom, out: &mut Vec<Vec<[f64; 3]>>) -> Result<(), String> {
     let nq = basis.nq();
-    let nvc = mesh.nvc();
-    let len = items.len() * nq;
-    fn reset<T: Copy>(v: &mut Vec<T>, len: usize, z: T) {
-        v.clear();
-        v.resize(len, z);
-    }
-    reset(&mut g.w, len, 0.0);
-    reset(&mut g.invj, len, [[0.0; 3]; 3]);
-    reset(&mut g.x, len, [0.0; 3]);
-    reset(&mut g.n, len, [0.0; 3]);
-    reset(&mut g.h, len, 0.0);
-    for (r, &it) in items.iter().enumerate() {
-        let (e, lf) = basis.items[it];
-        let ti = basis.table(it);
-        let tab = &basis.tables[ti];
-        let (gv, gg) = &gtabs[ti];
-        let verts = mesh.cell_vertices(e);
-        let mut pv = [[0.0f64; 3]; 8];
-        for (i, &v) in verts.iter().enumerate() {
-            pv[i] = mesh.vertex(v);
-        }
-        // simplices are affine: the Jacobian is the same at every point
-        let affine = mesh.cell.is_simplex();
-        let mut cached: Option<(f64, [[f64; 3]; 3], f64)> = None;
-        for q in 0..nq {
-            let mut x = [0.0; 3];
-            for i in 0..nvc {
-                let val = gv[q * nvc + i];
-                for a in 0..dim {
-                    x[a] += val * pv[i][a];
-                }
-            }
-            let (det, inv, hcell) = match cached {
-                Some(c) if affine => c,
-                _ => {
-            let mut j = [[0.0; 3]; 3];
-            for i in 0..nvc {
-                let gr = gg[q * nvc + i];
-                for a in 0..dim {
-                    for b in 0..dim {
-                        j[a][b] += pv[i][a] * gr[b];
-                    }
-                }
-            }
-            let (det, inv) = if dim == 2 {
-                let det = j[0][0] * j[1][1] - j[0][1] * j[1][0];
-                (det, [[j[1][1] / det, -j[0][1] / det, 0.0], [-j[1][0] / det, j[0][0] / det, 0.0], [0.0; 3]])
-            } else {
-                let det = det3(&j);
-                let mut inv = [[0.0; 3]; 3];
-                for a in 0..3 {
-                    for b in 0..3 {
-                        // cofactor transpose
-                        let (a1, a2) = ((b + 1) % 3, (b + 2) % 3);
-                        let (b1, b2) = ((a + 1) % 3, (a + 2) % 3);
-                        inv[a][b] = (j[a1][b1] * j[a2][b2] - j[a1][b2] * j[a2][b1]) / det;
-                    }
-                }
-                (det, inv)
-            };
-                    let c = (det, inv, det.abs().powf(1.0 / dim as f64));
-                    cached = Some(c);
-                    c
-                }
-            };
-            let idx = r * nq + q;
-            g.invj[idx] = inv;
-            g.x[idx] = x;
-            if lf == NONE {
-                g.w[idx] = tab.weights[q] * det.abs();
-                g.h[idx] = hcell;
-            } else {
-                // n = J^{-T} n_ref
-                let mut n = [0.0; 3];
-                for d in 0..dim {
-                    for e2 in 0..dim {
-                        n[d] += inv[e2][d] * tab.nref[e2];
-                    }
-                }
-                let nn = norm(&n);
-                for d in 0..dim {
-                    n[d] /= nn;
-                }
-                let ds = det.abs() * nn;
-                g.w[idx] = tab.weights[q] * ds;
-                g.n[idx] = n;
-                // facet measure per unit reference facet
-                let fscale = tab.weights.iter().sum::<f64>() * ds;
-                g.h[idx] = fscale.powf(1.0 / (dim as f64 - 1.0));
-            }
-        }
-    }
-}
-
-/// Physical gradients for every component: grads[c][(r*nq+q)*ns + s]
-fn phys_grads(elem: &Element, rt: &[RefTab], basis: &Basis, items: &[usize], geom: &Geom, out: &mut Vec<Vec<[f64; 3]>>) {
-    let nq = basis.nq();
-    let dim = basis.mesh.dim;
+    let (gdim, tdim) = (basis.mesh.gdim, basis.mesh.tdim());
     out.resize(elem.comps.len(), vec![]);
     for (ci, c) in elem.comps.iter().enumerate() {
         let ns = c.scalar.nbfun();
-        let g = &mut out[ci];
-        g.clear();
-        g.resize(items.len() * nq * ns, [0.0; 3]);
-        for (r, &it) in items.iter().enumerate() {
-            let rg = &rt[basis.table(it)].grads[ci];
-            for q in 0..nq {
-                let inv = &geom.invj[r * nq + q];
-                for s in 0..ns {
-                    let gh = rg[q * ns + s];
-                    let mut gp = [0.0; 3];
-                    for d in 0..dim {
-                        for e in 0..dim {
-                            gp[d] += inv[e][d] * gh[e];
-                        }
-                    }
-                    g[(r * nq + q) * ns + s] = gp;
-                }
-            }
-        }
+        push_forward(c.map(), geom, gdim, tdim, items.len(), nq, ns, |r| &rt[basis.table(items[r])].grads[ci], &mut out[ci])?;
     }
+    Ok(())
+}
+
+/// Geometry of a batch of items of a basis.
+fn geometry(basis: &Basis, items: &[usize], gtabs: &[GeoTab], needs: Needs, g: &mut Geom) {
+    crate::geometry::compute(&basis.mesh, items.len(), |r| basis.items[items[r]], &basis.tables, gtabs, needs, g)
 }
 
 /// Work buffers of the element loop.
@@ -323,24 +205,47 @@ pub struct Field<'a> {
 
 struct Prepared<'a> {
     basis: &'a Basis,
-    gtabs: Vec<(Vec<f64>, Vec<[f64; 3]>)>,
+    gtabs: Vec<GeoTab>,
+    needs: Needs,
 }
 
-fn geom_tables(basis: &Basis) -> Vec<(Vec<f64>, Vec<[f64; 3]>)> {
-    let nvc = basis.mesh.nvc();
-    basis
-        .tables
-        .iter()
-        .map(|t| {
-            let nq = t.points.len();
-            let mut v = vec![0.0; nq * nvc];
-            let mut g = vec![[0.0; 3]; nq * nvc];
-            for (q, x) in t.points.iter().enumerate() {
-                basis.mesh.cell.geom_basis(x, &mut v[q * nvc..(q + 1) * nvc], &mut g[q * nvc..(q + 1) * nvc]);
+fn geom_tables(basis: &Basis, hess: bool) -> Vec<GeoTab> {
+    basis.tables.iter().map(|t| GeoTab::new(&basis.mesh, &t.points, hess)).collect()
+}
+
+/// Tables of basis data: one per element component for component-sparse
+/// components (all vector components share the scalar table), one per
+/// (component, vector index) for dense components.
+struct Layout {
+    /// `tid[c][k]`
+    tid: Vec<Vec<usize>>,
+    /// per table: (component, `Some(k)` for dense tables, rows: the scalar
+    /// function `s` of each row for sparse tables, the local DOF `j` for
+    /// dense ones)
+    tabs: Vec<(usize, Option<usize>, Vec<usize>)>,
+}
+
+impl Layout {
+    fn new(elem: &Element) -> Layout {
+        let mut tid = vec![];
+        let mut tabs = vec![];
+        for (c, comp) in elem.comps.iter().enumerate() {
+            match comp.sparsity {
+                Sparsity::PerComponent => {
+                    tid.push(vec![tabs.len(); comp.vdim]);
+                    tabs.push((c, None, (0..comp.scalar.nbfun()).collect()));
+                }
+                Sparsity::Dense => {
+                    let rows: Vec<usize> = (0..elem.local.len()).filter(|&j| elem.local[j].comp == c).collect();
+                    tid.push((0..comp.vdim).map(|k| tabs.len() + k).collect());
+                    for k in 0..comp.vdim {
+                        tabs.push((c, Some(k), rows.clone()));
+                    }
+                }
             }
-            (v, g)
-        })
-        .collect()
+        }
+        Layout { tid, tabs }
+    }
 }
 
 /// Output of assembling one chunk.
@@ -355,23 +260,24 @@ pub enum Assembled {
 /// is a small dense coefficient matrix C[d][e](q) over derivative indices
 /// d, e (0 = value, 1.. = partial derivatives).
 struct Group {
-    vc: usize,
-    uc: usize,
+    /// test and trial table (see `Layout`; NONE: no trial function)
+    vt: usize,
+    ut: usize,
     /// derivative range of the test function: dlo .. dlo + nd
     dlo: usize,
     nd: usize,
     /// (test derivative d, trial derivative e, output index)
     entries: Vec<(usize, usize, usize)>,
-    /// local index of each scalar basis function of the test (trial) component
+    /// local index of the basis function of each row of the test (trial) table
     vj: Vec<usize>,
     uj: Vec<usize>,
     /// first column of this group in its block's H matrix
     off: usize,
 }
 
-/// Groups sharing a test component: one product Tv * [H_g1 | H_g2 | ...].
+/// Groups sharing a test table: one product Tv * [H_g1 | H_g2 | ...].
 struct Block {
-    vc: usize,
+    vt: usize,
     dlo: usize,
     nd: usize,
     groups: std::ops::Range<usize>,
@@ -386,8 +292,13 @@ struct Groups {
     uused: Vec<bool>,
 }
 
-fn build_groups(form: &CompiledForm, uelem: &Element, velem: &Element) -> Result<Groups, String> {
-    let locals = |elem: &Element, c: usize, k: usize| -> Result<Vec<usize>, String> {
+fn build_groups(form: &CompiledForm, uelem: &Element, velem: &Element, ul: &Layout, vl: &Layout) -> Result<Groups, String> {
+    // local DOF of each row of the table of (c, k)
+    let locals = |elem: &Element, lay: &Layout, c: usize, k: usize| -> Result<Vec<usize>, String> {
+        let (_, dense, rows) = &lay.tabs[lay.tid[c][k]];
+        if dense.is_some() {
+            return Ok(rows.clone());
+        }
         let ns = elem.comps[c].scalar.nbfun();
         let mut j = vec![NONE; ns];
         for (i, ld) in elem.local.iter().enumerate() {
@@ -415,13 +326,13 @@ fn build_groups(form: &CompiledForm, uelem: &Element, velem: &Element) -> Result
             None => {
                 keys.push(key);
                 list.push(Group {
-                    vc,
-                    uc,
+                    vt: vl.tid[vc][vk],
+                    ut: if uc == NONE { NONE } else { ul.tid[uc][uk] },
                     dlo: d,
                     nd: 0,
                     entries: vec![],
-                    vj: locals(velem, vc, vk)?,
-                    uj: if uc == NONE { vec![] } else { locals(uelem, uc, uk)? },
+                    vj: locals(velem, vl, vc, vk)?,
+                    uj: if uc == NONE { vec![] } else { locals(uelem, ul, uc, uk)? },
                     off: 0,
                 });
                 list.len() - 1
@@ -472,18 +383,31 @@ fn build_groups(form: &CompiledForm, uelem: &Element, velem: &Element) -> Result
             g.off = off;
             off += g.uj.len().max(1);
         }
-        blocks.push(Block { vc: list[i].vc, dlo: lo, nd: hi - lo, groups: i..j, ncols: off });
+        blocks.push(Block { vt: list[i].vt, dlo: lo, nd: hi - lo, groups: i..j, ncols: off });
         i = j;
     }
-    let mut vused = vec![false; velem.comps.len()];
-    let mut uused = vec![false; uelem.comps.len()];
+    let mut vused = vec![false; vl.tabs.len()];
+    let mut uused = vec![false; ul.tabs.len()];
     for g in &list {
-        vused[g.vc] = true;
-        if g.uc != NONE {
-            uused[g.uc] = true;
+        vused[g.vt] = true;
+        if g.ut != NONE {
+            uused[g.ut] = true;
         }
     }
     Ok(Groups { list, blocks, vused, uused })
+}
+
+/// What the geometry has to provide for a form on a basis.
+fn needs_of(form: &CompiledForm, bases: &[&Basis]) -> Needs {
+    let full = bases.iter().any(|b| b.elem.comps.iter().any(|c| c.map() != MapKind::Identity));
+    let facet = bases[0].is_facet();
+    Needs {
+        full,
+        tangent: form.uses(|t| matches!(t, Term::T(_))),
+        cell_normal: !facet && form.uses(|t| matches!(t, Term::N(_))),
+        facet_sign: false,
+        hess: false,
+    }
 }
 
 pub fn assemble(
@@ -509,17 +433,37 @@ pub fn assemble(
             return Err("form refers to a missing field".into());
         }
     }
-    if form.uses(|t| matches!(t, Term::N(_))) && !vbasis.is_facet() {
-        return Err("w.n is only available on a FacetBasis".into());
+    let mesh = &vbasis.mesh;
+    let (gdim, tdim) = (mesh.gdim, mesh.tdim());
+    if form.uses(|t| matches!(t, Term::N(_))) && !vbasis.is_facet() && gdim != tdim + 1 {
+        return Err("w.n is only available on a FacetBasis, or on curves in 2D and surfaces in 3D".into());
+    }
+    if form.uses(|t| matches!(t, Term::T(_))) && (vbasis.is_facet() || tdim != 1 || gdim == 1) {
+        return Err("w.t is only available on cell bases of curves in 2D and 3D".into());
     }
     for (role, b) in [(0u8, ubasis), (1u8, vbasis)] {
         for o in &form.outputs {
             let t = if role == 0 { o.trial } else { o.test };
-            if let Some(Term::Arg { c, k, .. }) = t {
+            if let Some(Term::Arg { c, k, d, .. }) = t {
                 let comps = &b.elem.comps;
                 if c as usize >= comps.len() || k as usize >= comps[c as usize].vdim {
                     return Err("form arguments do not match the element".into());
                 }
+                if d as usize > gdim {
+                    return Err("the element does not provide div/curl tables; use the gradient".into());
+                }
+            }
+        }
+        for c in &b.elem.comps {
+            if c.map() != MapKind::Identity {
+                return Err(format!("the {:?} map is not implemented yet", c.map()));
+            }
+        }
+    }
+    for t in form.terms.iter().map(|x| x.1) {
+        if let Term::Field { d, .. } = t {
+            if d as usize > gdim {
+                return Err("fields provide values and gradients only".into());
             }
         }
     }
@@ -532,11 +476,13 @@ pub fn assemble(
         .iter()
         .map(|f| vbasis.tables.iter().map(|t| ref_tables(&f.basis.elem, t)).collect())
         .collect();
-    let prep = Prepared { basis: vbasis, gtabs: geom_tables(vbasis) };
+    let needs = needs_of(form, &[vbasis, ubasis]);
+    let prep = Prepared { basis: vbasis, gtabs: geom_tables(vbasis, needs.hess), needs };
 
-    let groups = build_groups(form, &ubasis.elem, &vbasis.elem)?;
-    let dim = vbasis.mesh.dim;
-    let nd_all = dim + 1;
+    let (ulay, vlay) = (Layout::new(&ubasis.elem), Layout::new(&vbasis.elem));
+    let groups = build_groups(form, &ubasis.elem, &vbasis.elem, &ulay, &vlay)?;
+    // derivative slots of the tables: value and the gdim partial derivatives
+    let nd_all = gdim + 1;
 
     let nitems = vbasis.items.len();
 
@@ -547,19 +493,20 @@ pub fn assemble(
     // blocks), which cost more than the work itself.
     let work = |items: &[usize], sc: &mut Scratch, sink: &mut dyn FnMut(usize, &[f64])| -> f64 {
         let Scratch { geom, ug, vg, fg, regs, tv, tu, k, h, kg, cv } = sc;
-        geometry(prep.basis, items, &prep.gtabs, geom);
+        geometry(prep.basis, items, &prep.gtabs, prep.needs, geom);
         let geom = &*geom;
-        phys_grads(&ubasis.elem, &urt, ubasis, items, geom, ug);
+        // the maps were checked above: push_forward cannot fail here
+        phys_grads(&ubasis.elem, &urt, ubasis, items, geom, ug).unwrap();
         let ug = &*ug;
         let vg = if std::ptr::eq(ubasis, vbasis) {
             ug
         } else {
-            phys_grads(&vbasis.elem, &vrt, vbasis, items, geom, vg);
+            phys_grads(&vbasis.elem, &vrt, vbasis, items, geom, vg).unwrap();
             &*vg
         };
         fg.resize(fields.len(), vec![]);
         for ((f, rt), g) in fields.iter().zip(&frt).zip(fg.iter_mut()) {
-            phys_grads(&f.basis.elem, rt, vbasis, items, geom, g);
+            phys_grads(&f.basis.elem, rt, vbasis, items, geom, g).unwrap();
         }
         let fg = &*fg;
         let len = items.len() * nq;
@@ -572,6 +519,11 @@ pub fn assemble(
             Term::N(i) => {
                 for (o, n) in out.iter_mut().zip(&geom.n) {
                     *o = n[i as usize];
+                }
+            }
+            Term::T(i) => {
+                for (o, t) in out.iter_mut().zip(&geom.t) {
+                    *o = t[i as usize];
                 }
             }
             Term::H => out.copy_from_slice(&geom.h),
@@ -605,15 +557,44 @@ pub fn assemble(
             Term::Arg { .. } => unreachable!("arguments never appear in coefficient tapes"),
         });
         let reg = |o: &crate::form::Output| &regs[o.reg as usize * len..(o.reg as usize + 1) * len];
-        // per scalar component: test data tv[c][(s * nd_all + d) * nq + q] and
-        // trial data tu[c][(d * nq + q) * ns + s], d = 0 value, 1.. derivatives
-        let tab_test = |elem: &Element, rt: &[RefTab], gr: &Vec<Vec<[f64; 3]>>, it: usize, r: usize, c: usize, out: &mut Vec<f64>| {
-            let ns = elem.comps[c].scalar.nbfun();
-            out.resize(ns * nd_all * nq, 0.0);
-            let rv = &rt[vbasis.table(it)].vals[c];
+        // per table: test data tv[t][(row * nd_all + d) * nq + q] and trial
+        // data tu[t][(d * nq + q) * nrows + row], d = 0 value, 1.. derivatives
+        // (rows: scalar functions of sparse tables, local DOFs of dense ones)
+        let entry = |elem: &Element, lay: &Layout, it: usize, t: usize| -> (usize, usize, usize, usize) {
+            let (c, _, ref rows) = lay.tabs[t];
+            let _ = it;
+            (c, elem.comps[c].scalar.nbfun(), rows.len(), t)
+        };
+        // scalar function of a table row (NONE: the row vanishes in this component)
+        fn src(elem: &Element, lay: &Layout, t: usize, row: usize) -> usize {
+            let (_, dense, ref rows) = lay.tabs[t];
+            match dense {
+                None => rows[row],
+                Some(k) => {
+                    let ld = &elem.local[rows[row]];
+                    if ld.k == k {
+                        ld.s
+                    } else {
+                        NONE
+                    }
+                }
+            }
+        }
+        let tab_test = |elem: &Element, lay: &Layout, rt: &[RefTab], gr: &Vec<Vec<[f64; 3]>>, it: usize, r: usize, t: usize, out: &mut Vec<f64>| {
+            let (c, ns, nrows, _) = entry(elem, lay, it, t);
+            let rv = &rt[vbasis.table(it)].vals[c][..nq * ns];
             let g = &gr[c][r * nq * ns..(r + 1) * nq * ns];
-            for s in 0..ns {
-                let o = &mut out[s * nd_all * nq..(s + 1) * nd_all * nq];
+            let dense = lay.tabs[t].1.is_some();
+            if dense {
+                out.clear();
+            }
+            out.resize(nrows * nd_all * nq, 0.0);
+            for row in 0..nrows {
+                let s = if dense { src(elem, lay, t, row) } else { row };
+                if s == NONE {
+                    continue;
+                }
+                let o = &mut out[row * nd_all * nq..(row + 1) * nd_all * nq];
                 for q in 0..nq {
                     o[q] = rv[q * ns + s];
                 }
@@ -624,21 +605,37 @@ pub fn assemble(
                 }
             }
         };
-        let tab_trial = |elem: &Element, rt: &[RefTab], gr: &Vec<Vec<[f64; 3]>>, it: usize, r: usize, c: usize, out: &mut Vec<f64>| {
-            let ns = elem.comps[c].scalar.nbfun();
-            out.resize(nd_all * nq * ns, 0.0);
-            let rv = &rt[vbasis.table(it)].vals[c];
-            out[..nq * ns].copy_from_slice(&rv[..nq * ns]);
+        let tab_trial = |elem: &Element, lay: &Layout, rt: &[RefTab], gr: &Vec<Vec<[f64; 3]>>, it: usize, r: usize, t: usize, out: &mut Vec<f64>| {
+            let (c, ns, nrows, _) = entry(elem, lay, it, t);
+            let rv = &rt[vbasis.table(it)].vals[c][..nq * ns];
             let g = &gr[c][r * nq * ns..(r + 1) * nq * ns];
-            for d in 1..nd_all {
-                let o = &mut out[d * nq * ns..(d + 1) * nq * ns];
-                for (oi, gi) in o.iter_mut().zip(g) {
-                    *oi = gi[d - 1];
+            out.resize(nd_all * nq * nrows, 0.0);
+            if lay.tabs[t].1.is_none() {
+                out[..nq * ns].copy_from_slice(&rv[..nq * ns]);
+                for d in 1..nd_all {
+                    let o = &mut out[d * nq * ns..(d + 1) * nq * ns];
+                    for (oi, gi) in o.iter_mut().zip(g) {
+                        *oi = gi[d - 1];
+                    }
+                }
+                return;
+            }
+            out.fill(0.0);
+            for row in 0..nrows {
+                let s = src(elem, lay, t, row);
+                if s == NONE {
+                    continue;
+                }
+                for q in 0..nq {
+                    out[q * nrows + row] = rv[q * ns + s];
+                    for d in 1..nd_all {
+                        out[(d * nq + q) * nrows + row] = g[q * ns + s][d - 1];
+                    }
                 }
             }
         };
-        tv.resize(vbasis.elem.comps.len(), vec![]);
-        tu.resize(ubasis.elem.comps.len(), vec![]);
+        tv.resize(vlay.tabs.len(), vec![]);
+        tu.resize(ulay.tabs.len(), vec![]);
         let w_of = |r: usize| &geom.w[r * nq..(r + 1) * nq];
         match form.kind {
             FormKind::Bilinear => {
@@ -646,14 +643,14 @@ pub fn assemble(
                 k.clear();
                 k.resize(nv * nu, 0.0);
                 for (r, &it) in items.iter().enumerate() {
-                    for c in 0..tv.len() {
-                        if groups.vused[c] {
-                            tab_test(&vbasis.elem, &vrt, vg, it, r, c, &mut tv[c]);
+                    for t in 0..tv.len() {
+                        if groups.vused[t] {
+                            tab_test(&vbasis.elem, &vlay, &vrt, vg, it, r, t, &mut tv[t]);
                         }
                     }
-                    for c in 0..tu.len() {
-                        if groups.uused[c] {
-                            tab_trial(&ubasis.elem, &urt, &ug, it, r, c, &mut tu[c]);
+                    for t in 0..tu.len() {
+                        if groups.uused[t] {
+                            tab_trial(&ubasis.elem, &ulay, &urt, &ug, it, r, t, &mut tu[t]);
                         }
                     }
                     let w = w_of(r);
@@ -666,7 +663,7 @@ pub fn assemble(
                         h.resize(kl * ncols, 0.0);
                         for g in &groups.list[blk.groups.clone()] {
                             let nus = g.uj.len();
-                            let tuc = &tu[g.uc];
+                            let tuc = &tu[g.ut];
                             for &(d, e, oi) in &g.entries {
                                 let a = &reg(&form.outputs[oi])[r * nq..(r + 1) * nq];
                                 for q in 0..nq {
@@ -684,7 +681,7 @@ pub fn assemble(
                         let nvs = groups.list[blk.groups.start].vj.len();
                         kg.clear();
                         kg.resize(nvs * ncols, 0.0);
-                        let tvc = &tv[blk.vc];
+                        let tvc = &tv[blk.vt];
                         crate::direct::kernels::gemm_small(nvs, ncols, kl, &tvc[blk.dlo * nq..], nd_all * nq, h, kg);
                         for g in &groups.list[blk.groups.clone()] {
                             for (sv, &i) in g.vj.iter().enumerate() {
@@ -706,9 +703,9 @@ pub fn assemble(
                 b.clear();
                 b.resize(nv, 0.0);
                 for (r, &it) in items.iter().enumerate() {
-                    for c in 0..tv.len() {
-                        if groups.vused[c] {
-                            tab_test(&vbasis.elem, &vrt, vg, it, r, c, &mut tv[c]);
+                    for t in 0..tv.len() {
+                        if groups.vused[t] {
+                            tab_test(&vbasis.elem, &vlay, &vrt, vg, it, r, t, &mut tv[t]);
                         }
                     }
                     let w = w_of(r);
@@ -723,7 +720,7 @@ pub fn assemble(
                                 cv[(d - g.dlo) * nq + q] += w[q] * a[q];
                             }
                         }
-                        let tvc = &tv[g.vc];
+                        let tvc = &tv[g.vt];
                         for (sv, &i) in g.vj.iter().enumerate() {
                             let arow = &tvc[(sv * nd_all + g.dlo) * nq..(sv * nd_all + g.dlo) * nq + kl];
                             let mut acc = 0.0;
@@ -867,4 +864,73 @@ pub fn assemble(
             Assembled::Scalar(sums.iter().sum())
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::form::{compile, TNode};
+    use crate::refcell::CellType;
+
+    fn node(op: &str, args: Vec<usize>, ints: Vec<i64>, shape: Vec<usize>) -> TNode {
+        TNode { op: op.into(), args, ints, floats: vec![], shape }
+    }
+
+    /// A P1 vector element stored with dense component tables (the general
+    /// path that Raviart-Thomas and Nedelec elements will take) gives
+    /// exactly the matrices of ElementVector(P1).
+    #[test]
+    fn dense_component_tables_match_vector_element() {
+        for (cell, spec, dim) in [(CellType::Tri, "TriP1", 2), (CellType::Quad, "QuadQ2", 2), (CellType::Tet, "TetP2", 3)] {
+            let p: Vec<f64> = cell.vertices().iter().flat_map(|v| v[..dim].iter().map(|x| x * 1.3 + 0.1 * x * x)).collect();
+            let mut m = Mesh::new(cell, dim, p, (0..cell.nverts()).collect()).unwrap();
+            for _ in 0..2 {
+                m = m.refined();
+            }
+            let m = Arc::new(m);
+            // sum(grad u * grad v) + (1 + x0) sum(u * v) + div u div v
+            let d = dim;
+            let nodes = vec![
+                node("trial", vec![], vec![0, 1], vec![d, d]),
+                node("test", vec![], vec![0, 1], vec![d, d]),
+                node("mul", vec![0, 1], vec![], vec![d, d]),
+                node("sum", vec![2], vec![], vec![]),
+                node("trial", vec![], vec![0, 0], vec![d]),
+                node("test", vec![], vec![0, 0], vec![d]),
+                node("mul", vec![4, 5], vec![], vec![d]),
+                node("sum", vec![6], vec![], vec![]),
+                node("x", vec![], vec![], vec![d]),
+                node("gather", vec![8], vec![0], vec![]),
+                node("mul", vec![9, 7], vec![], vec![]),
+                node("add", vec![3, 10], vec![], vec![]),
+                node("gather", vec![0], (0..d).map(|i| (i * d + i) as i64).collect(), vec![d]),
+                node("sum", vec![12], vec![], vec![]),
+                node("gather", vec![1], (0..d).map(|i| (i * d + i) as i64).collect(), vec![d]),
+                node("sum", vec![14], vec![], vec![]),
+                node("mul", vec![13, 15], vec![], vec![]),
+                node("add", vec![11, 16], vec![], vec![]),
+            ];
+            let form = compile(&nodes, 17, FormKind::Bilinear).unwrap();
+            let lnodes = vec![node("test", vec![], vec![0, 1], vec![d, d]), node("sum", vec![0], vec![], vec![])];
+            let lform = compile(&lnodes, 1, FormKind::Linear).unwrap();
+            let run = |s: &str| {
+                let b = Basis::new(Arc::clone(&m), Arc::new(Element::parse(s).unwrap()), None, None).unwrap();
+                let a = match assemble(&form, &b, &b, &[], false).unwrap() {
+                    Assembled::Matrix(c) => c,
+                    _ => unreachable!(),
+                };
+                let f = match assemble(&lform, &b, &b, &[], false).unwrap() {
+                    Assembled::Vector(v) => v,
+                    _ => unreachable!(),
+                };
+                (a, f)
+            };
+            let (a, f) = run(&format!("vector({spec})"));
+            let (b, g) = run(&format!("densevector({spec})"));
+            assert_eq!(a.rowptr, b.rowptr, "{spec}");
+            assert_eq!(a.colidx, b.colidx);
+            assert!(a.vals.iter().zip(&b.vals).all(|(x, y)| x.to_bits() == y.to_bits()), "{spec}");
+            assert!(f.iter().zip(&g).all(|(x, y)| x.to_bits() == y.to_bits()));
+        }
+    }
 }

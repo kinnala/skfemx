@@ -340,7 +340,7 @@ pub fn write_legacy(mesh: &Mesh, point_data: &[Field], cell_data: &[Field], bina
     let mut s = String::new();
     let _ = write!(s, "# vtk DataFile Version 4.2\nskfemx\n{}\nDATASET UNSTRUCTURED_GRID\nPOINTS {nv} double\n", if binary { "BINARY" } else { "ASCII" });
     o.extend_from_slice(s.as_bytes());
-    let dim = mesh.dim;
+    let dim = mesh.gdim;
     let mut pts = Vec::with_capacity(3 * nv);
     for v in 0..nv {
         for d in 0..3 {
@@ -870,7 +870,7 @@ pub fn write_xml(mesh: &Mesh, point_data: &[Field], cell_data: &[Field], binary:
     let nv = mesh.nverts();
     let ne = mesh.nelems();
     let nvc = mesh.nvc();
-    let dim = mesh.dim;
+    let dim = mesh.gdim;
     let compress = compress && binary;
     let mut w = XmlWriter { o: Vec::with_capacity(48 * (nv + ne)), binary, compress };
     let comp = if compress { " compressor=\"vtkZLibDataCompressor\"" } else { "" };
