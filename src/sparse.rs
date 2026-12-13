@@ -1,4 +1,4 @@
-//! Minimal compressed sparse column matrix plus skfemx's own direct solvers
+//! Minimal compressed sparse row matrix plus skfemx's own direct solvers
 //! (multifrontal LU and Cholesky in `crate::direct`).
 
 use std::hash::{Hash, Hasher};
@@ -22,115 +22,105 @@ pub fn clear_symbolic_cache() {
     NUMERIC_FACTORIZATIONS.store(0, Ordering::Relaxed);
 }
 
-/// Sparsity pattern with the map from assembly order (triplets) to CSC
-/// positions, so that repeated assemblies skip sorting.
-#[derive(Debug)]
-pub struct Pattern {
-    pub nrows: usize,
-    pub ncols: usize,
-    pub colptr: Vec<usize>,
-    pub rowidx: Vec<usize>,
-    pub map: Vec<usize>,
+/// Rows per task in the row-parallel kernels (`matvec`, construction,
+/// `submatrix`). Fixed, so results never depend on the thread count.
+pub const ROW_BLOCK: usize = 4096;
+/// Below this many stored entries the row kernels run serially: a parallel
+/// pass would cost more than the work (about 0.1 ms).
+const PAR_MIN_NNZ: usize = 1 << 17;
+
+fn par_rows(nnz: usize) -> bool {
+    nnz >= PAR_MIN_NNZ && crate::parallel_threads() > 1
 }
 
-impl Pattern {
-    pub fn from_triplets(nrows: usize, ncols: usize, rows: &[usize], cols: &[usize]) -> Pattern {
-        let n = rows.len();
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_unstable_by_key(|&k| (cols[k], rows[k]));
-        let mut colptr = vec![0usize; ncols + 1];
-        let mut rowidx = Vec::with_capacity(n);
-        let mut map = vec![0usize; n];
-        let mut last = (usize::MAX, usize::MAX);
-        for &k in &order {
-            let key = (cols[k], rows[k]);
-            if key != last {
-                rowidx.push(rows[k]);
-                colptr[cols[k] + 1] += 1;
-                last = key;
-            }
-            map[k] = rowidx.len() - 1;
-        }
-        for j in 0..ncols {
-            colptr[j + 1] += colptr[j];
-        }
-        Pattern { nrows, ncols, colptr, rowidx, map }
-    }
-
-    /// Scatter triplet values (in the same assembly order) into a matrix.
-    pub fn assemble(&self, vals: &[f64]) -> Option<Csc> {
-        if vals.len() != self.map.len() {
-            return None;
-        }
-        let mut v = vec![0.0; self.rowidx.len()];
-        for (k, &x) in vals.iter().enumerate() {
-            v[self.map[k]] += x;
-        }
-        Some(Csc {
-            nrows: self.nrows,
-            ncols: self.ncols,
-            colptr: self.colptr.clone(),
-            rowidx: self.rowidx.clone(),
-            vals: v,
-            reuse: true,
-        })
-    }
-}
-
+/// Compressed sparse row matrix: the column indices of row `i` are
+/// `colidx[rowptr[i]..rowptr[i + 1]]`, sorted, with the values alongside.
+/// Explicit zeros are kept.
 #[derive(Clone, Debug)]
-pub struct Csc {
+pub struct Csr {
     pub nrows: usize,
     pub ncols: usize,
-    pub colptr: Vec<usize>,
-    pub rowidx: Vec<usize>,
+    pub rowptr: Vec<usize>,
+    pub colidx: Vec<usize>,
     pub vals: Vec<f64>,
     /// the pattern is value-independent (assembled with `cache=True`), so
     /// solves may reuse the symbolic factorisation
     pub reuse: bool,
 }
 
-impl Csc {
-    /// Build from (possibly duplicated) triplets; duplicates are summed.
-    pub fn from_triplets(nrows: usize, ncols: usize, rows: &[usize], cols: &[usize], vals: &[f64]) -> Csc {
-        let mut count = vec![0usize; ncols + 1];
-        for &c in cols {
-            count[c + 1] += 1;
+/// Concatenate per-chunk (row counts, column indices, values) into a matrix.
+fn concat_rows(nrows: usize, ncols: usize, parts: Vec<(Vec<usize>, Vec<usize>, Vec<f64>)>, reuse: bool) -> Csr {
+    let mut rowptr = Vec::with_capacity(nrows + 1);
+    rowptr.push(0);
+    for (cnt, _, _) in &parts {
+        for &c in cnt {
+            rowptr.push(rowptr.last().unwrap() + c);
         }
-        for j in 0..ncols {
-            count[j + 1] += count[j];
+    }
+    let nnz = *rowptr.last().unwrap();
+    let mut colidx = Vec::with_capacity(nnz);
+    let mut vals = Vec::with_capacity(nnz);
+    for (_, c, v) in parts {
+        colidx.extend_from_slice(&c);
+        vals.extend_from_slice(&v);
+    }
+    Csr { nrows, ncols, rowptr, colidx, vals, reuse }
+}
+
+impl Csr {
+    /// Build from (possibly duplicated) triplets; duplicates are summed in
+    /// triplet order.
+    pub fn from_triplets(nrows: usize, ncols: usize, rows: &[usize], cols: &[usize], vals: &[f64]) -> Csr {
+        // counting sort by row (stable: triplet order within each row)
+        let mut start = vec![0usize; nrows + 1];
+        for &r in rows {
+            start[r + 1] += 1;
         }
-        let mut pos = count.clone();
-        let mut r = vec![0usize; rows.len()];
+        for i in 0..nrows {
+            start[i + 1] += start[i];
+        }
+        let mut pos = start.clone();
+        let mut c = vec![0usize; rows.len()];
         let mut v = vec![0.0; rows.len()];
         for k in 0..rows.len() {
-            let c = cols[k];
-            r[pos[c]] = rows[k];
-            v[pos[c]] = vals[k];
-            pos[c] += 1;
+            let r = rows[k];
+            c[pos[r]] = cols[k];
+            v[pos[r]] = vals[k];
+            pos[r] += 1;
         }
-        // sort each column by row and sum duplicates
-        let mut colptr = vec![0usize; ncols + 1];
-        let mut rowidx = Vec::with_capacity(rows.len());
-        let mut out = Vec::with_capacity(rows.len());
-        let mut perm: Vec<usize> = vec![];
-        for j in 0..ncols {
-            let (s, e) = (count[j], count[j + 1]);
-            perm.clear();
-            perm.extend(s..e);
-            perm.sort_unstable_by_key(|&k| r[k]);
-            let mut last = usize::MAX;
-            for &k in &perm {
-                if r[k] == last {
-                    *out.last_mut().unwrap() += v[k];
-                } else {
-                    rowidx.push(r[k]);
-                    out.push(v[k]);
-                    last = r[k];
+        drop(pos);
+        // sort each row by (column, triplet order) and sum duplicates
+        let nchunks = nrows.div_ceil(ROW_BLOCK);
+        let parts = crate::partition::map_range(nchunks, par_rows(rows.len()), |b| {
+            let (i0, i1) = (b * ROW_BLOCK, ((b + 1) * ROW_BLOCK).min(nrows));
+            let mut cnt = Vec::with_capacity(i1 - i0);
+            let mut oc = Vec::with_capacity(start[i1] - start[i0]);
+            let mut ov = Vec::with_capacity(start[i1] - start[i0]);
+            let mut keys: Vec<u128> = vec![];
+            for i in i0..i1 {
+                let (s, e) = (start[i], start[i + 1]);
+                // (column << 64 | position): the shared u128 sort keeps
+                // duplicates in triplet order
+                keys.clear();
+                keys.extend((s..e).map(|k| ((c[k] as u128) << 64) | k as u128));
+                keys.sort_unstable();
+                let n0 = oc.len();
+                let mut last = usize::MAX;
+                for &key in &keys {
+                    let (col, k) = ((key >> 64) as usize, (key as u64) as usize);
+                    if col == last {
+                        *ov.last_mut().unwrap() += v[k];
+                    } else {
+                        oc.push(col);
+                        ov.push(v[k]);
+                        last = col;
+                    }
                 }
+                cnt.push(oc.len() - n0);
             }
-            colptr[j + 1] = rowidx.len();
-        }
-        Csc { nrows, ncols, colptr, rowidx, vals: out, reuse: false }
+            (cnt, oc, ov)
+        });
+        concat_rows(nrows, ncols, parts, false)
     }
 
     pub fn nnz(&self) -> usize {
@@ -139,17 +129,13 @@ impl Csc {
 
     pub fn triplets(&self) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
         let mut rows = Vec::with_capacity(self.nnz());
-        let mut cols = Vec::with_capacity(self.nnz());
-        for j in 0..self.ncols {
-            for k in self.colptr[j]..self.colptr[j + 1] {
-                rows.push(self.rowidx[k]);
-                cols.push(j);
-            }
+        for i in 0..self.nrows {
+            rows.extend(std::iter::repeat(i).take(self.rowptr[i + 1] - self.rowptr[i]));
         }
-        (rows, cols, self.vals.clone())
+        (rows, self.colidx.clone(), self.vals.clone())
     }
 
-    pub fn add(&self, other: &Csc, alpha: f64, beta: f64) -> Result<Csc, String> {
+    pub fn add(&self, other: &Csr, alpha: f64, beta: f64) -> Result<Csr, String> {
         if self.nrows != other.nrows || self.ncols != other.ncols {
             return Err(format!(
                 "shape mismatch: ({}, {}) vs ({}, {})",
@@ -162,12 +148,12 @@ impl Csc {
         r1.extend(r2);
         c1.extend(c2);
         v.extend(v2.into_iter().map(|x| beta * x));
-        let mut m = Csc::from_triplets(self.nrows, self.ncols, &r1, &c1, &v);
+        let mut m = Csr::from_triplets(self.nrows, self.ncols, &r1, &c1, &v);
         m.reuse = self.reuse && other.reuse;
         Ok(m)
     }
 
-    pub fn scale(&self, a: f64) -> Csc {
+    pub fn scale(&self, a: f64) -> Csr {
         let mut m = self.clone();
         for v in &mut m.vals {
             *v *= a;
@@ -175,51 +161,102 @@ impl Csc {
         m
     }
 
-    pub fn transpose(&self) -> Csc {
-        let (r, c, v) = self.triplets();
-        let mut m = Csc::from_triplets(self.ncols, self.nrows, &c, &r, &v);
-        m.reuse = self.reuse;
-        m
-    }
-
-    pub fn submatrix(&self, rows: &[usize], cols: &[usize]) -> Csc {
-        let mut rmap = vec![usize::MAX; self.nrows];
-        for (i, &r) in rows.iter().enumerate() {
-            rmap[r] = i;
+    /// Transpose by counting sort; rows of the result come out sorted.
+    pub fn transpose(&self) -> Csr {
+        let nnz = self.nnz();
+        let mut rowptr = vec![0usize; self.ncols + 1];
+        for &j in &self.colidx {
+            rowptr[j + 1] += 1;
         }
-        let mut colptr = vec![0usize; cols.len() + 1];
-        let mut rowidx = vec![];
-        let mut vals = vec![];
-        for (jj, &j) in cols.iter().enumerate() {
-            let mut entries: Vec<(usize, f64)> = (self.colptr[j]..self.colptr[j + 1])
-                .filter(|&k| rmap[self.rowidx[k]] != usize::MAX)
-                .map(|k| (rmap[self.rowidx[k]], self.vals[k]))
-                .collect();
-            entries.sort_unstable_by_key(|e| e.0);
-            for (r, v) in entries {
-                rowidx.push(r);
-                vals.push(v);
+        for j in 0..self.ncols {
+            rowptr[j + 1] += rowptr[j];
+        }
+        let mut fill = rowptr[..self.ncols].to_vec();
+        let mut colidx = vec![0usize; nnz];
+        let mut vals = vec![0.0; nnz];
+        for i in 0..self.nrows {
+            for k in self.rowptr[i]..self.rowptr[i + 1] {
+                let j = self.colidx[k];
+                colidx[fill[j]] = i;
+                vals[fill[j]] = self.vals[k];
+                fill[j] += 1;
             }
-            colptr[jj + 1] = rowidx.len();
         }
-        Csc { nrows: rows.len(), ncols: cols.len(), colptr, rowidx, vals, reuse: self.reuse }
+        Csr { nrows: self.ncols, ncols: self.nrows, rowptr, colidx, vals, reuse: self.reuse }
     }
 
+    /// Rows `rows` and columns `cols` (in the given orders).
+    pub fn submatrix(&self, rows: &[usize], cols: &[usize]) -> Csr {
+        let mut cmap = vec![usize::MAX; self.ncols];
+        for (j, &c) in cols.iter().enumerate() {
+            cmap[c] = j;
+        }
+        // increasing columns keep every row sorted (condensation)
+        let monotone = cols.windows(2).all(|w| w[0] < w[1]);
+        let nchunks = rows.len().div_ceil(ROW_BLOCK);
+        let parts = crate::partition::map_range(nchunks, par_rows(self.nnz()), |b| {
+            let (i0, i1) = (b * ROW_BLOCK, ((b + 1) * ROW_BLOCK).min(rows.len()));
+            let (mut cnt, mut oc, mut ov) = (Vec::with_capacity(i1 - i0), vec![], vec![]);
+            let mut e: Vec<(usize, f64)> = vec![];
+            for &r in &rows[i0..i1] {
+                let n0 = oc.len();
+                if monotone {
+                    for k in self.rowptr[r]..self.rowptr[r + 1] {
+                        let j = cmap[self.colidx[k]];
+                        if j != usize::MAX {
+                            oc.push(j);
+                            ov.push(self.vals[k]);
+                        }
+                    }
+                } else {
+                    e.clear();
+                    e.extend((self.rowptr[r]..self.rowptr[r + 1]).filter_map(|k| {
+                        let j = cmap[self.colidx[k]];
+                        (j != usize::MAX).then(|| (j, self.vals[k]))
+                    }));
+                    e.sort_unstable_by_key(|x| x.0);
+                    for &(j, x) in &e {
+                        oc.push(j);
+                        ov.push(x);
+                    }
+                }
+                cnt.push(oc.len() - n0);
+            }
+            (cnt, oc, ov)
+        });
+        concat_rows(rows.len(), cols.len(), parts, self.reuse)
+    }
+
+    /// y = A x, row by row: every y[i] is one sequential sum, so the result
+    /// is the same for any number of threads.
     pub fn matvec(&self, x: &[f64]) -> Result<Vec<f64>, String> {
         if x.len() != self.ncols {
             return Err(format!("vector of length {} for a matrix with {} columns", x.len(), self.ncols));
         }
         let mut y = vec![0.0; self.nrows];
-        for j in 0..self.ncols {
-            for k in self.colptr[j]..self.colptr[j + 1] {
-                y[self.rowidx[k]] += self.vals[k] * x[j];
-            }
-        }
+        self.matvec_into(x, &mut y);
         Ok(y)
     }
 
+    /// `y = A x` into an existing vector (lengths checked by the caller).
+    pub fn matvec_into(&self, x: &[f64], y: &mut [f64]) {
+        let yp = crate::partition::SyncPtr(y.as_mut_ptr());
+        let nb = self.nrows.div_ceil(ROW_BLOCK);
+        crate::partition::for_each(nb, par_rows(self.nnz()), |b| {
+            let (i0, i1) = (b * ROW_BLOCK, ((b + 1) * ROW_BLOCK).min(self.nrows));
+            for i in i0..i1 {
+                let mut acc = 0.0;
+                for k in self.rowptr[i]..self.rowptr[i + 1] {
+                    acc += self.vals[k] * x[self.colidx[k]];
+                }
+                // SAFETY: row blocks are disjoint
+                unsafe { *yp.get().add(i) = acc };
+            }
+        });
+    }
+
     /// Block matrix from a grid of optional blocks.
-    pub fn bmat(blocks: &[Vec<Option<&Csc>>]) -> Result<Csc, String> {
+    pub fn bmat(blocks: &[Vec<Option<&Csr>>]) -> Result<Csr, String> {
         let nbr = blocks.len();
         let nbc = blocks.first().map(|r| r.len()).unwrap_or(0);
         let mut rsz = vec![None; nbr];
@@ -257,7 +294,7 @@ impl Csc {
         }
         let nr = rsz.iter().map(|s| s.unwrap()).sum();
         let nc = csz.iter().map(|s| s.unwrap()).sum();
-        let mut m = Csc::from_triplets(nr, nc, &rr, &cc, &vv);
+        let mut m = Csr::from_triplets(nr, nc, &rr, &cc, &vv);
         m.reuse = blocks.iter().flatten().all(|b| b.map_or(true, |b| b.reuse));
         Ok(m)
     }
@@ -269,15 +306,15 @@ impl Csc {
         }
         let amax = self.vals.iter().fold(0.0f64, |m, v| m.max(v.abs()));
         let tol = 1e-12 * amax;
-        for j in 0..self.ncols {
-            for k in self.colptr[j]..self.colptr[j + 1] {
-                let i = self.rowidx[k];
-                if i <= j {
+        for i in 0..self.nrows {
+            for k in self.rowptr[i]..self.rowptr[i + 1] {
+                let j = self.colidx[k];
+                if j <= i {
                     continue;
                 }
-                let col = &self.rowidx[self.colptr[i]..self.colptr[i + 1]];
-                let other = match col.binary_search(&j) {
-                    Ok(p) => self.vals[self.colptr[i] + p],
+                let row = &self.colidx[self.rowptr[j]..self.rowptr[j + 1]];
+                let other = match row.binary_search(&i) {
+                    Ok(p) => self.vals[self.rowptr[j] + p],
                     Err(_) => 0.0,
                 };
                 if (self.vals[k] - other).abs() > tol {
@@ -290,8 +327,8 @@ impl Csc {
 
     fn fingerprint(&self) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.colptr.hash(&mut h);
-        self.rowidx.hash(&mut h);
+        self.rowptr.hash(&mut h);
+        self.colidx.hash(&mut h);
         h.finish()
     }
 
@@ -330,7 +367,9 @@ impl Csc {
             }
         }
         SYMBOLIC_BUILT.fetch_add(1, Ordering::Relaxed);
-        let sym = std::sync::Arc::new(Symbolic::analyze(self.nrows, &self.colptr, &self.rowidx));
+        // the analysis works on the pattern of A + A^T: the CSR arrays of A
+        // (= the CSC arrays of A^T) give the same graph as those of A
+        let sym = std::sync::Arc::new(Symbolic::analyze(self.nrows, &self.rowptr, &self.colidx));
         let mut c = DIRECT_CACHE.lock().unwrap();
         if c.len() >= SYMBOLIC_CACHE_SIZE {
             c.remove(0);
@@ -349,9 +388,11 @@ impl Csc {
         let sym = self.direct_symbolic();
         NUMERIC_FACTORIZATIONS.fetch_add(1, Ordering::Relaxed);
         let x = if chol {
-            crate::direct::CholFactor::factor(sym, &self.colptr, &self.rowidx, &self.vals)?.solve(b)
+            // the CSR arrays of A are the CSC arrays of A^T, which equals A
+            // (up to the rounding is_symmetric allows)
+            crate::direct::CholFactor::factor(sym, &self.rowptr, &self.colidx, &self.vals)?.solve(b)
         } else {
-            let f = crate::direct::LuFactor::factor(sym, &self.colptr, &self.rowidx, &self.vals)?;
+            let f = crate::direct::LuFactor::factor_csr(sym, &self.rowptr, &self.colidx, &self.vals)?;
             self.refine(b, |r| f.solve(r))
         };
         if x.iter().any(|v| !v.is_finite()) {

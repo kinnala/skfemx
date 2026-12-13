@@ -57,10 +57,10 @@ def test_composite_dofnames_match():
 def _scipy(M):
     import scipy.sparse as sp
     M = M.evaluate() if hasattr(M, "evaluate") else M
-    if hasattr(M, "csc"):
-        d, i, p = M.csc()
-        return sp.csc_matrix((np.asarray(d), np.asarray(i), np.asarray(p)), shape=M.shape)
-    return sp.csc_matrix(M)
+    if hasattr(M, "csr"):
+        d, i, p = M.csr()
+        return sp.csr_matrix((np.asarray(d), np.asarray(i), np.asarray(p)), shape=M.shape)
+    return sp.csr_matrix(M)
 
 
 @pytest.mark.parametrize("Ms, Es, n", [("MeshTri", "ElementTriP1", 7), ("MeshTet", "ElementTetP1", 4), ("MeshQuad", "ElementQuad1", 7)])

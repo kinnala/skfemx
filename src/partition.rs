@@ -1,4 +1,4 @@
-//! Partitioned, race-free assembly straight into CSC storage.
+//! Partitioned, race-free assembly straight into CSR storage.
 //!
 //! The integration items of a basis are split into `B` compact blocks by
 //! recursive coordinate bisection, where `B = clamp(nitems / per, 1, 256)`
@@ -9,6 +9,8 @@
 //! written by no other block, so all blocks assemble their interior items at
 //! the same time.  The remaining *interface* items are assembled afterwards,
 //! colour by colour, where blocks sharing a test DOF get different colours.
+//! Rows are test DOFs, so the blocks write disjoint CSR rows (the scheme of
+//! scikit-fem's cforms), and linear forms use the same partition.
 //!
 //! Every matrix or vector entry therefore receives its contributions in one
 //! fixed order (interior items of its block, then interface items colour by
@@ -34,8 +36,8 @@ const REF_WORK: usize = 64;
 const MAX_BLOCKS: usize = 256;
 /// Bisection levels with more items than this run their halves in parallel.
 const RCB_PAR_MIN: usize = 1 << 15;
-/// Columns per task when building the pattern and the position map.
-const COL_CHUNK: usize = 4096;
+/// Rows per task when building the pattern and the position map.
+const ROW_CHUNK: usize = 4096;
 
 /// Number of blocks for `nitems` items with `nb` basis functions and `nq`
 /// quadrature points each.
@@ -300,18 +302,19 @@ impl Partition {
     }
 }
 
-/// CSC pattern of a bilinear form on a basis pair, with the position of each
-/// element-matrix entry (`map[it * nv * nu + i * nu + j]`) when cached.
+/// CSR pattern of a bilinear form on a basis pair (rows = test DOFs), with
+/// the position of each element-matrix entry (`map[it * nv * nu + i * nu + j]`)
+/// when cached.
 #[derive(Debug)]
 pub struct Plan {
     pub nrows: usize,
     pub ncols: usize,
-    pub colptr: Vec<usize>,
-    pub rowidx: Vec<usize>,
+    pub rowptr: Vec<usize>,
+    pub colidx: Vec<usize>,
     pub map: Vec<u32>,
-    /// first column of the run of identical columns each column belongs to
-    /// (e.g. the components of a vector field at one node)
-    pub crep: Vec<usize>,
+    /// first row of the run of identical rows each row belongs to (e.g. the
+    /// components of a vector field at one node)
+    pub rrep: Vec<usize>,
 }
 
 impl Plan {
@@ -330,85 +333,85 @@ impl Plan {
             let e = vbasis.items[it].0;
             &vbasis.dofs.element_dofs[e * nv..(e + 1) * nv]
         };
-        // items of every trial DOF (counting sort)
-        let mut start = vec![0usize; ncols + 1];
+        // items of every test DOF (counting sort)
+        let mut start = vec![0usize; nrows + 1];
         for it in 0..nitems {
-            for &j in ud(it) {
-                start[j + 1] += 1;
+            for &i in vd(it) {
+                start[i + 1] += 1;
             }
         }
-        for j in 0..ncols {
-            start[j + 1] += start[j];
+        for i in 0..nrows {
+            start[i + 1] += start[i];
         }
-        let mut items = vec![0usize; start[ncols]];
+        let mut items = vec![0usize; start[nrows]];
         let mut next = start.clone();
         for it in 0..nitems {
-            for &j in ud(it) {
-                items[next[j]] = it;
-                next[j] += 1;
+            for &i in vd(it) {
+                items[next[i]] = it;
+                next[i] += 1;
             }
         }
         drop(next);
-        // rows of each column, chunk by chunk
-        let nchunks = ncols.div_ceil(COL_CHUNK);
+        // columns of each row, chunk by chunk
+        let nchunks = nrows.div_ceil(ROW_CHUNK);
         let parts: Vec<(Vec<usize>, Vec<usize>, Vec<usize>)> = map_range(nchunks, par, |c| {
-            let (j0, j1) = (c * COL_CHUNK, ((c + 1) * COL_CHUNK).min(ncols));
-            let mut cnt = Vec::with_capacity(j1 - j0);
-            let mut rep = Vec::with_capacity(j1 - j0);
-            let mut rows = vec![];
-            let mut col: Vec<usize> = vec![];
-            for j in j0..j1 {
-                // same items as the previous column: same rows
-                if j > j0 && items[start[j]..start[j + 1]] == items[start[j - 1]..start[j]] {
+            let (i0, i1) = (c * ROW_CHUNK, ((c + 1) * ROW_CHUNK).min(nrows));
+            let mut cnt = Vec::with_capacity(i1 - i0);
+            let mut rep = Vec::with_capacity(i1 - i0);
+            let mut cols = vec![];
+            let mut row: Vec<usize> = vec![];
+            for i in i0..i1 {
+                // same items as the previous row: same columns
+                if i > i0 && items[start[i]..start[i + 1]] == items[start[i - 1]..start[i]] {
                     let n = *cnt.last().unwrap();
-                    rows.extend_from_within(rows.len() - n..);
+                    cols.extend_from_within(cols.len() - n..);
                     cnt.push(n);
                     rep.push(*rep.last().unwrap());
                     continue;
                 }
-                rep.push(j);
-                col.clear();
-                for &it in &items[start[j]..start[j + 1]] {
-                    col.extend_from_slice(vd(it));
+                rep.push(i);
+                row.clear();
+                for &it in &items[start[i]..start[i + 1]] {
+                    row.extend_from_slice(ud(it));
                 }
-                col.sort_unstable();
-                col.dedup();
-                cnt.push(col.len());
-                rows.extend_from_slice(&col);
+                row.sort_unstable();
+                row.dedup();
+                cnt.push(row.len());
+                cols.extend_from_slice(&row);
             }
-            (cnt, rows, rep)
+            (cnt, cols, rep)
         });
         drop((items, start));
-        let mut colptr = Vec::with_capacity(ncols + 1);
-        colptr.push(0);
+        let mut rowptr = Vec::with_capacity(nrows + 1);
+        rowptr.push(0);
         let mut offs = Vec::with_capacity(nchunks);
-        let mut crep = Vec::with_capacity(ncols);
+        let mut rrep = Vec::with_capacity(nrows);
         for (cnt, _, rep) in &parts {
-            crep.extend_from_slice(rep);
-            offs.push(*colptr.last().unwrap());
+            rrep.extend_from_slice(rep);
+            offs.push(*rowptr.last().unwrap());
             for &c in cnt {
-                colptr.push(colptr.last().unwrap() + c);
+                rowptr.push(rowptr.last().unwrap() + c);
             }
         }
-        let nnz = colptr[ncols];
-        let mut rowidx = vec![0usize; nnz];
+        let nnz = rowptr[nrows];
+        let mut colidx = vec![0usize; nnz];
         {
-            let rp = SyncPtr(rowidx.as_mut_ptr());
+            let cp = SyncPtr(colidx.as_mut_ptr());
             for_each(parts.len(), par, |c| {
                 let src = &parts[c].1;
-                unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), rp.get().add(offs[c]), src.len()) };
+                unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), cp.get().add(offs[c]), src.len()) };
             });
         }
-        let mut plan = Plan { nrows, ncols, colptr, rowidx, map: vec![], crep };
+        let mut plan = Plan { nrows, ncols, rowptr, colidx, map: vec![], rrep };
         if with_map && nnz <= u32::MAX as usize {
             let len = nv * nu;
             let mut map = vec![0u32; nitems * len];
             let mp = SyncPtr(map.as_mut_ptr());
             let pl = &plan;
-            let nch = nitems.div_ceil(COL_CHUNK);
+            let nch = nitems.div_ceil(ROW_CHUNK);
             for_each(nch, par, |c| {
                 let mut pos = vec![0usize; len];
-                for it in c * COL_CHUNK..((c + 1) * COL_CHUNK).min(nitems) {
+                for it in c * ROW_CHUNK..((c + 1) * ROW_CHUNK).min(nitems) {
                     pl.positions(vd(it), ud(it), &mut pos);
                     for (t, &p) in pos.iter().enumerate() {
                         unsafe { *mp.get().add(it * len + t) = p as u32 };
@@ -420,25 +423,25 @@ impl Plan {
         plan
     }
 
-    /// Positions of the entries (vd[i], ud[j]) in `rowidx`, `out[i * nu + j]`.
+    /// Positions of the entries (vd[i], ud[j]) in `colidx`, `out[i * nu + j]`.
     #[inline]
     pub fn positions(&self, vd: &[usize], ud: &[usize], out: &mut [usize]) {
         let nu = ud.len();
-        'cols: for (j, &gj) in ud.iter().enumerate() {
-            let s = self.colptr[gj];
-            // an identical column seen earlier in this element: same offsets
-            for (jj, &gjj) in ud[..j].iter().enumerate() {
-                if self.crep[gjj] == self.crep[gj] {
-                    let sj = self.colptr[gjj];
-                    for i in 0..vd.len() {
-                        out[i * nu + j] = out[i * nu + jj] - sj + s;
+        'rows: for (i, &gi) in vd.iter().enumerate() {
+            let s = self.rowptr[gi];
+            // an identical row seen earlier in this element: same offsets
+            for (ii, &gii) in vd[..i].iter().enumerate() {
+                if self.rrep[gii] == self.rrep[gi] {
+                    let si = self.rowptr[gii];
+                    for j in 0..nu {
+                        out[i * nu + j] = out[ii * nu + j] - si + s;
                     }
-                    continue 'cols;
+                    continue 'rows;
                 }
             }
-            let col = &self.rowidx[s..self.colptr[gj + 1]];
-            for (i, &gi) in vd.iter().enumerate() {
-                out[i * nu + j] = s + col.binary_search(&gi).expect("entry outside the assembly pattern");
+            let row = &self.colidx[s..self.rowptr[gi + 1]];
+            for (j, &gj) in ud.iter().enumerate() {
+                out[i * nu + j] = s + row.binary_search(&gj).expect("entry outside the assembly pattern");
             }
         }
     }

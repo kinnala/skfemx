@@ -1,7 +1,7 @@
 """Bilinear-form assembly: skfemx vs scikit-fem (cforms when available).
 
 For every case it reports the time spent in skfemx's Rust core (element loop
-plus scatter into CSC, best run, printed under SKFEMX_PROFILE=1; with a
+plus scatter into CSR, best run, printed under SKFEMX_PROFILE=1; with a
 cached pattern this is all of the work) and the total assembly time seen
 from Python, one-shot and with ``cache=True`` (cached sparsity pattern and
 entry positions), with 1 thread and with all threads. The reference is scikit-fem master's
@@ -99,7 +99,7 @@ def worker(case, reps, lib):
                 best = min(best, time.perf_counter() - t)
             out["cached" if cache else "oneshot"] = best
         out["nnz"] = int(A.nnz)
-        d = np.asarray(A.csc()[0])
+        d = np.asarray(A.csr()[0])
         out["fro"] = float(np.sqrt(np.dot(d, d)))
     else:
         import skfem

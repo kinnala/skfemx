@@ -98,12 +98,19 @@ class LazyMatrix(Lazy):
     todense = toarray
 
     def to_scipy(self, format="csr"):
+        """scipy.sparse matrix (CSR by default, built from skfemx's own CSR
+        arrays without a format conversion; other formats via ``asformat``)."""
         import scipy.sparse as sp
         m = self.evaluate()
-        data, indices, indptr = m.csc()
-        return sp.csc_matrix((data, indices, indptr), shape=m.shape).asformat(format)
+        data, indices, indptr = m.csr()
+        A = sp.csr_matrix((data, indices, indptr), shape=m.shape)
+        # skfemx keeps rows sorted and duplicate-free
+        A.has_sorted_indices = True
+        A.has_canonical_format = True
+        return A if format == "csr" else A.asformat(format)
 
-    tocsr = to_scipy
+    def tocsr(self):
+        return self.to_scipy("csr")
 
 
 class AssembledMatrix(LazyMatrix):

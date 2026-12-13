@@ -159,15 +159,43 @@ unsafe fn lu_partial(
     Ok(npiv)
 }
 
+/// The matrix A in both orientations: column-compressed (`colptr`,
+/// `rowidx`, `vals`) for the lower parts of the fronts and row-compressed
+/// (`rowptr`, `colidx`, `rvals`) for the upper parts.
 struct Lu<'a> {
     pool: tree::BufPool,
     sym: &'a Symbolic,
     colptr: &'a [usize],
     rowidx: &'a [usize],
     vals: &'a [f64],
-    rowptr: Vec<usize>,
-    colidx: Vec<usize>,
-    rvals: Vec<f64>,
+    rowptr: &'a [usize],
+    colidx: &'a [usize],
+    rvals: &'a [f64],
+}
+
+/// The other orientation of a compressed matrix (counting sort; the indices
+/// within each output line come out sorted).
+fn flip(n: usize, ptr: &[usize], idx: &[usize], vals: &[f64]) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
+    let nnz = ptr[n];
+    let mut optr = vec![0usize; n + 1];
+    for &i in &idx[..nnz] {
+        optr[i + 1] += 1;
+    }
+    for i in 0..n {
+        optr[i + 1] += optr[i];
+    }
+    let mut fill = optr[..n].to_vec();
+    let mut oidx = vec![0usize; nnz];
+    let mut ovals = vec![0.0; nnz];
+    for j in 0..n {
+        for p in ptr[j]..ptr[j + 1] {
+            let i = idx[p];
+            oidx[fill[i]] = j;
+            ovals[fill[i]] = vals[p];
+            fill[i] += 1;
+        }
+    }
+    (optr, oidx, ovals)
 }
 
 impl Fronts for Lu<'_> {
@@ -284,28 +312,30 @@ impl Fronts for Lu<'_> {
 }
 
 impl LuFactor {
+    /// LU with threshold partial pivoting (rows of A) of the matrix given by
+    /// its column-compressed arrays.
     pub fn factor(sym: Arc<Symbolic>, colptr: &[usize], rowidx: &[usize], vals: &[f64]) -> Result<LuFactor, String> {
-        let n = sym.n;
-        // CSR of A (rows), for the upper parts of the fronts
-        let nnz = colptr[n];
-        let mut rowptr = vec![0usize; n + 1];
-        for &i in &rowidx[..nnz] {
-            rowptr[i + 1] += 1;
-        }
-        for i in 0..n {
-            rowptr[i + 1] += rowptr[i];
-        }
-        let mut fill = rowptr[..n].to_vec();
-        let mut colidx = vec![0usize; nnz];
-        let mut rvals = vec![0.0; nnz];
-        for j in 0..n {
-            for p in colptr[j]..colptr[j + 1] {
-                let i = rowidx[p];
-                colidx[fill[i]] = j;
-                rvals[fill[i]] = vals[p];
-                fill[i] += 1;
-            }
-        }
+        let (rowptr, colidx, rvals) = flip(sym.n, colptr, rowidx, vals);
+        Self::factor_both(sym, colptr, rowidx, vals, &rowptr, &colidx, &rvals)
+    }
+
+    /// The same factorization of A, given by its row-compressed arrays (how
+    /// `Csr` stores it): the column copy is built here instead of the row
+    /// copy, so pivoting and results are those of `factor` on A.
+    pub fn factor_csr(sym: Arc<Symbolic>, rowptr: &[usize], colidx: &[usize], rvals: &[f64]) -> Result<LuFactor, String> {
+        let (colptr, rowidx, vals) = flip(sym.n, rowptr, colidx, rvals);
+        Self::factor_both(sym, &colptr, &rowidx, &vals, rowptr, colidx, rvals)
+    }
+
+    fn factor_both(
+        sym: Arc<Symbolic>,
+        colptr: &[usize],
+        rowidx: &[usize],
+        vals: &[f64],
+        rowptr: &[usize],
+        colidx: &[usize],
+        rvals: &[f64],
+    ) -> Result<LuFactor, String> {
         let par = tree::par_alloc();
         let lu = Lu { pool: tree::BufPool::new(par), sym: &sym, colptr, rowidx, vals, rowptr, colidx, rvals };
         let outs = tree::run(&sym, &lu)?;

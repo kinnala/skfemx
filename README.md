@@ -202,12 +202,12 @@ also be forced explicitly with `.evaluate()`, `np.asarray(...)`, `float(...)`
   coefficients are grouped by (test, trial) component and contracted with
   only the basis functions each group touches, as one small matrix product
   per element and block, which is what keeps vector and mixed elements cheap.
-  Element matrices are added straight into CSC storage. The elements are
+  Element matrices are added straight into CSR storage. The elements are
   split into compact blocks by coordinate bisection; blocks assemble their
   interior elements simultaneously and their interface elements colour by
   colour, so no two threads ever write the same entry. With `cache=True`
   the pattern and the position of every element entry are kept.
-* **Linear algebra (`src/sparse.rs`).** A small CSC type handles sums,
+* **Linear algebra (`src/sparse.rs`).** A small CSR type handles sums,
   transposes, submatrices (condensation) and block matrices; `solve` hands the
   matrix to skfemx's sparse LU or Cholesky (`src/direct/`).
 * **Quadrature.** Gauss–Legendre tensor rules on quads and hexes, and collapsed
@@ -330,7 +330,8 @@ counts, solutions equal to 1e-9) and is 1.2 to 2.6 times faster.
 
 `assemble(..., cache=True)` (on `NonlinearForm` and `BilinearForm`) keeps the
 full element blocks, explicit zeros included, so the sparsity pattern does not
-depend on the values. The COO to CSC map is cached per basis pair, and solves
+depend on the values. The CSR pattern and the position of every element entry
+are cached per basis pair, and solves
 of such matrices, including after `+`, scaling, `.T` and `condense` with the
 same dofs, reuse the symbolic LU (or Cholesky) analysis.
 `skfemx._core.solver_stats()` reports (symbolic built, symbolic reused, numeric

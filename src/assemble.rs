@@ -5,7 +5,7 @@ use crate::form::{CompiledForm, FormKind, Term};
 use crate::mesh::{det3, Dofs, Mesh, NONE};
 use crate::quadrature::{cell_rule, facet_rule};
 use crate::partition::{Partition, Plan, SyncPtr};
-use crate::sparse::Csc;
+use crate::sparse::Csr;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -346,7 +346,7 @@ fn geom_tables(basis: &Basis) -> Vec<(Vec<f64>, Vec<[f64; 3]>)> {
 /// Output of assembling one chunk.
 
 pub enum Assembled {
-    Matrix(Csc),
+    Matrix(Csr),
     Vector(Vec<f64>),
     Scalar(f64),
 }
@@ -782,7 +782,7 @@ pub fn assemble(
             if prof {
                 eprintln!("  partition + pattern: {:.1} ms ({} blocks, {} colours)", t.elapsed().as_secs_f64() * 1e3, part.interior.len(), part.colors.len());
             }
-            let nnz = plan.rowidx.len();
+            let nnz = plan.colidx.len();
             let mut vals = crate::direct::tree::zeros_huge(nnz);
             let mut hit = if cache { vec![] } else { vec![0u8; nnz] };
             let (vp, hp) = (SyncPtr(vals.as_mut_ptr()), SyncPtr(hit.as_mut_ptr()));
@@ -817,29 +817,29 @@ pub fn assemble(
             let csc = if cache {
                 {
                 use crate::direct::tree::copy_huge;
-                Csc { nrows: plan.nrows, ncols: plan.ncols, colptr: copy_huge(&plan.colptr), rowidx: copy_huge(&plan.rowidx), vals, reuse: true }
+                Csr { nrows: plan.nrows, ncols: plan.ncols, rowptr: copy_huge(&plan.rowptr), colidx: copy_huge(&plan.colidx), vals, reuse: true }
             }
             } else {
                 let plan = Arc::try_unwrap(plan).unwrap();
-                let mut colptr = plan.colptr;
-                let mut rowidx = plan.rowidx;
+                let mut rowptr = plan.rowptr;
+                let mut colidx = plan.colidx;
                 let mut w = 0;
                 let mut s = 0;
-                for j in 0..plan.ncols {
-                    let e = colptr[j + 1];
+                for i in 0..plan.nrows {
+                    let e = rowptr[i + 1];
                     for p in s..e {
                         if hit[p] != 0 {
-                            rowidx[w] = rowidx[p];
+                            colidx[w] = colidx[p];
                             vals[w] = vals[p];
                             w += 1;
                         }
                     }
                     s = e;
-                    colptr[j + 1] = w;
+                    rowptr[i + 1] = w;
                 }
-                rowidx.truncate(w);
+                colidx.truncate(w);
                 vals.truncate(w);
-                Csc { nrows: plan.nrows, ncols: plan.ncols, colptr, rowidx, vals, reuse: false }
+                Csr { nrows: plan.nrows, ncols: plan.ncols, rowptr, colidx, vals, reuse: false }
             };
             Assembled::Matrix(csc)
         }

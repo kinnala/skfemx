@@ -1,7 +1,7 @@
 """Results must be bitwise identical for any number of threads.
 
 The same assemblies and solves run in subprocesses with RAYON_NUM_THREADS=1
-and with several threads; the SHA-256 of every matrix (CSC arrays), vector
+and with several threads; the SHA-256 of every matrix (CSR arrays), vector
 and solution must agree.
 """
 import hashlib
@@ -28,7 +28,7 @@ def h(*arrays):
     return m.hexdigest()
 
 def mat(M):
-    d, i, p = M.csc()
+    d, i, p = M.csr()
     return h(d, i, p)
 
 out = {}
@@ -47,6 +47,7 @@ for name, b, form, method in cases:
     for cache in (False, True):
         A = form.assemble(b, cache=cache).evaluate()
         out[f"{name} matrix cache={cache}"] = mat(A)
+    out[f"{name} matvec"] = h(A.matvec(np.cos(np.arange(A.shape[1]))))
     f = load.assemble(b) if b.elem.__class__.__name__ != "ElementVector" else np.ones(b.N)
     out[f"{name} vector"] = h(np.asarray(f))
     x = fx.solve(*fx.condense(form.assemble(b), np.asarray(f), D=b.get_dofs()), solver=method)

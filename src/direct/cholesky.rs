@@ -283,6 +283,10 @@ impl Fronts for Chol<'_> {
 }
 
 impl CholFactor {
+    /// Cholesky factorization of the symmetric matrix whose column-compressed
+    /// arrays are `colptr`, `rowidx`, `vals` (only the entries on and below the
+    /// diagonal are read). `Csr` passes its row arrays, which are the column
+    /// arrays of the transpose, i.e. of the same matrix.
     pub fn factor(
         sym: Arc<Symbolic>,
         colptr: &[usize],

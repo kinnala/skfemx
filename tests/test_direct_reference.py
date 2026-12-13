@@ -79,8 +79,8 @@ def test_large_against_spsolve(name):
         M, spd = poisson(fx.MeshTri().refined(5), fx.ElementTriP2()), True
     else:
         M, spd = elasticity(fx.MeshTet().refined(2), fx.ElementTetP2()), True
-    data, indices, indptr = M.csc()
-    A = sp.csc_matrix((data, indices, indptr), shape=M.shape)
+    data, indices, indptr = M.csr()
+    A = sp.csr_matrix((data, indices, indptr), shape=M.shape)
     b = np.sin(np.arange(A.shape[0]) + 1.0)
     ref = spla.spsolve(A, b)
     for method in ("lu", "auto") + (("cholesky",) if spd else ()):
@@ -144,7 +144,7 @@ def test_amd_path(amd_only, name):
     if name == "grid + dense rows":
         # dense rows are eliminated last
         assert set(perm[-3:]) == {n, n + 1, n + 2}
-    data = M.csc()[0]
+    data = M.csr()[0]
     b = np.cos(np.arange(N) + 0.5)
 
     amax = np.abs(data).max()
