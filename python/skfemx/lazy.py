@@ -430,13 +430,20 @@ def solve(A, b, x=None, I=None, solver=None, **kwargs):
     sparse direct solvers.
 
     ``solver``: ``None``/``"auto"`` (Cholesky if the matrix is symmetric, LU
-    if it is unsymmetric or not positive definite), ``"lu"``, ``"cholesky"`` or
-    a callable ``solver(scipy_matrix, b)``.
+    if it is unsymmetric or not positive definite), ``"lu"``, ``"cholesky"``,
+    ``"cg"`` or ``solver_iter_pcg(...)`` (conjugate gradients in Rust; the
+    condensed form starts from ``x`` on the free dofs), or a callable
+    ``solver(scipy_matrix, b)``.
     """
+    from .iterative import IterativeSolver
     A = as_lazy_matrix(A)
     Am = A.evaluate()
     bv = np.ascontiguousarray(evaluate(b), dtype=np.float64)
-    if callable(solver):
+    if isinstance(solver, str) and solver == "cg":
+        solver = IterativeSolver()
+    if isinstance(solver, IterativeSolver):
+        y = solver._run(Am, bv, solver._initial_guess(Am.shape[0], x, I))
+    elif callable(solver):
         y = np.asarray(solver(A.to_scipy(), bv))
     else:
         y = Am.solve(bv, solver or "auto")

@@ -7,6 +7,7 @@ pub mod bench;
 pub mod element;
 pub mod form;
 pub mod io;
+pub mod iterative;
 pub mod mesh;
 pub mod numbering;
 pub mod partition;
@@ -495,6 +496,30 @@ impl PySparse {
         let m = method.to_string();
         let x = py.detach(move || a.solve(&b, &m)).map_err(err)?;
         Ok(x.into_pyarray(py))
+    }
+    /// Conjugate gradients (Jacobi-preconditioned unless `jacobi=False`),
+    /// threaded over row blocks: (x, iterations, relative residual, converged).
+    /// `maxiter` defaults to 10 n.
+    #[pyo3(signature = (b, x0=None, rtol=1e-8, atol=0.0, maxiter=None, jacobi=true))]
+    fn cg<'py>(
+        &self,
+        py: Python<'py>,
+        b: PyReadonlyArray1<f64>,
+        x0: Option<PyReadonlyArray1<f64>>,
+        rtol: f64,
+        atol: f64,
+        maxiter: Option<usize>,
+        jacobi: bool,
+    ) -> PyResult<(Bound<'py, PyArray1<f64>>, usize, f64, bool)> {
+        let b = b.as_slice()?.to_vec();
+        let x0 = match x0 {
+            Some(v) => Some(v.as_slice()?.to_vec()),
+            None => None,
+        };
+        let a = Arc::clone(&self.inner);
+        let maxiter = maxiter.unwrap_or(10 * a.nrows.max(1));
+        let info = py.detach(move || iterative::pcg(&a, &b, x0.as_deref(), rtol, atol, maxiter, jacobi)).map_err(err)?;
+        Ok((info.x.into_pyarray(py), info.iterations, info.residual, info.converged))
     }
     /// (ordering, nnz(L), predicted flops, supernodes) of skfemx's symbolic analysis
     fn symbolic_info(&self) -> (String, usize, f64, usize) {

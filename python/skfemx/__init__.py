@@ -13,6 +13,7 @@ from .element import (
     ElementTetP1, ElementTetP2, ElementTriP1, ElementTriP2, ElementVector,
 )
 from .forms import BilinearForm, Functional, LinearForm, NonlinearForm
+from .iterative import IterativeSolver, build_pc_diag, solver_iter_pcg
 from .lazy import asm, bmat, concatenate, condense, enforce, evaluate, solve
 from .mesh import Mesh, MeshHex, MeshHex1, MeshQuad, MeshQuad1, MeshTet, MeshTet1, MeshTri, MeshTri1
 
@@ -25,4 +26,5 @@ __all__ = [
     "Basis", "CellBasis", "FacetBasis", "DofsView",
     "BilinearForm", "LinearForm", "Functional", "NonlinearForm",
     "asm", "bmat", "concatenate", "condense", "enforce", "evaluate", "solve", "helpers",
+    "solver_iter_pcg", "build_pc_diag", "IterativeSolver",
 ]

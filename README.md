@@ -216,8 +216,8 @@ also be forced explicitly with `.evaluate()`, `np.asarray(...)`, `float(...)`
 
 ## Verification
 
-`pytest tests` (297 tests natively with SciPy, scikit-fem master and meshio;
-218 in Pyodide with SciPy and scikit-fem; 165 in Pyodide with NumPy only):
+`pytest tests` (320 tests natively with SciPy, scikit-fem master and meshio;
+241 in Pyodide with SciPy and scikit-fem; 174 in Pyodide with NumPy only):
 
 * agreement with scikit-fem to ~1e-12 on identical meshes for all 8 elements,
   with and without facet terms;
@@ -259,6 +259,49 @@ Rough timings on a 2-core sandbox (assembly / solve, in seconds):
 | Tri P2, refined 7× | 66 049 | 0.13 / 0.89 | 0.10 / 0.47 |
 | Hex Q2, refined 4× | 35 937 | 16.9 / 15.6 | 2.5 / 4.4 |
 | Tet P2, refined 4× | 30 481 | 0.43 / 11.0 | 0.58 / 3.6 |
+
+## Solvers
+
+`solve(A, b, ...)` (and `solve(*condense(...))`) chooses between:
+
+* **Direct** (default): `solver=None`/`"auto"` (Cholesky for symmetric
+  matrices, LU otherwise or if Cholesky fails), `"lu"` or `"cholesky"`.
+  Robust for any nonsingular matrix and fast for 2D and moderate 3D problems;
+  see the next section.
+* **Conjugate gradients**: `solver="cg"`, or `solver_iter_pcg(rtol=1e-8,
+  atol=0.0, maxiter=None, pc="diag", x0=None, verbose=False)` for settings
+  (names as in scikit-fem; `pc=build_pc_diag(A)` and the callable form
+  `solver(scipy_matrix, b)` work too). Diagonally (Jacobi) preconditioned CG
+  in Rust, threaded over matrix rows with results identical for any number
+  of threads, and without scipy. With `condense(A, b, x=x, D=D)` it starts
+  from `x` on the free dofs, so Newton iterations and time stepping that
+  pass the previous state get a warm start. `solver.last_info` holds the
+  iteration count, the relative residual and whether it converged; not
+  converging within `maxiter` (default 10 n) gives a `RuntimeWarning` and the
+  last iterate, a matrix that is not symmetric positive definite a
+  `ValueError`.
+
+Use CG for large symmetric positive definite 3D problems, when memory is
+tight, or when a good initial guess is at hand. Jacobi-preconditioned CG
+needs many iterations on fine meshes (the count grows like 1/h), so it does
+not replace the direct solver on small, 2D or ill-conditioned problems.
+Stronger preconditioners (incomplete factorizations, algebraic multigrid)
+are not implemented yet.
+
+Time to rtol = 1e-8 in ms (`benchmarks/iterative.py`, 4-core x86-64 VM, 1 / 4
+threads; Cholesky one-shot includes the analysis):
+
+| Problem | dofs | CG iterations | CG | Cholesky one-shot | Cholesky, analysis reused |
+|---|---|---|---|---|---|
+| Poisson P1, tetrahedra, 36³ | 39 304 | 84 | 32 / 23 | 321 / 206 | 205 / 101 |
+| Poisson P1, tetrahedra, refined 6× | 206 367 | 220 | 818 / 287 | 10 302 / 5 567 | 5 529 / 1 955 |
+| Poisson P2, tetrahedra, 17³ | 29 791 | 94 | 59 / 33 | 581 / 346 | 413 / 185 |
+| Elasticity Q1, hexahedra, refined 4× | 10 125 | 44 | 28 / 28 | 179 / 132 | 127 / 75 |
+| Poisson P1, triangles, refined 8× | 65 025 | 468 | 267 / 158 | 111 / 99 | 42 / 27 |
+
+The iteration counts equal those of scipy's `cg` with scikit-fem's
+`build_pc_diag`. For the 206k-dof problem, the Cholesky solve adds 977 MiB
+to the peak memory; CG adds five work vectors (8 MB).
 
 ## Sparse direct solvers
 
@@ -424,3 +467,5 @@ included in the wheels.
   and mixed-cell meshes.
 * Streaming VTU output for very large results.
 * Workbench: a file tree for outputs, and opening VTU results in the viewer.
+* Stronger preconditioners for `solver_iter_pcg`: incomplete Cholesky / ILU
+  and algebraic multigrid.

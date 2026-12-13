@@ -1,8 +1,9 @@
 """Results must be bitwise identical for any number of threads.
 
 The same assemblies and solves run in subprocesses with RAYON_NUM_THREADS=1
-and with several threads; the SHA-256 of every matrix (CSR arrays), vector
-and solution must agree.
+and with several threads; the SHA-256 of every matrix (CSR arrays), vector,
+matrix-vector product and solution (direct and conjugate gradients) and the
+CG iteration counts must agree.
 """
 import hashlib
 import json
@@ -53,6 +54,10 @@ for name, b, form, method in cases:
     x = fx.solve(*fx.condense(form.assemble(b), np.asarray(f), D=b.get_dofs()), solver=method)
     out[f"{name} solution"] = h(np.asarray(x))
     out[f"{name} topology"] = h(b.mesh.facets, b.mesh.t2f, b.mesh.f2t)
+    sv = fx.solver_iter_pcg(rtol=1e-10)
+    x = fx.solve(*fx.condense(form.assemble(b), np.asarray(f), D=b.get_dofs()), solver=sv)
+    out[f"{name} cg solution"] = h(np.asarray(x))
+    out[f"{name} cg iterations"] = sv.last_info["iterations"]
 
 b = fx.Basis(fx.MeshTri().refined(5), fx.ElementVector(fx.ElementTriP2()) * fx.ElementTriP1(), intorder=4)
 A = stokes.assemble(b)
