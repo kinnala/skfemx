@@ -198,10 +198,15 @@ also be forced explicitly with `.evaluate()`, `np.asarray(...)`, `float(...)`
   also checked: one that is not bilinear (or linear) is rejected with a clear
   error. Coefficients, which depend only on `x`, `n`, `h` and interpolated
   fields, become a register tape evaluated over batches of quadrature points.
-* **Assembly (`src/assemble.rs`).** Elements are processed in chunks of 128
-  (in parallel with rayon on native builds, serially on Emscripten). The
-  tabulated coefficients are contracted with only the basis functions that each
-  coefficient touches, which is what keeps vector and mixed elements cheap.
+* **Assembly (`src/assemble.rs`, `src/partition.rs`).** The tabulated
+  coefficients are grouped by (test, trial) component and contracted with
+  only the basis functions each group touches, as one small matrix product
+  per element and block, which is what keeps vector and mixed elements cheap.
+  Element matrices are added straight into CSC storage. The elements are
+  split into compact blocks by coordinate bisection; blocks assemble their
+  interior elements simultaneously and their interface elements colour by
+  colour, so no two threads ever write the same entry. With `cache=True`
+  the pattern and the position of every element entry are kept.
 * **Linear algebra (`src/sparse.rs`).** A small CSC type handles sums,
   transposes, submatrices (condensation) and block matrices; `solve` hands the
   matrix to skfemx's sparse LU or Cholesky (`src/direct/`).
@@ -211,8 +216,8 @@ also be forced explicitly with `.evaluate()`, `np.asarray(...)`, `float(...)`
 
 ## Verification
 
-`pytest tests` (293 tests natively with SciPy, scikit-fem master and meshio;
-215 in Pyodide with SciPy and scikit-fem; 165 in Pyodide with NumPy only):
+`pytest tests` (297 tests natively with SciPy, scikit-fem master and meshio;
+218 in Pyodide with SciPy and scikit-fem; 165 in Pyodide with NumPy only):
 
 * agreement with scikit-fem to ~1e-12 on identical meshes for all 8 elements,
   with and without facet terms;
@@ -229,7 +234,23 @@ also be forced explicitly with `.evaluate()`, `np.asarray(...)`, `float(...)`
   payloads equal to scikit-fem's; the Workbench examples.
 
 The full suite passes for both the parallel build and the serial build
-(`--no-default-features`, which is the code path Pyodide uses).
+(`--no-default-features`, which is the code path Pyodide uses), and with
+`RAYON_NUM_THREADS=1`.
+
+### Threads
+
+Native builds use rayon's global thread pool (feature `parallel`, on by
+default) for assembly, mesh topology, the numeric factorizations (subtrees
+of the elimination tree in parallel, large dense updates split over
+threads) and the choice of fill-reducing ordering. Set
+`RAYON_NUM_THREADS` to limit the threads. Small problems stay on one
+thread, as do Pyodide builds, which have no threads.
+
+Results do not depend on the number of threads: matrices, vectors, factors
+and solutions are bitwise identical for any thread count and equal to the
+serial build, because every sum is formed in an order fixed by the problem
+alone (`tests/test_determinism.py` compares hashes across thread counts).
+DOF, facet and edge numbering are the same as without threads.
 
 Rough timings on a 2-core sandbox (assembly / solve, in seconds):
 
@@ -290,7 +311,9 @@ SciPy's `spsolve` (SuperLU):
 
 The LU is 2–3× faster than `spsolve` both in Pyodide and natively. Wasm
 timings are from Pyodide 314 under Node 22, native ones from a 4-core x86-64 VM
-with AVX-512; the solvers are single-threaded in both. The VM is noisy, so
+with AVX-512; the solvers ran single-threaded in both (the native
+factorizations are multithreaded now, see
+`benchmarks/scaling.py`). The VM is noisy, so
 timings vary by about 20%. `tests/test_direct.py` covers random
 unsymmetric matrices, zero diagonals (delayed pivots), saddle points with a
 zero block, disconnected and dense-row patterns, and singular/indefinite
