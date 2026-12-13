@@ -267,10 +267,13 @@ impl CholFactor {
             let k = sym.sn_start[s + 1] - sym.sn_start[s];
             poff[s + 1] = poff[s] + (k + sym.sn_rows[s].len()) * k;
         }
+        // panels are written almost entirely: huge pages cost little memory
+        // and save page faults and TLB misses, serially too
+        let par = tree::par_alloc();
         let mut panels = vec![0.0; poff[ns]];
         super::tree::advise_huge(&mut panels);
         let pp = tree::Ptrs(panels.as_mut_ptr());
-        tree::run(&sym, &Chol { pool: tree::BufPool::new(), sym: &sym, panels: pp, poff: &poff, colptr, rowidx, vals })?;
+        tree::run(&sym, &Chol { pool: tree::BufPool::new(par), sym: &sym, panels: pp, poff: &poff, colptr, rowidx, vals })?;
         Ok(CholFactor { sym, panels, poff })
     }
 

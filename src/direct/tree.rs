@@ -87,6 +87,19 @@ unsafe impl<D: Copy> Sync for Ptrs<D> {}
 /// first factorization spent more time in the kernel than in arithmetic.
 pub struct BufPool {
     free: std::sync::Mutex<(Vec<Vec<Vec<f64>>>, usize)>,
+    /// serial factorization: plain lazily zeroed allocations (see `par_alloc`)
+    lazy: bool,
+}
+
+/// Whether the factorizations allocate for parallel fronts.  With threads,
+/// temporary buffers come from a pool and large ones request huge pages:
+/// fresh memory faulted in by several threads at once was the bottleneck.
+/// Serially, contribution blocks use `vec![0.0; n]`, which lets the OS zero
+/// pages lazily, so parts that are never touched (their upper triangles)
+/// never become resident; this keeps the serial peak memory close to what
+/// it was.  Values are the same either way.
+pub fn par_alloc() -> bool {
+    crate::parallel_threads() > 1
 }
 
 /// Bytes kept in a pool at most; beyond it, freed buffers go back to malloc.
@@ -98,12 +111,12 @@ const POOL_MAX_BYTES: usize = 1 << 27;
 const POOL_MIN_LEN: usize = 1 << 14;
 
 impl BufPool {
-    pub fn new() -> BufPool {
-        BufPool { free: std::sync::Mutex::new((vec![Vec::new(); 64], 0)) }
+    pub fn new(par: bool) -> BufPool {
+        BufPool { free: std::sync::Mutex::new((vec![Vec::new(); 64], 0)), lazy: !par }
     }
     /// A zeroed vector of length `len`.
     pub fn zeros(&self, len: usize) -> Vec<f64> {
-        if len < POOL_MIN_LEN {
+        if self.lazy || len < POOL_MIN_LEN {
             return vec![0.0; len];
         }
         let class = len.next_power_of_two().trailing_zeros() as usize;
@@ -134,7 +147,7 @@ impl BufPool {
     /// Give back a buffer obtained from `zeros`.
     pub fn give(&self, v: Vec<f64>) {
         let cap = v.capacity();
-        if cap < POOL_MIN_LEN || !cap.is_power_of_two() {
+        if self.lazy || cap < POOL_MIN_LEN || !cap.is_power_of_two() {
             return;
         }
         let mut g = self.free.lock().unwrap();
@@ -147,7 +160,7 @@ impl BufPool {
 
 impl Default for BufPool {
     fn default() -> Self {
-        Self::new()
+        Self::new(par_alloc())
     }
 }
 

@@ -306,7 +306,8 @@ impl LuFactor {
                 fill[i] += 1;
             }
         }
-        let lu = Lu { pool: tree::BufPool::new(), sym: &sym, colptr, rowidx, vals, rowptr, colidx, rvals };
+        let par = tree::par_alloc();
+        let lu = Lu { pool: tree::BufPool::new(par), sym: &sym, colptr, rowidx, vals, rowptr, colidx, rvals };
         let outs = tree::run(&sym, &lu)?;
         let delayed = outs.iter().map(|o| o.1).sum();
         let fronts = outs.into_iter().map(|o| o.0).collect();
