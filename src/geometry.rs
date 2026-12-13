@@ -730,9 +730,17 @@ mod tests {
             let a = mat(flat.clone(), 2);
             let b = mat(tri3d(&rotation(), 1.0), 3);
             assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-12), "{spec}");
-            // scaled by 2: mass x4, stiffness unchanged
+            // scaled by 2 in 3D against the planar triangles scaled by 2:
+            // the same matrices, and for the stiffness part (planar, scale 1
+            // vs 2) the same values, as the 2D stiffness is scale invariant
+            let flat2 = {
+                let p: Vec<f64> = flat.p.iter().map(|x| 2.0 * x).collect();
+                Mesh::new(CellType::Tri, 2, p, flat.t.clone()).unwrap()
+            };
             let c = mat(tri3d(&rotation(), 2.0), 3);
-            assert!(a.iter().zip(&c).all(|(x, _)| x.is_finite()));
+            let d = mat(flat2, 2);
+            assert!(c.iter().zip(&d).all(|(x, y)| (x - y).abs() < 1e-11), "{spec} scaled");
+            assert!(c.iter().zip(&a).any(|(x, y)| (x - y).abs() > 1e-3), "{spec}: the mass part scales");
         }
     }
 

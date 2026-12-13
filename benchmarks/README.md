@@ -8,6 +8,7 @@
 | `metis_ordering.py` | fill-reducing orderings for the Cholesky on 3D meshes: auto, BFS nested dissection, built-in METIS, AMD | `pymetis` (optional reference) |
 | `scaling.py` | thread scaling stage by stage (mesh, topology, dofs, assembly, condense, analysis, factorization, solve), one subprocess per thread count (`RAYON_NUM_THREADS`), with a SHA-256 of each solution to check bitwise determinism; `--json` | — |
 | `iterative.py` | conjugate gradients (Jacobi) vs Cholesky (one-shot and with reused analysis) for 1..N threads, scipy `cg` + `build_pc_diag` as the iteration-count reference; `--memory` for peak RSS | scikit-fem for the reference (optional) |
+| `curved.py` | assembly on quadratic (MeshTet2, MeshTri2 sphere) and surface meshes against linear meshes of the same size and scikit-fem | scikit-fem master (optional) |
 | `assembly.py` | bilinear-form assembly (time in the Rust core, one-shot, `cache=True`) for 1 and N threads, against scikit-fem's `cforms` (or plain scikit-fem) | scikit-fem master + C compiler for `cforms` (optional) |
 | `../examples/matbench.py` | material-model derivatives: symbolic tape vs dual numbers vs num-dual vs analytic | a build with `--features bench` |
 

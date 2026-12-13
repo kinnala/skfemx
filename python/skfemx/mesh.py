@@ -717,7 +717,8 @@ def _init_sphere(cls, nrefs=3):
         tet = MeshTet1.init_tensor(x, x, x)._core
         f = tet.facets()[:, tet.boundary_facets()]
         ix, inv = np.unique(f, return_inverse=True)
-        rs = _core.Mesh("tri", np.ascontiguousarray(tet.p()[:, ix]), np.ascontiguousarray(inv.reshape(f.shape)))
+        rs = _core.Mesh("tri", np.ascontiguousarray(tet.p()[:, ix]),
+                        np.ascontiguousarray(inv.reshape(f.shape), dtype=np.int64))
         for _ in range(nrefs):
             rs = rs.refined(1)
             rs = _core.Mesh("tri", np.ascontiguousarray(rs.p() / np.linalg.norm(rs.p(), axis=0)), rs.t())

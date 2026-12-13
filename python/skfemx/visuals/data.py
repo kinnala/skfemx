@@ -532,8 +532,11 @@ def sample(obj, x=None, nrefs=None, elements=None, **kwargs):
                 deg = max(deg, _degree(b.elem.maxdeg, kind))
         nrefs = _default_nrefs(deg)
         if getattr(mesh, "_quadratic", False):
-            # curved cells: enough subdivisions for visibly smooth edges
-            nrefs = max(nrefs, 3 if _DIM[kind] <= 2 else 2)
+            # curved cells: more subdivisions for visibly smooth edges (up to
+            # 3 levels), as long as the plot stays below ~50k sub-cells
+            per = 2 ** _DIM[kind]
+            budget = int(np.floor(np.log(max(50000 / max(len(tind), 1), 1.0)) / np.log(per)))
+            nrefs = max(nrefs, min(3, budget))
     R = _subdivision(kind, int(nrefs))
     X = np.ascontiguousarray(R.p)
     nloc, nsub, nel = X.shape[1], R.t.shape[1], len(tind)
