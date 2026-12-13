@@ -10,7 +10,8 @@ import numpy as np
 from .. import _core
 
 # scikit-fem / meshio cell type names
-MESHIO_TYPES = {"triangle": "tri", "quad": "quad", "tetra": "tet", "hexahedron": "hex"}
+MESHIO_TYPES = {"line": "line", "triangle": "tri", "quad": "quad", "tetra": "tet", "hexahedron": "hex",
+                "triangle6": "tri", "quad9": "quad", "tetra10": "tet", "hexahedron27": "hex"}
 
 
 def read_bytes(source):
@@ -74,12 +75,18 @@ def to_mesh(d, read_data=False):
 
 
 def _to_mesh(d):
-    from ..mesh import MeshHex1, MeshQuad1, MeshTet1, MeshTri1
-    cls = {"tri": MeshTri1, "quad": MeshQuad1, "tet": MeshTet1, "hex": MeshHex1}[d["cell_type"]]
-    m = cls(d["p"], d["t"])
+    from .. import mesh as M
+    if d.get("quadratic"):
+        cls = {"tri": M.MeshTri2, "quad": M.MeshQuad2, "tet": M.MeshTet2, "hex": M.MeshHex2}[d["cell_type"]]
+    else:
+        cls = {"line": M.MeshLine1, "tri": M.MeshTri1, "quad": M.MeshQuad1, "tet": M.MeshTet1,
+               "hex": M.MeshHex1}[d["cell_type"]]
     if "mesh" in d:
-        m._rs_base = d["mesh"]
+        rs = d["mesh"]
+        m = cls(_source=lambda: rs, _gdim=rs.gdim)
+        m._rs_base = rs
         return m
+    m = cls(d["p"], d["t"])
     if d.get("boundaries"):
         oris = d.get("orientations") or {}
         from ..mesh import _Oriented
@@ -141,7 +148,9 @@ def fields(data, n, nv, what, mesh_dim):
 
 def write(fmt, mesh, point_data=None, cell_data=None, binary=False, compress=False, skfem_tags=True):
     mesh = as_mesh(mesh)
-    pd = fields(point_data, mesh.nvertices, mesh.nvertices, "point", mesh.gdim())
+    # quadratic meshes are written with all their nodes as points
+    npts = mesh.doflocs.shape[1] if getattr(mesh, "_quadratic", False) else mesh.nvertices
+    pd = fields(point_data, npts, npts, "point", mesh.gdim())
     cd = fields(cell_data, mesh.nelements, mesh.nvertices, "cell", mesh.gdim())
     return _core.write_mesh(fmt, mesh._core, pd, cd, binary, compress, skfem_tags)
 

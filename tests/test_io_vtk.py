@@ -202,12 +202,19 @@ def test_legacy_51_binary():
     assert np.array_equal(m.subdomains["a"], [1])
 
 
-def test_quadratic_vtk_warns():
+def test_quadratic_vtk():
+    """VTK quadratic triangles make a MeshTri2; serendipity quadrilaterals
+    (type 23) are read as their corners, with a warning."""
     s = (b"# vtk DataFile Version 4.2\nt\nASCII\nDATASET UNSTRUCTURED_GRID\nPOINTS 6 double\n"
          b"0 0 0 1 0 0 0 1 0 .5 0 0 .5 .5 0 0 .5 0\nCELLS 1 7\n6 0 1 2 3 4 5\nCELL_TYPES 1\n22\n")
+    m = Mesh.load(s)
+    assert type(m).__name__ == "MeshTri2" and m.nvertices == 3 and m.nelements == 1
+    assert m.doflocs.shape == (2, 6)
+    s8 = (b"# vtk DataFile Version 4.2\nt\nASCII\nDATASET UNSTRUCTURED_GRID\nPOINTS 8 double\n"
+          b"0 0 0 1 0 0 1 1 0 0 1 0 .5 0 0 1 .5 0 .5 1 0 0 .5 0\nCELLS 1 9\n8 0 1 2 3 4 5 6 7\nCELL_TYPES 1\n23\n")
     with pytest.warns(UserWarning, match="corner nodes"):
-        m = Mesh.load(s)
-    assert m.nvertices == 3 and m.nelements == 1
+        m = Mesh.load(s8)
+    assert type(m).__name__ == "MeshQuad1" and m.nvertices == 4 and m.nelements == 1
 
 
 def test_errors():

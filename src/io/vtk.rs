@@ -2,7 +2,7 @@
 //! VTK >= 5.1 cell layouts) and XML `.vtu` (ascii, base64 binary and
 //! appended raw/base64 data arrays, optionally zlib-compressed).
 
-use super::{encode_tags, file_cell, fmt_f64, parse_f64, Block, BlockTags, Cursor, Field, Kind, Raw};
+use super::{encode_tags, file_cell, file_points, fmt_f64, parse_f64, quadratic_order, Block, BlockTags, Cursor, Field, Kind, Raw};
 use crate::mesh::Mesh;
 use std::fmt::Write as _;
 
@@ -43,6 +43,17 @@ fn cell_type(t: i64) -> Result<(Kind, usize, bool), String> {
     })
 }
 
+/// VTK cell type of the cells of a mesh (quadratic: 22, 28, 24, 29).
+fn mesh_vtk_type(mesh: &Mesh) -> u8 {
+    match (mesh.quadratic.is_some(), Kind::of_cell(mesh.cell)) {
+        (true, Kind::Tri) => 22,
+        (true, Kind::Quad) => 28,
+        (true, Kind::Tet) => 24,
+        (true, Kind::Hex) => 29,
+        (_, k) => vtk_type(k),
+    }
+}
+
 fn vtk_type(k: Kind) -> u8 {
     match k {
         Kind::Line => 3,
@@ -69,7 +80,7 @@ fn blocks_from_cells(raw: &mut Raw, offsets: &[usize], conn: &[usize], types: &[
         let nc = kind.ncorners();
         let new = raw.blocks.last().map_or(true, |b| b.kind != kind);
         if new {
-            raw.blocks.push(Block { kind, n: 0, conn: vec![], tags: BlockTags::None, ids: vec![], high_order: false, extra: vec![] });
+            raw.blocks.push(Block { kind, n: 0, conn: vec![], tags: BlockTags::None, ids: vec![], high_order: false, extra: vec![], nodes: vec![] });
         }
         let b = raw.blocks.last_mut().unwrap();
         b.n += 1;
@@ -79,6 +90,9 @@ fn blocks_from_cells(raw: &mut Raw, offsets: &[usize], conn: &[usize], types: &[
                 return Err("VTK cell with too few nodes".into());
             }
             b.conn.extend_from_slice(&conn[s..s + nc]);
+            if let Some(o) = quadratic_order(kind, e - s, false) {
+                b.nodes.extend(o.iter().map(|&i| conn[s + i]));
+            }
         }
     }
     let np = raw.points.len();
@@ -333,30 +347,25 @@ pub fn read_legacy(bytes: &[u8], data: bool) -> Result<Raw, String> {
 }
 
 pub fn write_legacy(mesh: &Mesh, point_data: &[Field], cell_data: &[Field], binary: bool, tags: bool) -> Result<Vec<u8>, String> {
-    let nv = mesh.nverts();
+    let fp = file_points(mesh);
+    let nv = fp.len();
     let ne = mesh.nelems();
-    let nvc = mesh.nvc();
+    let nvc = mesh.geometry().nn;
     let mut o: Vec<u8> = Vec::with_capacity(64 * (nv + ne));
     let mut s = String::new();
     let _ = write!(s, "# vtk DataFile Version 4.2\nskfemx\n{}\nDATASET UNSTRUCTURED_GRID\nPOINTS {nv} double\n", if binary { "BINARY" } else { "ASCII" });
     o.extend_from_slice(s.as_bytes());
-    let dim = mesh.gdim;
-    let mut pts = Vec::with_capacity(3 * nv);
-    for v in 0..nv {
-        for d in 0..3 {
-            pts.push(if d < dim { mesh.p[v * dim + d] } else { 0.0 });
-        }
-    }
+    let pts: Vec<f64> = fp.iter().flatten().copied().collect();
     put_f64(&mut o, &pts, 3, binary);
     put_str(&mut o, &format!("CELLS {ne} {}\n", ne * (nvc + 1)));
     let mut cells: Vec<i64> = Vec::with_capacity(ne * (nvc + 1));
     for e in 0..ne {
         cells.push(nvc as i64);
-        cells.extend(file_cell(mesh, e).iter().map(|&v| v as i64));
+        cells.extend(file_cell(mesh, e, false).iter().map(|&v| v as i64));
     }
     put_i32(&mut o, &cells, nvc + 1, binary);
     put_str(&mut o, &format!("CELL_TYPES {ne}\n"));
-    let ty = vtk_type(Kind::of_cell(mesh.cell)) as i64;
+    let ty = mesh_vtk_type(mesh) as i64;
     put_i32(&mut o, &vec![ty; ne], 1, binary);
     let mut cd: Vec<Field> = cell_data.to_vec();
     if tags {
@@ -867,10 +876,10 @@ fn xml_escape(s: &str) -> String {
 }
 
 pub fn write_xml(mesh: &Mesh, point_data: &[Field], cell_data: &[Field], binary: bool, compress: bool, tags: bool) -> Result<Vec<u8>, String> {
-    let nv = mesh.nverts();
+    let fp = file_points(mesh);
+    let nv = fp.len();
     let ne = mesh.nelems();
-    let nvc = mesh.nvc();
-    let dim = mesh.gdim;
+    let nvc = mesh.geometry().nn;
     let compress = compress && binary;
     let mut w = XmlWriter { o: Vec::with_capacity(48 * (nv + ne)), binary, compress };
     let comp = if compress { " compressor=\"vtkZLibDataCompressor\"" } else { "" };
@@ -880,19 +889,14 @@ pub fn write_xml(mesh: &Mesh, point_data: &[Field], cell_data: &[Field], binary:
         )
         .as_bytes(),
     );
-    let mut pts = Vec::with_capacity(3 * nv);
-    for v in 0..nv {
-        for d in 0..3 {
-            pts.push(if d < dim { mesh.p[v * dim + d] } else { 0.0 });
-        }
-    }
+    let pts: Vec<f64> = fp.iter().flatten().copied().collect();
     w.f64s("Points", 3, &pts);
     w.o.extend_from_slice(b"</Points>\n<Cells>\n");
-    let conn: Vec<i64> = (0..ne).flat_map(|e| file_cell(mesh, e)).map(|v| v as i64).collect();
+    let conn: Vec<i64> = (0..ne).flat_map(|e| file_cell(mesh, e, false)).map(|v| v as i64).collect();
     w.ints("connectivity", "Int64", nvc, &conn);
     let offs: Vec<i64> = (1..=ne).map(|e| (e * nvc) as i64).collect();
     w.ints("offsets", "Int64", 1, &offs);
-    w.ints("types", "UInt8", 1, &vec![vtk_type(Kind::of_cell(mesh.cell)) as i64; ne]);
+    w.ints("types", "UInt8", 1, &vec![mesh_vtk_type(mesh) as i64; ne]);
     w.o.extend_from_slice(b"</Cells>\n");
     let mut cd: Vec<Field> = cell_data.to_vec();
     if tags {
