@@ -16,11 +16,12 @@ thread_local! {
 
 pub struct CholFactor {
     pub sym: Arc<Symbolic>,
-    /// all panels in one allocation: supernode s has the dense (k + m) x k
-    /// panel, column-major, at poff[s]..poff[s + 1]
-    panels: Vec<f64>,
-    poff: Vec<usize>,
+    /// supernode s has the dense (k + m) x k panel, column-major
+    panels: Vec<Vec<f64>>,
 }
+
+/// Panels with at least this many entries (4 MiB) request huge pages.
+const HUGE_PANEL: usize = 1 << 19;
 
 /// Partial Cholesky of the leading k columns of an n-row matrix with leading dimension `ld` whose
 /// trailing updates are restricted to the first `ncols` columns.
@@ -158,9 +159,6 @@ pub(crate) unsafe fn potrf_split(p: *mut f64, nf: usize, k: usize, c: *mut f64, 
 struct Chol<'a> {
     pool: tree::BufPool,
     sym: &'a Symbolic,
-    /// start of the panel storage, and the offset of each panel
-    panels: tree::Ptrs<*mut f64>,
-    poff: &'a [usize],
     colptr: &'a [usize],
     rowidx: &'a [usize],
     vals: &'a [f64],
@@ -169,9 +167,10 @@ struct Chol<'a> {
 impl Fronts for Chol<'_> {
     /// update matrix (m x m, column-major, lower triangle)
     type Up = (Vec<f64>, usize);
-    type Out = ();
+    /// the panel
+    type Out = Vec<f64>;
 
-    fn front(&self, s: usize, kids: Vec<Self::Up>, w: &mut Work, par: bool) -> Result<((), Option<Self::Up>), String> {
+    fn front(&self, s: usize, kids: Vec<Self::Up>, w: &mut Work, par: bool) -> Result<(Vec<f64>, Option<Self::Up>), String> {
         let sym = self.sym;
         let (f, l) = (sym.sn_start[s], sym.sn_start[s + 1]);
         let k = l - f;
@@ -180,9 +179,10 @@ impl Fronts for Chol<'_> {
         let nf = k + m;
         // the front is stored as a panel (nf x k) and an update matrix
         // (m x m), both column-major, so neither needs copying afterwards
-        // SAFETY: panel s is written only by this front; the panels of
-        // different supernodes are disjoint ranges of the storage
-        let pan = unsafe { std::slice::from_raw_parts_mut(self.panels.0.add(self.poff[s]), nf * k) };
+        // large panels request huge pages (fewer page faults, which made
+        // concurrent fronts contend); small ones come from the heap
+        let mut panv = if nf * k >= HUGE_PANEL { tree::zeros_huge(nf * k) } else { vec![0.0; nf * k] };
+        let pan = &mut panv[..];
         let mut cb = self.pool.zeros(m * m);
         // original entries first, then the children in decreasing supernode
         // order (the serial LIFO order); the children's rows are translated
@@ -250,7 +250,7 @@ impl Fronts for Chol<'_> {
             self.pool.give(cb);
             None
         };
-        Ok(((), up))
+        Ok((panv, up))
     }
 }
 
@@ -261,20 +261,9 @@ impl CholFactor {
         rowidx: &[usize],
         vals: &[f64],
     ) -> Result<CholFactor, String> {
-        let ns = sym.nsuper();
-        let mut poff = vec![0usize; ns + 1];
-        for s in 0..ns {
-            let k = sym.sn_start[s + 1] - sym.sn_start[s];
-            poff[s + 1] = poff[s] + (k + sym.sn_rows[s].len()) * k;
-        }
-        // panels are written almost entirely: huge pages cost little memory
-        // and save page faults and TLB misses, serially too
         let par = tree::par_alloc();
-        let mut panels = vec![0.0; poff[ns]];
-        super::tree::advise_huge(&mut panels);
-        let pp = tree::Ptrs(panels.as_mut_ptr());
-        tree::run(&sym, &Chol { pool: tree::BufPool::new(par), sym: &sym, panels: pp, poff: &poff, colptr, rowidx, vals })?;
-        Ok(CholFactor { sym, panels, poff })
+        let panels = tree::run(&sym, &Chol { pool: tree::BufPool::new(par), sym: &sym, colptr, rowidx, vals })?;
+        Ok(CholFactor { sym, panels })
     }
 
     pub fn solve(&self, b: &[f64]) -> Vec<f64> {
@@ -287,7 +276,7 @@ impl CholFactor {
             let k = l - f;
             let rows = &sym.sn_rows[s];
             let nf = k + rows.len();
-            let pan = &self.panels[self.poff[s]..self.poff[s + 1]];
+            let pan = &self.panels[s];
             v.clear();
             v.extend_from_slice(&y[f..l]);
             for j in 0..k {
@@ -313,7 +302,7 @@ impl CholFactor {
             let k = l - f;
             let rows = &sym.sn_rows[s];
             let nf = k + rows.len();
-            let pan = &self.panels[self.poff[s]..self.poff[s + 1]];
+            let pan = &self.panels[s];
             v.clear();
             v.extend_from_slice(&y[f..l]);
             for j in 0..k {
