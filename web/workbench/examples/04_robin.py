@@ -3,7 +3,6 @@
 # edge held at 0, convection h (T - T_inf) on the other edges via FacetBasis
 import numpy as np
 from skfemx import *
-from skfemx.helpers import dot, grad
 
 m = MeshQuad.init_tensor(np.linspace(0, 2, 41), np.linspace(0, 1, 21)).with_defaults()
 e = ElementQuad2()

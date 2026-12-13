@@ -7,7 +7,6 @@
 import os
 import numpy as np
 from skfemx import *
-from skfemx.helpers import ddot, sym_grad, trace, dot
 
 m = Mesh.load('examples/plate_with_hole.msh')
 print(f'{type(m).__name__}: {m.nvertices} vertices, {m.nelements} elements')

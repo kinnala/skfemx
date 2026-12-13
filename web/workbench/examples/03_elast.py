@@ -2,7 +2,6 @@
 # Linear elasticity of a cantilever, vector Q2 hexahedra
 import numpy as np
 from skfemx import *
-from skfemx.helpers import ddot, sym_grad, trace
 
 m = MeshHex.init_tensor(np.linspace(0, 4, 9), np.linspace(0, 1, 3), np.linspace(0, 1, 3)).with_defaults()
 basis = Basis(m, ElementVector(ElementHex2()))

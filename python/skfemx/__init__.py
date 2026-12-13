@@ -13,6 +13,12 @@ from .element import (
     ElementTetP1, ElementTetP2, ElementTriP1, ElementTriP2, ElementVector,
 )
 from .forms import BilinearForm, Functional, LinearForm, NonlinearForm
+# the form helpers, also at the top level (skfemx.helpers stays for
+# scikit-fem style imports); the one-letter alias ``d`` is left out
+from .helpers import (
+    curl, cross, dd, ddot, det, div, dot, eye, grad, hessian, identity, inv, laplacian, mag, mul, prod,
+    sym_grad, trace, transpose,
+)
 from .iterative import IterativeSolver, build_pc_diag, solver_iter_pcg
 from .lazy import asm, bmat, concatenate, condense, enforce, evaluate, solve
 from .mesh import Mesh, MeshHex, MeshHex1, MeshQuad, MeshQuad1, MeshTet, MeshTet1, MeshTri, MeshTri1
@@ -27,4 +33,6 @@ __all__ = [
     "BilinearForm", "LinearForm", "Functional", "NonlinearForm",
     "asm", "bmat", "concatenate", "condense", "enforce", "evaluate", "solve", "helpers",
     "solver_iter_pcg", "build_pc_diag", "IterativeSolver",
+    "grad", "div", "curl", "sym_grad", "dot", "ddot", "mul", "prod", "trace", "transpose", "eye",
+    "identity", "det", "inv", "cross", "mag", "dd", "hessian", "laplacian",
 ]
