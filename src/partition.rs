@@ -157,7 +157,8 @@ fn rcb(keys: &mut [u128], pts: &[[f64; 3]], dim: usize, nb: usize, out: &mut [Ve
 impl Partition {
     pub fn build(basis: &Basis) -> Partition {
         let mesh = &basis.mesh;
-        let dim = mesh.dim;
+        // element midpoints (vertex averages) have gdim coordinates
+        let dim = mesh.gdim;
         let nitems = basis.items.len();
         let nv = basis.dofs.nbfun;
         let nb = nblocks(nitems, nv, basis.nq());
@@ -471,7 +472,7 @@ mod tests {
                 t.extend([v, v + 1, v + n + 1, v + 1, v + n + 2, v + n + 1]);
             }
         }
-        let mesh = Arc::new(Mesh::new(CellType::Tri, p, t).unwrap().refined());
+        let mesh = Arc::new(Mesh::new(CellType::Tri, 2, p, t).unwrap().refined());
         for name in ["TriP1", "TriP2"] {
             let elem = Arc::new(Element::parse(name).unwrap());
             let basis = Basis::new(Arc::clone(&mesh), elem, None, None).unwrap();

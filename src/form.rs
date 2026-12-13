@@ -12,11 +12,17 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub enum Term {
-    /// role 0 = trial, 1 = test
+    /// role 0 = trial, 1 = test; `d`: 0 value, 1..=3 partial derivative
+    /// d/dx_(d-1), 4 divergence, 5..=7 curl component (d - 5), the last two
+    /// for elements that provide div/curl tables (none yet: `div` and `curl`
+    /// of H1 functions are formed from the gradient)
     Arg { role: u8, c: u16, k: u8, d: u8 },
     Field { f: u16, c: u16, k: u8, d: u8 },
     X(u8),
+    /// facet normal, or the cell normal of curves in 2D and surfaces in 3D
     N(u8),
+    /// unit tangent of curves
+    T(u8),
     H,
 }
 
@@ -389,8 +395,13 @@ pub fn scalarize(dag: &mut Dag, nodes: &[TNode], root: usize) -> Result<Vec<u32>
                 };
                 (0..sz)
                     .map(|i| {
+                        // d: 0 value, 1 gradient, 2 divergence, 3 curl
                         let (k, dd) = if d == 0 {
                             (i as u8, 0u8)
+                        } else if d == 2 {
+                            (0u8, 4u8)
+                        } else if d == 3 {
+                            (0u8, 5 + i as u8)
                         } else if n.shape.len() <= 1 {
                             (0u8, 1 + i as u8)
                         } else {
@@ -408,6 +419,7 @@ pub fn scalarize(dag: &mut Dag, nodes: &[TNode], root: usize) -> Result<Vec<u32>
             }
             "x" => (0..sz).map(|i| dag.term(Term::X(i as u8))).collect(),
             "n" => (0..sz).map(|i| dag.term(Term::N(i as u8))).collect(),
+            "t" => (0..sz).map(|i| dag.term(Term::T(i as u8))).collect(),
             "h" => vec![dag.term(Term::H)],
             "add" | "sub" | "mul" | "div" | "pow" => {
                 let (a, b) = (get(0).clone(), get(1).clone());
@@ -492,8 +504,25 @@ pub struct Output {
     pub reg: u32,
 }
 
+/// A handwritten element kernel for a predefined form (`skfemx.models`),
+/// used instead of the generic tape and grouped contraction when the basis
+/// allows it (see `crate::model_kernels`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kernel {
+    /// dot(grad u, grad v)
+    Laplace,
+    /// u v
+    Mass,
+    /// ddot(grad u, grad v) of vector fields
+    VectorLaplace,
+    /// 2 mu eps(u) : eps(v) + lambda div u div v
+    Elasticity { lambda: f64, mu: f64 },
+}
+
 #[derive(Clone, Debug)]
 pub struct CompiledForm {
+    /// handwritten kernel of a predefined form, if any
+    pub kernel: Option<Kernel>,
     pub kind: FormKind,
     pub nregs: usize,
     pub consts: Vec<(u32, f64)>,
@@ -633,7 +662,7 @@ pub fn build_tape(dag: &Dag, raw: Vec<(Option<Term>, Option<Term>, u32)>, kind: 
         .into_iter()
         .map(|(trial, test, id)| Output { trial, test, reg: reg[&id] })
         .collect();
-    CompiledForm { kind, nregs: ids.len(), consts, terms: tterms, tape, outputs }
+    CompiledForm { kernel: None, kind, nregs: ids.len(), consts, terms: tterms, tape, outputs }
 }
 
 impl CompiledForm {

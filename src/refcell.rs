@@ -3,6 +3,7 @@
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CellType {
+    Line,
     Tri,
     Quad,
     Tet,
@@ -12,11 +13,14 @@ pub enum CellType {
 /// Reference domain of a facet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FacetType {
+    /// a vertex (facets of line cells): one point of weight 1
+    Point,
     Line,
     Tri,
     Quad,
 }
 
+const LINE_V: [[f64; 3]; 2] = [[0., 0., 0.], [1., 0., 0.]];
 const TRI_V: [[f64; 3]; 3] = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
 const QUAD_V: [[f64; 3]; 4] = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]];
 const TET_V: [[f64; 3]; 4] = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
@@ -31,6 +35,7 @@ const HEX_V: [[f64; 3]; 8] = [
     [0., 0., 0.],
 ];
 
+const LINE_F: [&[usize]; 2] = [&[0], &[1]];
 const TRI_F: [&[usize]; 3] = [&[0, 1], &[1, 2], &[0, 2]];
 const QUAD_F: [&[usize]; 4] = [&[0, 1], &[1, 2], &[2, 3], &[0, 3]];
 const TET_F: [&[usize]; 4] = [&[0, 1, 2], &[0, 1, 3], &[0, 2, 3], &[1, 2, 3]];
@@ -61,6 +66,7 @@ const HEX_E: [[usize; 2]; 12] = [
 impl CellType {
     pub fn from_str(s: &str) -> Option<CellType> {
         match s {
+            "line" => Some(CellType::Line),
             "tri" => Some(CellType::Tri),
             "quad" => Some(CellType::Quad),
             "tet" => Some(CellType::Tet),
@@ -70,23 +76,27 @@ impl CellType {
     }
     pub fn name(&self) -> &'static str {
         match self {
+            CellType::Line => "line",
             CellType::Tri => "tri",
             CellType::Quad => "quad",
             CellType::Tet => "tet",
             CellType::Hex => "hex",
         }
     }
+    /// Topological dimension of the cell.
     pub fn dim(&self) -> usize {
         match self {
+            CellType::Line => 1,
             CellType::Tri | CellType::Quad => 2,
             _ => 3,
         }
     }
     pub fn is_simplex(&self) -> bool {
-        matches!(self, CellType::Tri | CellType::Tet)
+        matches!(self, CellType::Line | CellType::Tri | CellType::Tet)
     }
     pub fn vertices(&self) -> &'static [[f64; 3]] {
         match self {
+            CellType::Line => &LINE_V,
             CellType::Tri => &TRI_V,
             CellType::Quad => &QUAD_V,
             CellType::Tet => &TET_V,
@@ -98,6 +108,7 @@ impl CellType {
     }
     pub fn facets(&self) -> &'static [&'static [usize]] {
         match self {
+            CellType::Line => &LINE_F,
             CellType::Tri => &TRI_F,
             CellType::Quad => &QUAD_F,
             CellType::Tet => &TET_F,
@@ -120,6 +131,7 @@ impl CellType {
     }
     pub fn facet_type(&self) -> FacetType {
         match self {
+            CellType::Line => FacetType::Point,
             CellType::Tri | CellType::Quad => FacetType::Line,
             CellType::Tet => FacetType::Tri,
             CellType::Hex => FacetType::Quad,
@@ -161,6 +173,12 @@ impl CellType {
     /// Geometric (P1/Q1) shape functions and reference gradients at `xi`.
     pub fn geom_basis(&self, xi: &[f64], vals: &mut [f64], grads: &mut [[f64; 3]]) {
         match self {
+            CellType::Line => {
+                vals[0] = 1.0 - xi[0];
+                vals[1] = xi[0];
+                grads[0] = [-1., 0., 0.];
+                grads[1] = [1., 0., 0.];
+            }
             CellType::Tri => {
                 let (x, y) = (xi[0], xi[1]);
                 vals[0] = 1.0 - x - y;
@@ -225,6 +243,7 @@ impl CellType {
         let a = v[f[0]];
         let sub = |x: [f64; 3], y: [f64; 3]| [x[0] - y[0], x[1] - y[1], x[2] - y[2]];
         match self.facet_type() {
+            FacetType::Point => (a, vec![]),
             FacetType::Line => (a, vec![sub(v[f[1]], a)]),
             FacetType::Tri => (a, vec![sub(v[f[1]], a), sub(v[f[2]], a)]),
             // cyclic quad a, b, c, d: x = a + s (b - a) + t (d - a)
@@ -235,7 +254,9 @@ impl CellType {
     /// Outward unit normal of local facet `lf` in reference coordinates.
     pub fn facet_normal(&self, lf: usize) -> [f64; 3] {
         let (a, cols) = self.facet_param(lf);
-        let mut n = if self.dim() == 2 {
+        let mut n = if self.dim() == 1 {
+            [1.0, 0.0, 0.0]
+        } else if self.dim() == 2 {
             [cols[0][1], -cols[0][0], 0.0]
         } else {
             let (u, w) = (cols[0], cols[1]);

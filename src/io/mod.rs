@@ -64,6 +64,7 @@ impl Kind {
     }
     pub fn cell(&self) -> Option<CellType> {
         match self {
+            Kind::Line => Some(CellType::Line),
             Kind::Tri => Some(CellType::Tri),
             Kind::Quad => Some(CellType::Quad),
             Kind::Tet => Some(CellType::Tet),
@@ -73,11 +74,40 @@ impl Kind {
     }
     pub fn of_cell(c: CellType) -> Kind {
         match c {
+            CellType::Line => Kind::Line,
             CellType::Tri => Kind::Tri,
             CellType::Quad => Kind::Quad,
             CellType::Tet => Kind::Tet,
             CellType::Hex => Kind::Hex,
         }
+    }
+}
+
+/// Gmsh's hexahedron27 node order to VTK's (meshio's `_gmsh_to_meshio_order`):
+/// VTK node `i` is Gmsh node `GMSH_TO_VTK_HEX27[i]`.
+const GMSH_TO_VTK_HEX27: [usize; 27] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 13, 9, 16, 18, 19, 17, 10, 12, 14, 15, 22, 23, 21, 24, 20, 25, 26];
+/// scikit-fem's `HEX_MAPPING` for 27-node hexahedra (`skfem.io.meshio`):
+/// `t_vtk = t_skfem[HEX27_MAPPING]`.
+const HEX27_MAPPING: [usize; 27] = [0, 3, 6, 2, 1, 5, 7, 4, 10, 16, 14, 9, 12, 18, 17, 11, 8, 15, 19, 13, 20, 25, 22, 23, 21, 24, 26];
+
+/// For each node of the skfemx (and scikit-fem) P2/Q2 element in local DOF
+/// order, its position in the node list of a quadratic cell of a Gmsh
+/// (`gmsh`) or VTK file; `None` for cells that are not read as quadratic
+/// (serendipity and higher-order cells).
+pub fn quadratic_order(kind: Kind, nn: usize, gmsh: bool) -> Option<Vec<usize>> {
+    match (kind, nn) {
+        (Kind::Tri, 6) | (Kind::Quad, 9) => Some((0..nn).collect()),
+        (Kind::Tet, 10) => Some(if gmsh { vec![0, 1, 2, 3, 4, 5, 6, 7, 9, 8] } else { (0..10).collect() }),
+        (Kind::Hex, 27) => {
+            // skfem node j is VTK node inv[j]
+            let mut inv = [0usize; 27];
+            for (i, &m) in HEX27_MAPPING.iter().enumerate() {
+                inv[m] = i;
+            }
+            let v: Vec<usize> = inv.to_vec();
+            Some(if gmsh { v.iter().map(|&i| GMSH_TO_VTK_HEX27[i]).collect() } else { v })
+        }
+        _ => None,
     }
 }
 
@@ -103,6 +133,10 @@ pub struct Block {
     pub ids: Vec<usize>,
     /// the file had higher-order cells; only the corners were kept
     pub high_order: bool,
+    /// all nodes of supported quadratic cells (line3, tri6, quad9, tet10,
+    /// hex27), in the local DOF order of the P2/Q2 element (`nloc` per
+    /// element); empty otherwise
+    pub nodes: Vec<usize>,
     /// additional (element, tag) pairs (Gmsh 2 elements in several groups)
     pub extra: Vec<(usize, i64)>,
 }
@@ -149,6 +183,7 @@ pub struct Out {
 
 fn facet_kind(cell: CellType) -> Kind {
     match cell {
+        CellType::Line => Kind::Vertex,
         CellType::Tri | CellType::Quad => Kind::Line,
         CellType::Tet => Kind::Tri,
         CellType::Hex => Kind::Quad,
@@ -161,12 +196,17 @@ fn add_unique(w: &mut Vec<String>, s: String) {
     }
 }
 
-/// Turn a file description into a linear skfemx mesh with tags.
+/// Turn a file description into a skfemx mesh with tags.
 ///
 /// * the cells of the highest dimension define the mesh (mixed types are an
 ///   error), lower-dimensional cells only carry boundary tags;
+/// * triangle6, quad9, tetra10 and hexahedron27 cells make a quadratic mesh;
+///   other higher-order cells (line3, serendipity quad8/hexahedron20, cubic
+///   and higher) are read as their corners, with a warning;
 /// * unused points are removed (the order of the others is kept);
-/// * two-dimensional meshes with z = 0 lose the z coordinate;
+/// * coordinates that vanish on all points are dropped down to the cell
+///   dimension: z = 0 gives a planar 2D mesh, nonzero z a surface in 3D;
+///   lines give 1D meshes, or curves in 2D/3D;
 /// * hexahedra are permuted from the VTK/Gmsh to the scikit-fem order;
 /// * physical tags of cells become subdomains, those of facets boundaries;
 ///   scikit-fem's `skfem:s:` / `skfem:b:` cell data are decoded.
@@ -176,9 +216,9 @@ pub fn build(raw: Raw, force: Option<Kind>) -> Result<Out, String> {
     let kind = match force {
         Some(k) => k,
         None => {
-            if maxdim < 2 {
-                return Err("no two- or three-dimensional cells found: skfemx supports triangle, \
-                            quadrilateral, tetrahedral and hexahedral meshes"
+            if maxdim < 1 {
+                return Err("no cells found: skfemx supports line, triangle, quadrilateral, tetrahedral \
+                            and hexahedral meshes"
                     .into());
             }
             let mut kinds: Vec<Kind> = vec![];
@@ -208,11 +248,15 @@ pub fn build(raw: Raw, force: Option<Kind>) -> Result<Out, String> {
     if !raw.blocks.iter().any(|b| b.kind == kind && b.n > 0) {
         return Err(format!("the file has no {} cells", kind.name()));
     }
-    if raw.blocks.iter().any(|b| b.high_order && b.n > 0) {
+    let nloc = crate::element::Element::parse(Mesh::quadratic_spec(cell))?.nbfun();
+    // quadratic mesh: every main cell is a supported quadratic cell
+    let main: Vec<&Block> = raw.blocks.iter().filter(|b| b.kind == kind && b.n > 0).collect();
+    let quadratic = main.iter().all(|b| b.nodes.len() == b.n * nloc);
+    if raw.blocks.iter().any(|b| b.high_order && b.n > 0) && !quadratic {
         add_unique(
             &mut warnings,
-            "the file has second- or higher-order cells: only their corner nodes are read, as skfemx \
-             meshes are linear"
+            "the file has serendipity, higher-order or mixed-order cells: only their corner nodes are \
+             read (skfemx reads triangle6, quad9, tetra10 and hexahedron27 cells as quadratic meshes)"
                 .into(),
         );
     }
@@ -237,23 +281,33 @@ pub fn build(raw: Raw, force: Option<Kind>) -> Result<Out, String> {
             keep.push(v);
         }
     }
-    let mut p = Vec::with_capacity(keep.len() * dim);
-    if dim == 2 {
-        let mut ext = 0.0f64;
-        let mut zmax = 0.0f64;
-        for &v in &keep {
-            let x = raw.points[v];
-            ext = ext.max(x[0].abs()).max(x[1].abs());
-            zmax = zmax.max(x[2].abs());
+    // geometric dimension: trailing coordinates that vanish on all nodes are
+    // dropped, down to the cell dimension (curves in 2D/3D, surfaces in 3D)
+    let mut ext = 0.0f64;
+    let mut amax = [0.0f64; 3];
+    let mut note = |x: &[f64; 3]| {
+        for d in 0..3 {
+            ext = ext.max(x[d].abs());
+            amax[d] = amax[d].max(x[d].abs());
         }
-        if zmax > 1e-12 * ext.max(1.0) {
-            return Err(format!(
-                "a two-dimensional mesh with nonzero z coordinates (|z| up to {zmax:e}) is not supported"
-            ));
+    };
+    for &v in &keep {
+        note(&raw.points[v]);
+    }
+    if quadratic {
+        for b in &main {
+            for &v in &b.nodes {
+                note(&raw.points[v]);
+            }
         }
     }
+    let mut gdim = 3;
+    while gdim > dim && amax[gdim - 1] <= 1e-12 * ext.max(1.0) {
+        gdim -= 1;
+    }
+    let mut p = Vec::with_capacity(keep.len() * gdim);
     for &v in &keep {
-        p.extend_from_slice(&raw.points[v][..dim]);
+        p.extend_from_slice(&raw.points[v][..gdim]);
     }
     let mut t = vec![];
     // element offsets of each main block
@@ -274,8 +328,26 @@ pub fn build(raw: Raw, force: Option<Kind>) -> Result<Out, String> {
         }
         ne += b.n;
     }
-    let mesh = Mesh::new(cell, p, t)?;
-    if cell == CellType::Hex {
+    let mut mesh = Mesh::new(cell, gdim, p, t)?;
+    if quadratic {
+        // node coordinates in the P2/Q2 DOF numbering
+        let elem = crate::element::Element::parse(Mesh::quadratic_spec(cell))?;
+        let dofs = crate::mesh::Dofs::new(&mesh, &elem);
+        let mut doflocs = vec![0.0; dofs.n * gdim];
+        let mut e = 0;
+        for b in &main {
+            for be in 0..b.n {
+                for j in 0..nloc {
+                    let g = dofs.element_dofs[e * nloc + j];
+                    let x = raw.points[b.nodes[be * nloc + j]];
+                    doflocs[g * gdim..(g + 1) * gdim].copy_from_slice(&x[..gdim]);
+                }
+                e += 1;
+            }
+        }
+        mesh = mesh.with_quadratic(doflocs)?;
+    }
+    if cell == CellType::Hex && gdim == 3 {
         check_hex_orientation(&mesh, &mut warnings);
     }
 
@@ -501,14 +573,31 @@ pub fn facet_vertices(mesh: &Mesh, f: usize, side: usize) -> Vec<usize> {
     mesh.cell.facets()[lf].iter().map(|&i| tv[i]).collect()
 }
 
-/// Element vertices in file (VTK/Gmsh) order.
-pub fn file_cell(mesh: &Mesh, e: usize) -> Vec<usize> {
+/// Element nodes in file (VTK or Gmsh) order: the vertices of linear
+/// meshes, all P2/Q2 nodes (indices of `file_points`) of quadratic ones.
+pub fn file_cell(mesh: &Mesh, e: usize, gmsh: bool) -> Vec<usize> {
+    if mesh.quadratic.is_some() {
+        let nodes = mesh.geometry().element_nodes(e);
+        let order = quadratic_order(Kind::of_cell(mesh.cell), nodes.len(), gmsh).expect("quadratic cell");
+        let mut out = vec![0; nodes.len()];
+        for (j, &i) in order.iter().enumerate() {
+            out[i] = nodes[j];
+        }
+        return out;
+    }
     let tv = mesh.cell_vertices(e);
     if mesh.cell == CellType::Hex {
         HEX_MAPPING.iter().map(|&i| tv[i]).collect()
     } else {
         tv.to_vec()
     }
+}
+
+/// Points written to files: the vertices of linear meshes, all P2/Q2 nodes
+/// of quadratic ones (the vertices first), padded to three coordinates.
+pub fn file_points(mesh: &Mesh) -> Vec<[f64; 3]> {
+    let g = mesh.geometry();
+    (0..g.coords.len() / g.gdim).map(|n| g.node(n)).collect()
 }
 
 /// Vertices of the local facets of element `e` as scikit-fem numbers them:

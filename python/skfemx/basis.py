@@ -3,12 +3,12 @@
 import numpy as np
 
 from . import _core
-from .element import Element, ElementComposite
+from .element import Element, ElementComposite, ElementVector
 from .expr import FunctionExpr
 
 
 class AbstractBasis:
-    def __init__(self, mesh, elem, intorder=None, facets=None, _facet=False):
+    def __init__(self, mesh, elem, intorder=None, facets=None, _facet=False, side=0):
         if not isinstance(elem, Element):
             raise TypeError("elem must be an skfemx element")
         if elem.cell != mesh._kind:
@@ -18,6 +18,7 @@ class AbstractBasis:
         self._intorder = intorder
         self._facets_spec = facets
         self._is_facet = _facet
+        self._side = int(side)
         self._rs = None
 
     # -- laziness -----------------------------------------------------------
@@ -28,7 +29,7 @@ class AbstractBasis:
             facets = None
             if self._is_facet:
                 facets = [int(f) for f in self.mesh._resolve_facets(self._facets_spec)]
-            self._rs = _core.Basis(self.mesh._core, self.elem.spec, self._intorder, facets)
+            self._rs = _core.Basis(self.mesh._core, self.elem.spec, self._intorder, facets, self._side)
         return self._rs
 
     @property
@@ -91,16 +92,22 @@ class AbstractBasis:
     def _components(self):
         """[(is_vector, vdim, spec)] without materialising the mesh."""
         elems = self.elem.elems if isinstance(self.elem, ElementComposite) else [self.elem]
-        dim = self.mesh._dim
         out = []
         for e in elems:
-            vec = e.spec.startswith("vector(")
-            out.append((vec, dim if vec else 1, e.spec))
+            vec = isinstance(e, ElementVector)
+            out.append((vec, e.vdim if vec else 1, e.spec))
         return out
 
+    def _provides(self):
+        elems = self.elem.elems if isinstance(self.elem, ElementComposite) else [self.elem]
+        return [getattr(e, "provides", ()) for e in elems]
+
     def _args(self, role):
-        dim = self.mesh._dim
-        return [FunctionExpr(role, c, vdim, dim, vec) for c, (vec, vdim, _) in enumerate(self._components())]
+        # gradients have gdim components (tangential gradients on curves and
+        # surfaces embedded in a higher dimension)
+        gdim = self.mesh._gdim
+        return [FunctionExpr(role, c, vdim, gdim, vec, provides=pr)
+                for c, ((vec, vdim, _), pr) in enumerate(zip(self._components(), self._provides()))]
 
     def split_indices(self):
         """Global dofs of each component of a composite basis."""
@@ -158,14 +165,33 @@ Basis = CellBasis
 
 
 class FacetBasis(AbstractBasis):
-    def __init__(self, mesh, elem, mapping=None, intorder=None, quadrature=None, facets=None, **kwargs):
+    """Integration over facets: the boundary by default, or the given
+    facets. ``side=1`` takes the traces from the second element of interior
+    facets (``f2t[1]``). On curves the facets are the end points (``w.n``
+    is the outward unit tangent), on surfaces in 3D the boundary edges
+    (``w.n`` is the outward conormal, tangent to the surface)."""
+
+    def __init__(self, mesh, elem, mapping=None, intorder=None, quadrature=None, facets=None, side=0, **kwargs):
         if mapping is not None or quadrature is not None:
             raise NotImplementedError("mapping/quadrature arguments are not supported")
-        super().__init__(mesh, elem, intorder=intorder, facets=facets, _facet=True)
+        super().__init__(mesh, elem, intorder=intorder, facets=facets, _facet=True, side=side)
 
     @staticmethod
     def _like(b, elem):
-        return FacetBasis(b.mesh, elem, intorder=b._intorder, facets=b._facets_spec)
+        return FacetBasis(b.mesh, elem, intorder=b._intorder, facets=b._facets_spec, side=b._side)
+
+    @property
+    def normals(self):
+        """Outward unit normals, ``(gdim, nfacets, nqp)`` as in scikit-fem."""
+        return np.ascontiguousarray(np.transpose(self._core.facet_normals()[0], (2, 0, 1)))
+
+    def facet_orientation(self):
+        """Global orientation sign of each facet at each point, ``(nfacets,
+        nqp)``: ``sign * n`` is the same normal from both sides of a facet
+        (scikit-fem's ``entity_normal`` of the vertices sorted by global
+        index; on the points of 1D meshes the direction of increasing
+        reference coordinate of the curve)."""
+        return self._core.facet_normals()[1]
 
 
 

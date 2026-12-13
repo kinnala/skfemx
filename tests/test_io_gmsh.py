@@ -99,12 +99,17 @@ def test_fixtures(f):
 
 @pytest.mark.parametrize("kind", ["tri", "quad", "tet", "hex"])
 def test_second_order_fixtures(kind):
+    """tri6/quad9/tet10/hex27 files load as quadratic meshes whose linear
+    mesh is the first-order fixture."""
+    import warnings
     lin = Mesh.load(os.path.join(DATA, f"{kind}_p1_v41_ascii.msh"))
     for v in ("22", "41"):
-        with pytest.warns(UserWarning, match="corner nodes") as rec:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
             m = Mesh.load(os.path.join(DATA, f"{kind}_p2_v{v}_ascii.msh"))
-        assert len([r for r in rec if "corner nodes" in str(r.message)]) == 1
-        _same(lin, m)
+        assert type(m).__name__ == f"Mesh{kind.capitalize()}2"
+        assert m.doflocs.shape[1] > m.nvertices
+        _same(lin, m.to_linear())
 
 
 def test_hex_orientation_matches_skfem_convention():
@@ -160,8 +165,9 @@ def test_errors():
         Mesh.load(b"$MeshFormat\n4.0 0 8\n$EndMeshFormat\n")
     nonplanar = (b"$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$Nodes\n3\n1 0 0 0\n2 1 0 0.5\n3 0 1 0\n$EndNodes\n"
                  b"$Elements\n1\n1 2 2 0 1 1 2 3\n$EndElements\n")
-    with pytest.raises(ValueError, match="nonzero z"):
-        Mesh.load(nonplanar)
+    # nonzero z: a surface in 3D
+    m = Mesh.load(nonplanar)
+    assert type(m) is MeshTri and m.p.shape == (3, 3) and m.gdim() == 3
     m = Mesh.load(nonplanar.replace(b"0 0.5", b"0 0"))
     assert type(m) is MeshTri and m.p.shape == (2, 3)
 

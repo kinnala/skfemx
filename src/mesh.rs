@@ -1,6 +1,6 @@
 //! Meshes, topology (edges/facets) and global dof numbering.
 
-use crate::element::{Element, ScalarElement};
+use crate::element::{DofPerm, Element, ScalarElement};
 use crate::refcell::CellType;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -61,18 +61,82 @@ pub struct Tags {
     pub orientations: BTreeMap<String, Vec<u8>>,
 }
 
+/// Orientation of the edges and facets of every element relative to their
+/// global orientation (scikit-fem's convention, see
+/// `skfem.element.element_transforms`): the global order of the vertices of
+/// an entity is by increasing global index.
+///
+/// * `t2e[e * nedges + le]` (3D): 0 if the global tangent (lower to higher
+///   global vertex) agrees with the local one (first to second local vertex
+///   of the reference edge), 1 if it is reversed;
+/// * `t2f[e * nfacets + lf]`: the index of the permutation taking the local
+///   vertex order of the reference facet to the global one, among scikit-fem's
+///   `_states`: `argsort` of the global indices in `itertools.permutations`
+///   order for lines (2 states: 0 agrees, 1 reversed) and triangles (6), the
+///   symmetries `2 * k0 + (d == -1)` of the square for quadrilaterals (8),
+///   always 0 for points.
+#[derive(Debug)]
+pub struct Orientations {
+    pub t2e: Vec<u8>,
+    pub t2f: Vec<u8>,
+}
+
+/// Quadratic (P2/Q2) geometry of a curved mesh.
+#[derive(Debug)]
+pub struct QuadraticGeometry {
+    /// node coordinates `doflocs[n * gdim + d]`, numbered like the DOFs of
+    /// the P2/Q2 element on the linear mesh: vertices, then edges, facets and
+    /// interiors
+    pub doflocs: Vec<f64>,
+    /// geometry nodes of each element, `nodes[e * nn + i]` (the element DOFs)
+    pub nodes: Vec<usize>,
+    pub nn: usize,
+}
+
+/// The geometry element of a mesh: shape functions (P1/Q1 for linear meshes,
+/// P2/Q2 for quadratic ones), node coordinates and the nodes of each element.
+/// For linear meshes this borrows `p` and `t`.
+#[derive(Clone, Copy)]
+pub struct Geometry<'a> {
+    pub degree: usize,
+    pub gdim: usize,
+    /// node coordinates, `coords[n * gdim + d]`
+    pub coords: &'a [f64],
+    /// nodes per element
+    pub nn: usize,
+    conn: &'a [usize],
+}
+
+impl<'a> Geometry<'a> {
+    #[inline]
+    pub fn element_nodes(&self, e: usize) -> &'a [usize] {
+        &self.conn[e * self.nn..(e + 1) * self.nn]
+    }
+    #[inline]
+    pub fn node(&self, n: usize) -> [f64; 3] {
+        let mut x = [0.0; 3];
+        x[..self.gdim].copy_from_slice(&self.coords[n * self.gdim..(n + 1) * self.gdim]);
+        x
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Mesh {
     pub cell: CellType,
-    pub dim: usize,
-    /// vertex coordinates, `p[v * dim + d]`
+    /// geometric dimension: coordinates per point, at least `tdim()`
+    /// (curves in 2D/3D and surfaces in 3D have `gdim > tdim`)
+    pub gdim: usize,
+    /// vertex coordinates, `p[v * gdim + d]`
     pub p: Vec<f64>,
     /// connectivity, `t[e * nvc + i]`
     pub t: Vec<usize>,
     pub tags: Tags,
+    /// curved geometry of quadratic meshes (`MeshTri2`, ...)
+    pub quadratic: Option<Arc<QuadraticGeometry>>,
     // shared between copies that differ only in their tags
     topo: Arc<OnceLock<Topology>>,
     fmap: Arc<OnceLock<FastMap<[usize; 4], usize>>>,
+    orient: Arc<OnceLock<Orientations>>,
 }
 
 impl Mesh {
@@ -130,19 +194,149 @@ impl Mesh {
     }
 
 
-    pub fn new(cell: CellType, p: Vec<f64>, t: Vec<usize>) -> Result<Mesh, String> {
-        let dim = cell.dim();
-        if p.len() % dim != 0 || t.len() % cell.nverts() != 0 {
+    /// A linear mesh with `gdim` coordinates per vertex.
+    pub fn new(cell: CellType, gdim: usize, p: Vec<f64>, t: Vec<usize>) -> Result<Mesh, String> {
+        if gdim < cell.dim() || gdim > 3 {
+            return Err(format!("{} meshes need points with {} to 3 coordinates, got {gdim}", cell.name(), cell.dim()));
+        }
+        if p.len() % gdim != 0 || t.len() % cell.nverts() != 0 {
             return Err("inconsistent mesh arrays".into());
         }
-        let nv = p.len() / dim;
+        let nv = p.len() / gdim;
         if t.iter().any(|&v| v >= nv) {
             return Err("connectivity refers to a nonexistent vertex".into());
         }
-        Ok(Mesh { cell, dim, p, t, tags: Tags::default(), topo: Arc::new(OnceLock::new()), fmap: Arc::new(OnceLock::new()) })
+        Ok(Mesh {
+            cell,
+            gdim,
+            p,
+            t,
+            tags: Tags::default(),
+            quadratic: None,
+            topo: Arc::new(OnceLock::new()),
+            fmap: Arc::new(OnceLock::new()),
+            orient: Arc::new(OnceLock::new()),
+        })
     }
+
+    /// Topological dimension (of the cells).
+    #[inline]
+    pub fn tdim(&self) -> usize {
+        self.cell.dim()
+    }
+    /// Straight-sided simplices: the Jacobian is constant in each element.
+    #[inline]
+    pub fn affine(&self) -> bool {
+        self.cell.is_simplex() && self.quadratic.is_none()
+    }
+    /// The geometry element and its nodes.
+    #[inline]
+    pub fn geometry(&self) -> Geometry<'_> {
+        match &self.quadratic {
+            None => Geometry { degree: 1, gdim: self.gdim, coords: &self.p, nn: self.nvc(), conn: &self.t },
+            Some(q) => Geometry { degree: 2, gdim: self.gdim, coords: &q.doflocs, nn: q.nn, conn: &q.nodes },
+        }
+    }
+    /// The P2/Q2 element of the geometry of quadratic meshes.
+    pub fn quadratic_spec(cell: CellType) -> &'static str {
+        match cell {
+            CellType::Line => "LineP2",
+            CellType::Tri => "TriP2",
+            CellType::Quad => "QuadQ2",
+            CellType::Tet => "TetP2",
+            CellType::Hex => "HexQ2",
+        }
+    }
+    /// Quadratic mesh from this (linear) mesh and the coordinates of all
+    /// P2/Q2 nodes, numbered like the DOFs of the P2/Q2 element; the vertex
+    /// coordinates are taken from the first columns. Tags and topology are
+    /// shared with `self`.
+    pub fn with_quadratic(&self, doflocs: Vec<f64>) -> Result<Mesh, String> {
+        let elem = Element::parse(Mesh::quadratic_spec(self.cell))?;
+        let lin = self.linear();
+        let dofs = Dofs::new(&lin, &elem);
+        if doflocs.len() != dofs.n * self.gdim {
+            return Err(format!(
+                "a quadratic {} mesh with these elements has {} nodes, got {} coordinates for {}",
+                self.cell.name(),
+                dofs.n,
+                doflocs.len(),
+                doflocs.len() / self.gdim
+            ));
+        }
+        let mut m = lin;
+        let nv = m.nverts();
+        m.p.copy_from_slice(&doflocs[..nv * self.gdim]);
+        m.quadratic = Some(Arc::new(QuadraticGeometry { doflocs, nodes: dofs.element_dofs, nn: dofs.nbfun }));
+        Ok(m)
+    }
+    /// Quadratic mesh with straight sides: the extra nodes are mapped from the
+    /// reference element with the current geometry (scikit-fem's `from_mesh`).
+    pub fn to_quadratic(&self) -> Mesh {
+        let elem = Element::parse(Mesh::quadratic_spec(self.cell)).unwrap();
+        let dofs = Dofs::new(self, &elem);
+        let doflocs = dofs.doflocs(self, &elem);
+        let mut m = self.linear();
+        m.quadratic = Some(Arc::new(QuadraticGeometry { doflocs, nodes: dofs.element_dofs, nn: dofs.nbfun }));
+        m
+    }
+    /// The mesh without its curved geometry (same vertices, topology and tags).
+    pub fn linear(&self) -> Mesh {
+        let mut m = self.clone();
+        m.quadratic = None;
+        m
+    }
+    /// Quadratic mesh from nodes and connectivity listing all P2/Q2 nodes of
+    /// each element in the local DOF order (vertices, edges, facets,
+    /// interior), as external formats and scikit-fem's `Mesh.__post_init__`
+    /// take them: `pts[n * gdim + d]`, `t[e * nloc + i]`. Vertices are
+    /// renumbered in increasing order of their index in `pts`.
+    pub fn from_nodes(cell: CellType, gdim: usize, pts: &[f64], t: &[usize]) -> Result<Mesh, String> {
+        let elem = Element::parse(Mesh::quadratic_spec(cell))?;
+        let nloc = elem.nbfun();
+        let nvc = cell.nverts();
+        let np = pts.len() / gdim;
+        if t.len() % nloc != 0 || t.iter().any(|&v| v >= np) {
+            return Err("inconsistent quadratic mesh arrays".into());
+        }
+        let ne = t.len() / nloc;
+        let mut newid = vec![NONE; np];
+        for e in 0..ne {
+            for &v in &t[e * nloc..e * nloc + nvc] {
+                newid[v] = 0;
+            }
+        }
+        let mut nv = 0;
+        let mut p = vec![];
+        for (v, id) in newid.iter_mut().enumerate() {
+            if *id == 0 {
+                *id = nv;
+                nv += 1;
+                p.extend_from_slice(&pts[v * gdim..(v + 1) * gdim]);
+            }
+        }
+        let tv: Vec<usize> = (0..ne).flat_map(|e| t[e * nloc..e * nloc + nvc].iter().map(|&v| newid[v])).collect();
+        let lin = Mesh::new(cell, gdim, p, tv)?;
+        let dofs = Dofs::new(&lin, &elem);
+        let mut doflocs = vec![0.0; dofs.n * gdim];
+        for e in 0..ne {
+            for j in 0..nloc {
+                let g = dofs.element_dofs[e * nloc + j];
+                let src = t[e * nloc + j];
+                doflocs[g * gdim..(g + 1) * gdim].copy_from_slice(&pts[src * gdim..(src + 1) * gdim]);
+            }
+        }
+        lin.with_quadratic(doflocs)
+    }
+    /// All nodes of each element in the local DOF order (the inverse of
+    /// `from_nodes`): `(node coordinates, t[e * nloc + i])`.
+    pub fn nodes_and_connectivity(&self) -> (&[f64], &[usize], usize) {
+        let g = self.geometry();
+        (g.coords, g.conn, g.nn)
+    }
+
     pub fn nverts(&self) -> usize {
-        self.p.len() / self.dim
+        self.p.len() / self.gdim
     }
     pub fn nvc(&self) -> usize {
         self.cell.nverts()
@@ -156,10 +350,38 @@ impl Mesh {
     }
     pub fn vertex(&self, v: usize) -> [f64; 3] {
         let mut x = [0.0; 3];
-        for d in 0..self.dim {
-            x[d] = self.p[v * self.dim + d];
+        for d in 0..self.gdim {
+            x[d] = self.p[v * self.gdim + d];
         }
         x
+    }
+
+    /// Orientation codes of the element edges and facets (computed on first
+    /// use; they depend on `t` only).
+    pub fn orientations(&self) -> &Orientations {
+        self.orient.get_or_init(|| {
+            let cell = self.cell;
+            let ne = self.nelems();
+            let code = |e: usize, lv: &[usize]| {
+                let tv = self.cell_vertices(e);
+                let mut g = [0usize; 4];
+                for (i, &v) in lv.iter().enumerate() {
+                    g[i] = tv[v];
+                }
+                crate::numbering::orientation_code(&g[..lv.len()])
+            };
+            let mut t2e = Vec::with_capacity(ne * cell.nedges());
+            let mut t2f = Vec::with_capacity(ne * cell.nfacets());
+            for e in 0..ne {
+                for ev in cell.edges() {
+                    t2e.push(code(e, ev));
+                }
+                for fv in cell.facets() {
+                    t2f.push(code(e, fv));
+                }
+            }
+            Orientations { t2e, t2f }
+        })
     }
 
     pub fn topo(&self) -> &Topology {
@@ -304,11 +526,12 @@ impl Mesh {
 
     pub fn element_midpoints(&self) -> Vec<f64> {
         let n = self.nvc();
-        let mut out = vec![0.0; self.nelems() * self.dim];
+        let g = self.gdim;
+        let mut out = vec![0.0; self.nelems() * g];
         for e in 0..self.nelems() {
             for &v in self.cell_vertices(e) {
-                for d in 0..self.dim {
-                    out[e * self.dim + d] += self.p[v * self.dim + d] / n as f64;
+                for d in 0..g {
+                    out[e * g + d] += self.p[v * g + d] / n as f64;
                 }
             }
         }
@@ -322,12 +545,13 @@ impl Mesh {
 
     pub fn facet_midpoints(&self) -> Vec<f64> {
         let topo = self.topo();
-        let mut out = vec![0.0; topo.nfacets() * self.dim];
+        let g = self.gdim;
+        let mut out = vec![0.0; topo.nfacets() * g];
         for f in 0..topo.nfacets() {
             for i in 0..topo.nvf {
                 let v = topo.facets[f * topo.nvf + i];
-                for d in 0..self.dim {
-                    out[f * self.dim + d] += self.p[v * self.dim + d] / topo.nvf as f64;
+                for d in 0..g {
+                    out[f * g + d] += self.p[v * g + d] / topo.nvf as f64;
                 }
             }
         }
@@ -354,32 +578,75 @@ impl Mesh {
         }
     }
 
-    /// Map a reference point into cell `e`.
+    /// Map a reference point into cell `e` (through the geometry element).
     pub fn map_point(&self, e: usize, xi: &[f64; 3]) -> [f64; 3] {
-        let n = self.nvc();
-        let mut vals = vec![0.0; n];
-        let mut grads = vec![[0.0; 3]; n];
-        self.cell.geom_basis(xi, &mut vals, &mut grads);
+        let g = self.geometry();
+        let mut vals = vec![0.0; g.nn];
+        let mut grads = vec![[0.0; 3]; g.nn];
+        crate::geometry::shape(self, xi, &mut vals, &mut grads);
         let mut x = [0.0; 3];
-        for (i, &v) in self.cell_vertices(e).iter().enumerate() {
-            for d in 0..self.dim {
-                x[d] += vals[i] * self.p[v * self.dim + d];
+        for (i, &v) in g.element_nodes(e).iter().enumerate() {
+            for d in 0..self.gdim {
+                x[d] += vals[i] * g.coords[v * self.gdim + d];
             }
         }
         x
     }
 
-    /// Uniform refinement (tri/tet: red refinement; quad/hex: split into 2^dim).
+    /// Uniform refinement (line: split in two; tri/tet: red refinement;
+    /// quad/hex: split into 2^dim). Quadratic meshes are refined through
+    /// their linear mesh as in scikit-fem (`_refined_via`): the new nodes lie
+    /// on straight edges and the curvature is not carried over.
     pub fn refined(&self) -> Mesh {
+        self.refined_with(false)
+    }
+
+    /// Uniform refinement; with `curved`, the nodes of a refined quadratic
+    /// mesh are placed by evaluating its quadratic map, so that curved
+    /// boundaries stay curved.
+    pub fn refined_with(&self, curved: bool) -> Mesh {
+        if self.quadratic.is_none() {
+            return self.refine_linear(None);
+        }
+        let mut children = vec![];
+        let out = self.linear().refine_linear(if curved { Some(&mut children) } else { None });
+        if !curved {
+            return out.to_quadratic();
+        }
+        // P2/Q2 nodes of every child, mapped through the parent's quadratic map
+        let el = ScalarElement::new(self.cell, 2).unwrap();
+        let q = out.to_quadratic();
+        let geo = q.quadratic.as_ref().unwrap();
+        let nchild = out.nelems() / self.nelems();
+        let g = self.gdim;
+        let nvc = self.nvc();
+        let mut doflocs = geo.doflocs.clone();
+        let (mut vals, mut grads) = (vec![0.0; nvc], vec![[0.0; 3]; nvc]);
+        for ce in 0..out.nelems() {
+            let verts: &[[f64; 3]] = &children[ce % nchild][ce / nchild];
+            for (j, xi) in el.nodes.iter().enumerate() {
+                self.cell.geom_basis(xi, &mut vals, &mut grads);
+                let mut y = [0.0; 3];
+                for (i, v) in verts.iter().enumerate() {
+                    for d in 0..3 {
+                        y[d] += vals[i] * v[d];
+                    }
+                }
+                let x = self.map_point(ce / nchild, &y);
+                let n = geo.nodes[ce * geo.nn + j];
+                doflocs[n * g..(n + 1) * g].copy_from_slice(&x[..g]);
+            }
+        }
+        out.with_quadratic(doflocs).unwrap()
+    }
+
+    /// Refinement of the vertices and elements; `children[k][e]`, if given,
+    /// receives the reference coordinates (in element `e`) of the vertices of
+    /// its `k`-th child.
+    fn refine_linear(&self, mut children_out: Option<&mut Vec<Vec<Vec<[f64; 3]>>>>) -> Mesh {
         let cell = self.cell;
         let el = ScalarElement::new(cell, 2).unwrap();
-        let elem = Element::parse(match cell {
-            CellType::Tri => "TriP2",
-            CellType::Quad => "QuadQ2",
-            CellType::Tet => "TetP2",
-            CellType::Hex => "HexQ2",
-        })
-        .unwrap();
+        let elem = Element::parse(Mesh::quadratic_spec(cell)).unwrap();
         let dofs = Dofs::new(self, &elem);
         let p = dofs.doflocs(self, &elem);
         // children in reference coordinates
@@ -406,7 +673,7 @@ impl Mesh {
                     vec![m03, m13, m23, v[3]],
                 ]
             }
-            CellType::Quad | CellType::Hex => {
+            CellType::Line | CellType::Quad | CellType::Hex => {
                 let dim = cell.dim();
                 let mut out = vec![];
                 for o in 0..(1 << dim) {
@@ -451,8 +718,14 @@ impl Mesh {
             vec![]
         };
         let nb = elem.nbfun();
-        let mut t = Vec::with_capacity(self.nelems() * templates.len() * self.nvc());
-        let dim = self.dim;
+        let nchild = templates.len() + octa.first().map_or(0, |o| o.2.len());
+        if let Some(c) = children_out.as_deref_mut() {
+            *c = vec![vec![vec![]; self.nelems()]; nchild];
+        }
+        let mut t = Vec::with_capacity(self.nelems() * nchild * self.nvc());
+        let dim = self.gdim;
+        // the orientation of elements is kept positive only in flat meshes
+        let orient = cell.is_simplex() && dim == cell.dim() && dim >= 2;
         for e in 0..self.nelems() {
             let ed = &dofs.element_dofs[e * nb..(e + 1) * nb];
             let mut tmpls: Vec<&Vec<usize>> = templates.iter().collect();
@@ -465,10 +738,11 @@ impl Mesh {
                     .unwrap();
                 tmpls.extend(octa[best].2.iter());
             }
-            for tmpl in tmpls {
-                let mut c: Vec<usize> = tmpl.iter().map(|&i| ed[i]).collect();
-                if cell.is_simplex() {
+            for (k, tmpl) in tmpls.into_iter().enumerate() {
+                let mut loc = tmpl.clone();
+                if orient {
                     // keep positive orientation
+                    let c: Vec<usize> = loc.iter().map(|&i| ed[i]).collect();
                     let x0: Vec<f64> = (0..dim).map(|d| p[c[0] * dim + d]).collect();
                     let mut m = [[0.0; 3]; 3];
                     for i in 0..dim {
@@ -482,14 +756,16 @@ impl Mesh {
                         det3(&m)
                     };
                     if det < 0.0 {
-                        c.swap(1, 2);
+                        loc.swap(1, 2);
                     }
                 }
-                t.extend(c);
+                if let Some(c) = children_out.as_deref_mut() {
+                    c[k][e] = loc.iter().map(|&i| el.nodes[i]).collect();
+                }
+                t.extend(loc.iter().map(|&i| ed[i]));
             }
         }
-        let mut out = Mesh::new(cell, p, t).unwrap();
-        let nchild = templates.len() + octa.first().map_or(0, |o| o.2.len());
+        let mut out = Mesh::new(cell, self.gdim, p, t).unwrap();
         // subdomains: the children of element e are e * nchild .. (e + 1) * nchild
         for (k, v) in &self.tags.subdomains {
             let c: Vec<usize> = v.iter().flat_map(|&e| e * nchild..(e + 1) * nchild).collect();
@@ -525,7 +801,7 @@ impl Mesh {
                         }
                     }
                 }
-                debug_assert_eq!(fc.len(), 1 << (self.dim - 1));
+                debug_assert_eq!(fc.len(), 1 << (cell.dim() - 1));
             }
             let topo = self.topo();
             for (k, v) in &self.tags.boundaries {
@@ -584,18 +860,61 @@ impl Dofs {
         let nb = elem.nbfun();
         let ne = mesh.nelems();
         let mut element_dofs = vec![0; ne * nb];
+        if elem.perm == DofPerm::Identity {
+            for e in 0..ne {
+                for (j, ld) in elem.local.iter().enumerate() {
+                    let g = mesh.entity(e, ld.kind, ld.ent);
+                    element_dofs[e * nb + j] = offsets[ld.kind] + g * elem.counts[ld.kind] + ld.slot;
+                }
+            }
+            return Dofs { n, nbfun: nb, offsets, element_dofs };
+        }
+        // the permutation hook: the slot of every local DOF on an entity in
+        // each orientation of the entity
+        let perm = Dofs::entity_permutation(mesh.cell, elem);
+        let ori = mesh.orientations();
+        let (nec, nfc) = (mesh.cell.nedges(), mesh.cell.nfacets());
         for e in 0..ne {
             for (j, ld) in elem.local.iter().enumerate() {
                 let g = mesh.entity(e, ld.kind, ld.ent);
-                element_dofs[e * nb + j] = offsets[ld.kind] + g * elem.counts[ld.kind] + ld.slot;
+                let code = match ld.kind {
+                    1 => ori.t2e[e * nec + ld.ent],
+                    2 => ori.t2f[e * nfc + ld.ent],
+                    _ => 0,
+                };
+                element_dofs[e * nb + j] = offsets[ld.kind] + g * elem.counts[ld.kind] + perm[j][code as usize];
             }
         }
         Dofs { n, nbfun: nb, offsets, element_dofs }
     }
 
+    /// `perm[j][code]`: the slot on its entity of local DOF `j` when the
+    /// entity has orientation `code` (see [`Orientations`]), for elements
+    /// whose `perm` is not the identity.
+    pub fn entity_permutation(cell: CellType, elem: &Element) -> Vec<Vec<usize>> {
+        let two_vertex = |kind: usize| kind == 1 || (kind == 2 && cell.dim() == 2);
+        elem.local
+            .iter()
+            .map(|ld| {
+                let mut out = vec![ld.slot; 8];
+                if elem.perm == DofPerm::ReverseOnReversedEdges && two_vertex(ld.kind) {
+                    // the DOFs of the same component on this entity, in order
+                    let same: Vec<&crate::element::LocalDof> = elem
+                        .local
+                        .iter()
+                        .filter(|o| o.kind == ld.kind && o.ent == ld.ent && o.comp == ld.comp && o.k == ld.k)
+                        .collect();
+                    let i = same.iter().position(|o| o.slot == ld.slot).unwrap();
+                    out[1] = same[same.len() - 1 - i].slot;
+                }
+                out
+            })
+            .collect()
+    }
+
     /// Physical location of each global dof.
     pub fn doflocs(&self, mesh: &Mesh, elem: &Element) -> Vec<f64> {
-        let dim = mesh.dim;
+        let dim = mesh.gdim;
         let mut out = vec![0.0; self.n * dim];
         for e in 0..mesh.nelems() {
             for (j, ld) in elem.local.iter().enumerate() {
@@ -648,6 +967,7 @@ mod topology_tests {
 
     fn base(cell: CellType) -> Mesh {
         let (p, t): (Vec<f64>, Vec<usize>) = match cell {
+            CellType::Line => (vec![0., 0.3, 1.], vec![0, 1, 2, 1]),
             CellType::Tri => (vec![0., 0., 1., 0., 0., 1., 1., 1.], vec![0, 1, 2, 1, 3, 2]),
             CellType::Quad => (vec![0., 0., 1., 0., 1., 1., 0., 1.], vec![0, 1, 2, 3]),
             CellType::Tet => (vec![0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 1., 1., 1.], vec![0, 1, 2, 3, 1, 2, 3, 4]),
@@ -659,14 +979,14 @@ mod topology_tests {
                 (p, vec![0, 1, 3, 2, 4, 5, 7, 6])
             }
         };
-        Mesh::new(cell, p, t).unwrap()
+        Mesh::new(cell, cell.dim(), p, t).unwrap()
     }
 
     /// The sort-based numbering reproduces the hash-map sweep exactly, both
     /// below and above the parallel cutoff.
     #[test]
     fn topology_matches_reference_numbering() {
-        for (cell, nref) in [(CellType::Tri, 3), (CellType::Tri, 8), (CellType::Quad, 7), (CellType::Tet, 2), (CellType::Tet, 5), (CellType::Hex, 5)] {
+        for (cell, nref) in [(CellType::Line, 4), (CellType::Line, 17), (CellType::Tri, 3), (CellType::Tri, 8), (CellType::Quad, 7), (CellType::Tet, 2), (CellType::Tet, 5), (CellType::Hex, 5)] {
             let mut m = base(cell);
             for _ in 0..nref {
                 m = m.refined();
@@ -678,6 +998,96 @@ mod topology_tests {
             assert_eq!(a.f2t_local, b.f2t_local);
             assert_eq!(a.edges, b.edges);
             assert_eq!(a.t2e, b.t2e);
+        }
+    }
+
+    /// Line meshes: facets are the vertices, boundary facets the end points.
+    #[test]
+    fn line_topology() {
+        let m = base(CellType::Line).refined().refined();
+        assert_eq!(m.nelems(), 8);
+        assert_eq!(m.topo().nfacets(), 9);
+        let b: Vec<usize> = m.boundary_facets().iter().map(|&f| m.topo().facets[f]).collect();
+        let x: Vec<f64> = b.iter().map(|&v| m.p[v]).collect();
+        assert_eq!(x.len(), 2);
+        assert!(x.contains(&0.0) && x.contains(&1.0));
+        assert!(m.topo().edges.is_empty());
+    }
+
+    #[test]
+    fn orientation_codes() {
+        use crate::numbering::{orientation_code, orientation_is_odd};
+        assert_eq!(orientation_code(&[3, 7]), 0);
+        assert_eq!(orientation_code(&[7, 3]), 1);
+        // argsort of the global indices, in itertools.permutations order
+        let perms = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+        for (i, s) in perms.iter().enumerate() {
+            let mut g = [0usize; 3];
+            for (rank, &pos) in s.iter().enumerate() {
+                g[pos] = 10 * (rank + 1);
+            }
+            assert_eq!(orientation_code(&g) as usize, i);
+        }
+        assert!(!orientation_is_odd(3, 0) && orientation_is_odd(3, 1) && !orientation_is_odd(3, 3));
+        // quads: start at the smallest vertex towards its smaller neighbour
+        assert_eq!(orientation_code(&[1, 2, 3, 4]), 0);
+        assert_eq!(orientation_code(&[1, 4, 3, 2]), 1);
+        assert_eq!(orientation_code(&[4, 1, 2, 3]), 2);
+        assert_eq!(orientation_code(&[2, 1, 4, 3]), 3);
+    }
+
+    /// The DOF permutation hook: a synthetic element with two DOFs per edge
+    /// at 1/3 and 2/3 of the local edge direction gets the same physical
+    /// location for every global DOF from both neighbours.
+    #[test]
+    fn dof_permutation_hook() {
+        use crate::element::LocalDof;
+        let mut m = base(CellType::Tri);
+        for _ in 0..3 {
+            m = m.refined();
+        }
+        let tet = base(CellType::Tet).refined();
+        for mesh in [m, tet] {
+            let cell = mesh.cell;
+            let (kind, ents): (usize, Vec<[usize; 2]>) = if cell.dim() == 2 {
+                (2, cell.facets().iter().map(|f| [f[0], f[1]]).collect())
+            } else {
+                (1, cell.edges().to_vec())
+            };
+            let mut local = vec![];
+            for (ent, _) in ents.iter().enumerate() {
+                for slot in 0..2 {
+                    local.push(LocalDof { comp: 0, k: 0, s: local.len(), kind, ent, slot, name: "u".into() });
+                }
+            }
+            let mut counts = [0; 4];
+            counts[kind] = 2;
+            let base_el = Element::parse(if cell.dim() == 2 { "TriP1" } else { "TetP1" }).unwrap();
+            let mut elem = Element { local, counts, ..base_el };
+            let mismatches = |elem: &Element| {
+                let dofs = Dofs::new(&mesh, elem);
+                let mut loc = vec![[f64::NAN; 3]; dofs.n];
+                let mut bad = 0;
+                for e in 0..mesh.nelems() {
+                    let tv = mesh.cell_vertices(e);
+                    for (j, ld) in elem.local.iter().enumerate() {
+                        let [a, b] = ents[ld.ent];
+                        let (xa, xb) = (mesh.vertex(tv[a]), mesh.vertex(tv[b]));
+                        let s = (ld.slot + 1) as f64 / 3.0;
+                        let x = [0, 1, 2].map(|d| xa[d] + s * (xb[d] - xa[d]));
+                        let g = dofs.element_dofs[e * elem.nbfun() + j];
+                        if loc[g][0].is_nan() {
+                            loc[g] = x;
+                        } else if (0..3).any(|d| (loc[g][d] - x[d]).abs() > 1e-12) {
+                            bad += 1;
+                        }
+                    }
+                }
+                bad
+            };
+            assert!(mismatches(&elem) > 0, "{cell:?}: without the hook the neighbours disagree");
+            elem.perm = DofPerm::ReverseOnReversedEdges;
+            assert_eq!(mismatches(&elem), 0, "{cell:?}");
         }
     }
 }

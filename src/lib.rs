@@ -6,9 +6,11 @@ pub mod direct;
 pub mod bench;
 pub mod element;
 pub mod form;
+pub mod geometry;
 pub mod io;
 pub mod iterative;
 pub mod mesh;
+pub mod model_kernels;
 pub mod numbering;
 pub mod partition;
 pub mod quadrature;
@@ -60,18 +62,25 @@ struct PyMesh {
 
 #[pymethods]
 impl PyMesh {
-    /// Mesh(kind, p, t) with p of shape (dim, nverts) and t of shape (nvc, nelems).
+    /// Mesh(kind, p, t, doflocs=None): p of shape (gdim, nverts) with
+    /// tdim <= gdim <= 3 and t of shape (nvc, nelems); `doflocs` (gdim,
+    /// nnodes) makes a quadratic mesh, its nodes numbered like the P2/Q2
+    /// DOFs. With t listing all P2/Q2 nodes of each element (local DOF order)
+    /// and no `doflocs`, p holds all nodes (external formats).
     #[new]
-    fn new(kind: &str, p: PyReadonlyArray2<f64>, t: PyReadonlyArray2<i64>) -> PyResult<Self> {
+    #[pyo3(signature = (kind, p, t, doflocs=None))]
+    fn new(kind: &str, p: PyReadonlyArray2<f64>, t: PyReadonlyArray2<i64>, doflocs: Option<PyReadonlyArray2<f64>>) -> PyResult<Self> {
         let cell = CellType::from_str(kind).ok_or_else(|| err(format!("unknown cell type '{kind}'")))?;
         let p = p.as_array();
         let t = t.as_array();
-        if p.shape()[0] != cell.dim() || t.shape()[0] != cell.nverts() {
-            return Err(err(format!(
-                "expected p of shape ({}, N) and t of shape ({}, M)",
-                cell.dim(),
-                cell.nverts()
-            )));
+        let gdim = p.shape()[0];
+        if gdim < cell.dim() || gdim > 3 {
+            return Err(err(format!("p must have shape (d, N) with {} <= d <= 3", cell.dim())));
+        }
+        let nloc = Element::parse(Mesh::quadratic_spec(cell)).map_err(err)?.nbfun();
+        let full = t.shape()[0] == nloc && t.shape()[0] != cell.nverts() && doflocs.is_none();
+        if t.shape()[0] != cell.nverts() && !full {
+            return Err(err(format!("expected t of shape ({}, M)", cell.nverts())));
         }
         let pv: Vec<f64> = (0..p.shape()[1]).flat_map(|v| (0..p.shape()[0]).map(move |d| (v, d))).map(|(v, d)| p[[d, v]]).collect();
         let mut tv = Vec::with_capacity(t.len());
@@ -84,18 +93,81 @@ impl PyMesh {
                 tv.push(x as usize);
             }
         }
-        Ok(PyMesh { inner: Arc::new(Mesh::new(cell, pv, tv).map_err(err)?) })
+        if full {
+            return Ok(PyMesh { inner: Arc::new(Mesh::from_nodes(cell, gdim, &pv, &tv).map_err(err)?) });
+        }
+        let mut m = Mesh::new(cell, gdim, pv, tv).map_err(err)?;
+        if let Some(d) = doflocs {
+            let d = d.as_array();
+            if d.shape()[0] != gdim {
+                return Err(err("doflocs must have as many rows as p".into()));
+            }
+            let dv: Vec<f64> = (0..d.shape()[1]).flat_map(|v| (0..gdim).map(move |k| (v, k))).map(|(v, k)| d[[k, v]]).collect();
+            m = m.with_quadratic(dv).map_err(err)?;
+        }
+        Ok(PyMesh { inner: Arc::new(m) })
     }
 
-    fn refined(&self, py: Python<'_>, n: usize) -> PyMesh {
+    /// Uniformly refined `n` times; quadratic meshes through their linear
+    /// mesh (straight new nodes) unless `curved`.
+    #[pyo3(signature = (n, curved=false))]
+    fn refined(&self, py: Python<'_>, n: usize, curved: bool) -> PyMesh {
         let inner = py.detach(|| {
             let mut m = Arc::clone(&self.inner);
             for _ in 0..n {
-                m = Arc::new(m.refined());
+                m = Arc::new(m.refined_with(curved));
             }
             m
         });
         PyMesh { inner }
+    }
+
+    /// The quadratic mesh with straight sides (scikit-fem's `from_mesh`).
+    fn to_quadratic(&self, py: Python<'_>) -> PyMesh {
+        let m = Arc::clone(&self.inner);
+        PyMesh { inner: Arc::new(py.detach(move || m.to_quadratic())) }
+    }
+
+    /// The same mesh with other P2/Q2 node coordinates (gdim, nnodes).
+    fn with_doflocs(&self, doflocs: PyReadonlyArray2<f64>) -> PyResult<PyMesh> {
+        let d = doflocs.as_array();
+        let g = self.inner.gdim;
+        if d.shape()[0] != g {
+            return Err(err(format!("doflocs must have shape ({g}, N)")));
+        }
+        let dv: Vec<f64> = (0..d.shape()[1]).flat_map(|v| (0..g).map(move |k| (v, k))).map(|(v, k)| d[[k, v]]).collect();
+        let mut m = self.inner.with_quadratic(dv).map_err(err)?;
+        m.tags = self.inner.tags.clone();
+        Ok(PyMesh { inner: Arc::new(m) })
+    }
+
+    /// The linear mesh (vertices and topology, without the curved geometry).
+    fn linear(&self) -> PyMesh {
+        PyMesh { inner: Arc::new(self.inner.linear()) }
+    }
+
+    /// Nodes of the geometry element: (gdim, nnodes) coordinates, the
+    /// vertices for linear meshes.
+    fn doflocs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        let g = self.inner.geometry();
+        to2d_t(py, g.coords.len() / self.inner.gdim, self.inner.gdim, g.coords)
+    }
+    /// Geometry nodes of each element in the local DOF order, (nloc, nelems).
+    fn geometry_nodes<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<i64>> {
+        let (_, conn, nn) = self.inner.nodes_and_connectivity();
+        let t: Vec<i64> = conn.iter().map(|&x| x as i64).collect();
+        to2d_t(py, self.inner.nelems(), nn, &t)
+    }
+    /// Orientation codes of the element edges (3D), (nedges per cell, nelems);
+    /// see `Orientations` in `src/mesh.rs`.
+    fn t2e_orient<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<u8>> {
+        let o = self.inner.orientations();
+        to2d_t(py, self.inner.nelems(), self.inner.cell.nedges(), &o.t2e)
+    }
+    /// Orientation codes of the element facets, (nfacets per cell, nelems).
+    fn t2f_orient<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<u8>> {
+        let o = self.inner.orientations();
+        to2d_t(py, self.inner.nelems(), self.inner.cell.nfacets(), &o.t2f)
     }
 
     /// Copy with tags added or replaced: dicts of index lists.
@@ -135,16 +207,26 @@ impl PyMesh {
     }
     fn element_midpoints<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
         let m = self.inner.element_midpoints();
-        to2d_t(py, self.inner.nelems(), self.inner.dim, &m)
+        to2d_t(py, self.inner.nelems(), self.inner.gdim, &m)
     }
 
     #[getter]
     fn kind(&self) -> &'static str {
         self.inner.cell.name()
     }
+    /// topological dimension
     #[getter]
     fn dim(&self) -> usize {
-        self.inner.dim
+        self.inner.tdim()
+    }
+    /// geometric dimension (coordinates per point)
+    #[getter]
+    fn gdim(&self) -> usize {
+        self.inner.gdim
+    }
+    #[getter]
+    fn is_quadratic(&self) -> bool {
+        self.inner.quadratic.is_some()
     }
     #[getter]
     fn nverts(&self) -> usize {
@@ -163,7 +245,7 @@ impl PyMesh {
         self.inner.topo().edges.len()
     }
     fn p<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
-        to2d_t(py, self.inner.nverts(), self.inner.dim, &self.inner.p)
+        to2d_t(py, self.inner.nverts(), self.inner.gdim, &self.inner.p)
     }
     fn t<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<i64>> {
         let t: Vec<i64> = self.inner.t.iter().map(|&x| x as i64).collect();
@@ -190,7 +272,7 @@ impl PyMesh {
     }
     fn facet_midpoints<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
         let m = self.inner.facet_midpoints();
-        to2d_t(py, self.inner.topo().nfacets(), self.inner.dim, &m)
+        to2d_t(py, self.inner.topo().nfacets(), self.inner.gdim, &m)
     }
 }
 
@@ -202,12 +284,29 @@ struct PyBasis {
 #[pymethods]
 impl PyBasis {
     #[new]
-    #[pyo3(signature = (mesh, element, intorder=None, facets=None))]
-    fn new(py: Python<'_>, mesh: &PyMesh, element: &str, intorder: Option<usize>, facets: Option<Vec<usize>>) -> PyResult<Self> {
+    #[pyo3(signature = (mesh, element, intorder=None, facets=None, side=0))]
+    fn new(py: Python<'_>, mesh: &PyMesh, element: &str, intorder: Option<usize>, facets: Option<Vec<usize>>, side: usize) -> PyResult<Self> {
         let elem = Arc::new(Element::parse(element).map_err(err)?);
         let m = Arc::clone(&mesh.inner);
-        let b = py.detach(|| Basis::new(m, elem, intorder, facets)).map_err(err)?;
+        let b = py.detach(|| Basis::with_side(m, elem, intorder, facets, side)).map_err(err)?;
         Ok(PyBasis { inner: Arc::new(b) })
+    }
+    /// Facet bases: (outward normals (nitems, nq, gdim), global orientation
+    /// signs (nitems, nq)), with `signs * normals` the same global normal
+    /// from both sides of a facet.
+    fn facet_normals<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyArray2<f64>>)> {
+        let b = &self.inner;
+        if !b.is_facet() {
+            return Err(err("not a facet basis".into()));
+        }
+        let gtabs: Vec<geometry::GeoTab> = b.tables.iter().map(|t| geometry::GeoTab::new(&b.mesh, &t.points, false)).collect();
+        let mut g = geometry::Geom::default();
+        let needs = geometry::Needs { facet_sign: true, ..Default::default() };
+        geometry::compute(&b.mesh, b.items.len(), |r| b.items[r], &b.tables, &gtabs, needs, &mut g);
+        let (ni, nq, gd) = (b.items.len(), b.nq(), b.mesh.gdim);
+        let n: Vec<f64> = g.n.iter().flat_map(|x| x[..gd].to_vec()).collect();
+        let a = numpy::ndarray::Array3::from_shape_vec((ni, nq, gd), n).unwrap();
+        Ok((a.into_pyarray(py).into_any(), to2d(py, ni, nq, g.fsign)))
     }
     #[getter(N)]
     fn n(&self) -> usize {
@@ -247,7 +346,7 @@ impl PyBasis {
     }
     fn doflocs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
         let d = self.inner.dofs.doflocs(&self.inner.mesh, &self.inner.elem);
-        to2d_t(py, self.inner.dofs.n, self.inner.mesh.dim, &d)
+        to2d_t(py, self.inner.dofs.n, self.inner.mesh.gdim, &d)
     }
     /// Dofs on the given facets: (global dofs, local dof index of each).
     fn facet_dofs<'py>(&self, py: Python<'py>, facets: Vec<usize>) -> PyResult<(Bound<'py, PyArray1<i64>>, Bound<'py, PyArray1<i64>>)> {
@@ -273,7 +372,8 @@ impl PyBasis {
         grads: bool,
     ) -> PyResult<(Bound<'py, PyArray2<f64>>, Option<Bound<'py, PyArray2<f64>>>, Option<Bound<'py, PyAny>>)> {
         let r = refpoints.as_array();
-        let dim = self.inner.mesh.dim;
+        let dim = self.inner.mesh.tdim();
+        let gdim = self.inner.mesh.gdim;
         if r.shape()[0] != dim {
             return Err(err(format!("refpoints must have shape ({dim}, n)")));
         }
@@ -292,14 +392,14 @@ impl PyBasis {
         };
         let b = Arc::clone(&self.inner);
         let s = py.detach(move || sample::sample(&b, xv.as_deref(), &xi, &elements, grads)).map_err(err)?;
-        let npts = s.points.len() / dim;
-        let pts = to2d(py, npts, dim, s.points);
+        let npts = s.points.len() / gdim;
+        let pts = to2d(py, npts, gdim, s.points);
         if x.is_none() {
             return Ok((pts, None, None));
         }
         let vals = to2d(py, s.ncomp, npts, s.values);
         let g = if grads {
-            let a = numpy::ndarray::Array3::from_shape_vec((s.ncomp, dim, npts), s.grads).unwrap();
+            let a = numpy::ndarray::Array3::from_shape_vec((s.ncomp, gdim, npts), s.grads).unwrap();
             Some(a.into_pyarray(py).into_any())
         } else {
             None
@@ -381,9 +481,23 @@ fn clear_symbolic_cache() {
     sparse::clear_symbolic_cache()
 }
 
-/// compile_form(nodes, root, kind) where nodes = [(op, args, ints, floats, shape)].
+/// compile_form(nodes, root, kind, kernel=None) where nodes = [(op, args,
+/// ints, floats, shape)]; `kernel` = (name, params) tags a predefined form
+/// with its handwritten kernel ("laplace", "mass", "vector_laplace",
+/// "elasticity" with [lambda, mu]).
 #[pyfunction]
-fn compile_form(nodes: Vec<(String, Vec<usize>, Vec<i64>, Vec<f64>, Vec<usize>)>, root: usize, kind: &str) -> PyResult<PyForm> {
+#[pyo3(signature = (nodes, root, kind, kernel=None))]
+fn compile_form(nodes: Vec<(String, Vec<usize>, Vec<i64>, Vec<f64>, Vec<usize>)>, root: usize, kind: &str, kernel: Option<(String, Vec<f64>)>) -> PyResult<PyForm> {
+    let kernel = match kernel {
+        None => None,
+        Some((name, p)) => Some(match (name.as_str(), p.as_slice()) {
+            ("laplace", []) => form::Kernel::Laplace,
+            ("mass", []) => form::Kernel::Mass,
+            ("vector_laplace", []) => form::Kernel::VectorLaplace,
+            ("elasticity", [l, m]) => form::Kernel::Elasticity { lambda: *l, mu: *m },
+            _ => return Err(err(format!("unknown kernel '{name}'"))),
+        }),
+    };
     let kind = match kind {
         "bilinear" => FormKind::Bilinear,
         "linear" => FormKind::Linear,
@@ -394,7 +508,9 @@ fn compile_form(nodes: Vec<(String, Vec<usize>, Vec<i64>, Vec<f64>, Vec<usize>)>
         .into_iter()
         .map(|(op, args, ints, floats, shape)| TNode { op, args, ints, floats, shape })
         .collect();
-    Ok(PyForm { inner: compile(&nodes, root, kind).map_err(err)? })
+    let mut inner = compile(&nodes, root, kind).map_err(err)?;
+    inner.kernel = kernel;
+    Ok(PyForm { inner })
 }
 
 /// (data, indices, indptr) as NumPy arrays, indices as int32 when `big`
@@ -741,6 +857,8 @@ fn read_mesh<'py>(py: Python<'py>, format: &str, data: &[u8], cell_type: Option<
     d.set_item("cell_type", m.cell.name())?;
     d.set_item("p", pm.p(py))?;
     d.set_item("t", pm.t(py))?;
+    d.set_item("gdim", m.gdim)?;
+    d.set_item("quadratic", m.quadratic.is_some())?;
     d.set_item("boundaries", pm.boundaries(py))?;
     d.set_item("subdomains", pm.subdomains(py))?;
     d.set_item("orientations", pm.orientations(py))?;

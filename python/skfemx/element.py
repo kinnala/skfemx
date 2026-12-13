@@ -1,12 +1,24 @@
 """Element classes with scikit-fem names."""
 
 
+_CELL_DIM = {"line": 1, "tri": 2, "quad": 2, "tet": 3, "hex": 3}
+
+
 class Element:
     """Base class; ``spec`` is the string understood by the Rust core."""
 
     spec = None
     cell = None
     maxdeg = None
+    #: derivative kinds the element provides besides values and gradients
+    #: (``"div"``, ``"curl"``: H(div)/H(curl) elements, none yet); for the
+    #: others ``div`` and ``curl`` are formed from the gradient
+    provides = ()
+
+    @property
+    def dim(self):
+        """Dimension of the reference cell."""
+        return _CELL_DIM[self.cell]
 
     def __mul__(self, other):
         return ElementComposite(self, other)
@@ -27,6 +39,13 @@ def _scalar(name, spec, cell, deg):
     return cls
 
 
+ElementLineP0 = _scalar("ElementLineP0", "LineP0", "line", 0)
+ElementLineP1 = _scalar("ElementLineP1", "LineP1", "line", 1)
+ElementLineP2 = _scalar("ElementLineP2", "LineP2", "line", 2)
+ElementTriP0 = _scalar("ElementTriP0", "TriP0", "tri", 0)
+ElementQuad0 = _scalar("ElementQuad0", "QuadQ0", "quad", 0)
+ElementTetP0 = _scalar("ElementTetP0", "TetP0", "tet", 0)
+ElementHex0 = _scalar("ElementHex0", "HexQ0", "hex", 0)
 ElementTriP1 = _scalar("ElementTriP1", "TriP1", "tri", 1)
 ElementTriP2 = _scalar("ElementTriP2", "TriP2", "tri", 2)
 ElementQuad1 = _scalar("ElementQuad1", "QuadQ1", "quad", 2)
@@ -38,21 +57,31 @@ ElementHex2 = _scalar("ElementHex2", "HexQ2", "hex", 6)
 
 
 class ElementVector(Element):
-    """Vector-valued element with one copy of ``elem`` per spatial dimension."""
+    """Vector-valued element with ``dim`` copies of ``elem``; ``dim``
+    defaults to the dimension of the element's cell, as in scikit-fem (pass
+    e.g. ``dim=3`` for displacements of trusses and shells in 3D)."""
 
     def __init__(self, elem, dim=None):
         if isinstance(elem, (ElementVector, ElementComposite)):
             raise ValueError("ElementVector takes a scalar element")
-        cdim = 2 if elem.cell in ("tri", "quad") else 3
-        if dim is not None and dim != cdim:
-            raise ValueError("this prototype only supports dim equal to the mesh dimension")
+        cdim = _CELL_DIM[elem.cell]
+        dim = cdim if dim is None else int(dim)
+        if dim not in (1, 2, 3):
+            raise ValueError("ElementVector: dim must be 1, 2 or 3")
         self.elem = elem
         self.cell = elem.cell
         self.maxdeg = elem.maxdeg
-        self.spec = f"vector({elem.spec})"
+        self.vdim = dim
+        self.spec = f"vector({elem.spec})" if dim == cdim else f"vector({elem.spec},{dim})"
+
+    @property
+    def dim(self):
+        """Number of vector components (scikit-fem's ``ElementVector.dim``)."""
+        return self.vdim
 
     def __repr__(self):
-        return f"ElementVector({self.elem!r})"
+        cdim = _CELL_DIM[self.cell]
+        return f"ElementVector({self.elem!r})" if self.vdim == cdim else f"ElementVector({self.elem!r}, {self.vdim})"
 
 
 class ElementComposite(Element):

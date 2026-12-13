@@ -1,6 +1,6 @@
 //! Gmsh `.msh` files: MSH 2.2 and 4.1, ASCII and binary.
 
-use super::{encode_tags, facet_vertices, file_cell, fmt_f64, Block, BlockTags, Cursor, Field, Kind, Raw};
+use super::{encode_tags, facet_vertices, file_cell, file_points, fmt_f64, quadratic_order, Block, BlockTags, Cursor, Field, Kind, Raw};
 use crate::mesh::Mesh;
 use crate::refcell::CellType;
 use std::collections::{BTreeMap, HashMap};
@@ -264,7 +264,8 @@ fn read_nodes4(c: &mut Cursor, raw: &mut Raw, nodes: &mut NodeMap) -> Result<(),
 }
 
 /// Append one element to the last block if it matches, else start a block.
-fn push_element(raw: &mut Raw, seen: &mut HashMap<usize, (usize, usize)>, kind: Kind, ho: bool, id: usize, corners: &[usize], tag: Option<i64>) {
+#[allow(clippy::too_many_arguments)]
+fn push_element(raw: &mut Raw, seen: &mut HashMap<usize, (usize, usize)>, kind: Kind, ho: bool, id: usize, corners: &[usize], all: &[usize], tag: Option<i64>) {
     if let Some(&(bi, e)) = seen.get(&id) {
         // the same element again, in another physical group
         if let Some(t) = tag {
@@ -285,11 +286,15 @@ fn push_element(raw: &mut Raw, seen: &mut HashMap<usize, (usize, usize)>, kind: 
             ids: vec![],
             high_order: false,
             extra: vec![],
+            nodes: vec![],
         });
     }
     let b = raw.blocks.last_mut().unwrap();
     b.n += 1;
     b.conn.extend_from_slice(corners);
+    if let Some(o) = quadratic_order(kind, all.len(), true) {
+        b.nodes.extend(o.iter().map(|&i| all[i]));
+    }
     b.ids.push(id);
     b.high_order |= ho;
     if let BlockTags::PerElement(v) = &mut b.tags {
@@ -301,6 +306,7 @@ fn push_element(raw: &mut Raw, seen: &mut HashMap<usize, (usize, usize)>, kind: 
 fn read_elements2(c: &mut Cursor, raw: &mut Raw, nodes: &NodeMap) -> Result<(), String> {
     let n: usize = c.next_line()?.parse().map_err(|_| "bad $Elements count")?;
     let mut corners = Vec::with_capacity(8);
+    let mut all = Vec::with_capacity(27);
     let mut seen: HashMap<usize, (usize, usize)> = HashMap::new();
     if !c.binary {
         for _ in 0..n {
@@ -319,13 +325,15 @@ fn read_elements2(c: &mut Cursor, raw: &mut Raw, nodes: &NodeMap) -> Result<(), 
             }
             let tag = if ntags > 0 { Some(v[3]) } else { None };
             corners.clear();
+            all.clear();
             if kind.ncorners() == 0 {
                 continue;
             }
-            for &x in &v[3 + ntags..3 + ntags + kind.ncorners()] {
-                corners.push(nodes.get(x as usize)?);
+            for &x in &v[3 + ntags..3 + ntags + nn] {
+                all.push(nodes.get(x as usize)?);
             }
-            push_element(raw, &mut seen, kind, ho, id as usize, &corners, tag);
+            corners.extend_from_slice(&all[..kind.ncorners()]);
+            push_element(raw, &mut seen, kind, ho, id as usize, &corners, &all, tag);
         }
     } else {
         let mut done = 0;
@@ -344,14 +352,14 @@ fn read_elements2(c: &mut Cursor, raw: &mut Raw, nodes: &NodeMap) -> Result<(), 
                     }
                 }
                 corners.clear();
-                for k in 0..nn {
+                all.clear();
+                for _ in 0..nn {
                     let x = c.bin_i32()?;
-                    if k < kind.ncorners() {
-                        corners.push(nodes.get(x as usize)?);
-                    }
+                    all.push(nodes.get(x as usize)?);
                 }
                 if kind.ncorners() > 0 {
-                    push_element(raw, &mut seen, kind, ho, id as usize, &corners, tag);
+                    corners.extend_from_slice(&all[..kind.ncorners()]);
+                    push_element(raw, &mut seen, kind, ho, id as usize, &corners, &all, tag);
                 }
             }
             done += nf;
@@ -385,14 +393,21 @@ fn read_elements4(c: &mut Cursor, raw: &mut Raw, nodes: &NodeMap, ents: &[HashMa
             ids: Vec::with_capacity(m),
             high_order: ho,
             extra: vec![],
+            nodes: vec![],
         };
+        let order = quadratic_order(kind, nn, true);
+        let mut all = Vec::with_capacity(nn);
         for _ in 0..m {
             b.ids.push(c.size()? as usize);
-            for k in 0..nn {
-                let x = c.size()? as usize;
-                if k < nc {
-                    b.conn.push(nodes.get(x)?);
-                }
+            all.clear();
+            for _ in 0..nn {
+                all.push(nodes.get(c.size()? as usize)?);
+            }
+            if nc > 0 {
+                b.conn.extend_from_slice(&all[..nc]);
+            }
+            if let Some(o) = &order {
+                b.nodes.extend(o.iter().map(|&i| all[i]));
             }
         }
         if nc > 0 {
@@ -534,7 +549,7 @@ struct Group {
 }
 
 fn groups(mesh: &Mesh) -> (Vec<Group>, Vec<(usize, i64, String)>) {
-    let dim = mesh.dim;
+    let dim = mesh.tdim();
     let mut names = vec![];
     let mut tag = 0i64;
     let mut sub_tag: BTreeMap<&str, i64> = BTreeMap::new();
@@ -570,7 +585,7 @@ fn groups(mesh: &Mesh) -> (Vec<Group>, Vec<(usize, i64, String)>) {
             out.push(Group { dim, tag, phys: sig[e].clone(), cells: vec![], elems: vec![] });
         }
         let g = out.last_mut().unwrap();
-        g.cells.push(file_cell(mesh, e));
+        g.cells.push(file_cell(mesh, e, true));
         g.elems.push(e);
     }
     // tagged facets grouped likewise
@@ -597,6 +612,7 @@ fn groups(mesh: &Mesh) -> (Vec<Group>, Vec<(usize, i64, String)>) {
 
 fn facet_kind(c: CellType) -> Kind {
     match c {
+        CellType::Line => Kind::Vertex,
         CellType::Tri | CellType::Quad => Kind::Line,
         CellType::Tet => Kind::Tri,
         CellType::Hex => Kind::Quad,
@@ -605,8 +621,10 @@ fn facet_kind(c: CellType) -> Kind {
 
 /// Write MSH 4.1 (`version41`) or 2.2, ASCII or binary.
 pub fn write(mesh: &Mesh, point_data: &[Field], cell_data: &[Field], version41: bool, binary: bool) -> Result<Vec<u8>, String> {
-    let dim = mesh.dim;
-    let nv = mesh.nverts();
+    let dim = mesh.tdim();
+    let pts = file_points(mesh);
+    // points: the vertices, or all nodes of quadratic meshes
+    let nv = pts.len();
     let ne = mesh.nelems();
     let (groups, names) = groups(mesh);
     let mut o = Out { buf: Vec::with_capacity(64 * (nv + ne)), binary: false, dsize: 8 };
@@ -626,7 +644,16 @@ pub fn write(mesh: &Mesh, point_data: &[Field], cell_data: &[Field], version41: 
     }
     let main_kind = Kind::of_cell(mesh.cell);
     let fkind = facet_kind(mesh.cell);
-    let x = |v: usize, d: usize| if d < dim { mesh.p[v * dim + d] } else { 0.0 };
+    let x = |v: usize, d: usize| pts[v][d];
+    // quadratic cells: triangle6, quad9, tetra10, hexahedron27
+    let main_type = match (mesh.quadratic.is_some(), main_kind) {
+        (true, Kind::Tri) => 9,
+        (true, Kind::Quad) => 10,
+        (true, Kind::Tet) => 11,
+        (true, Kind::Hex) => 12,
+        _ => gmsh_type(main_kind),
+    };
+    let type_of = |k: Kind| if k == main_kind { main_type } else { gmsh_type(k) };
     o.binary = binary;
     if version41 {
         // entities: no points or bounding entities, a box per entity
@@ -649,10 +676,12 @@ pub fn write(mesh: &Mesh, point_data: &[Field], cell_data: &[Field], version41: 
             }
         }
         o.nl();
-        for d in 1..4 {
+        for d in 0..4 {
             for g in ents.iter().filter(|g| g.dim == d) {
                 o.int(g.tag);
-                for v in lo.iter().chain(hi.iter()) {
+                // points (boundaries of line meshes): one point, no bounding entities
+                let bx: Vec<f64> = if d == 0 { lo.to_vec() } else { lo.iter().chain(hi.iter()).copied().collect() };
+                for v in &bx {
                     o.sp();
                     o.dbl(*v);
                 }
@@ -662,8 +691,10 @@ pub fn write(mesh: &Mesh, point_data: &[Field], cell_data: &[Field], version41: 
                     o.sp();
                     o.int(p);
                 }
-                o.sp();
-                o.size(0);
+                if d > 0 {
+                    o.sp();
+                    o.size(0);
+                }
                 o.nl();
             }
         }
@@ -719,7 +750,7 @@ pub fn write(mesh: &Mesh, point_data: &[Field], cell_data: &[Field], version41: 
             o.sp();
             o.int(g.tag);
             o.sp();
-            o.int(gmsh_type(k));
+            o.int(type_of(k));
             o.sp();
             o.size(g.cells.len() as u64);
             o.nl();
@@ -773,7 +804,7 @@ pub fn write(mesh: &Mesh, point_data: &[Field], cell_data: &[Field], version41: 
             while i < lines.len() {
                 let k = lines[i].0;
                 let j = (i..lines.len()).find(|&j| lines[j].0 != k).unwrap_or(lines.len());
-                o.int(gmsh_type(k));
+                o.int(type_of(k));
                 o.int((j - i) as i64);
                 o.int(2);
                 for l in &lines[i..j] {
@@ -788,7 +819,7 @@ pub fn write(mesh: &Mesh, point_data: &[Field], cell_data: &[Field], version41: 
             }
         } else {
             for l in &lines {
-                o.text(&format!("{} {} 2 {} {}", l.4, gmsh_type(l.0), l.1, l.2));
+                o.text(&format!("{} {} 2 {} {}", l.4, type_of(l.0), l.1, l.2));
                 for &v in l.3 {
                     o.text(&format!(" {}", v + 1));
                 }
@@ -856,12 +887,12 @@ pub fn write(mesh: &Mesh, point_data: &[Field], cell_data: &[Field], version41: 
 fn bbox(mesh: &Mesh) -> ([f64; 3], [f64; 3]) {
     let mut lo = [0.0f64; 3];
     let mut hi = [0.0f64; 3];
-    for d in 0..mesh.dim {
+    for d in 0..mesh.gdim {
         lo[d] = f64::INFINITY;
         hi[d] = f64::NEG_INFINITY;
-        for v in 0..mesh.nverts() {
-            lo[d] = lo[d].min(mesh.p[v * mesh.dim + d]);
-            hi[d] = hi[d].max(mesh.p[v * mesh.dim + d]);
+        for x in file_points(mesh) {
+            lo[d] = lo[d].min(x[d]);
+            hi[d] = hi[d].max(x[d]);
         }
     }
     (lo, hi)

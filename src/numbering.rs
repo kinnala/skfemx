@@ -54,6 +54,44 @@ pub fn sort_key(k: &mut [usize; 4], n: usize) {
     }
 }
 
+/// Orientation code of an entity given the global indices of its vertices in
+/// the local (reference) order: the index of scikit-fem's state
+/// (`skfem.element.element_transforms._global_state`) among `_states`. For 2
+/// and 3 vertices the state is `argsort(g)`, numbered in
+/// `itertools.permutations` order; for a quadrilateral (vertices in a cycle)
+/// it starts at the smallest vertex `k0` and goes towards its smaller
+/// neighbour (`d = +1` or `-1`), code `2 * k0 + (d == -1)`. 0 is the
+/// reference orientation, and for edges 1 means reversed.
+pub fn orientation_code(g: &[usize]) -> u8 {
+    match g.len() {
+        2 => (g[0] > g[1]) as u8,
+        3 => {
+            // argsort of the three indices
+            let mut s = [0usize, 1, 2];
+            s.sort_unstable_by_key(|&i| g[i]);
+            const PERMS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+            PERMS.iter().position(|p| *p == s).unwrap() as u8
+        }
+        4 => {
+            let k0 = (0..4).min_by_key(|&i| g[i]).unwrap();
+            let down = g[(k0 + 1) % 4] >= g[(k0 + 3) % 4];
+            (2 * k0 + down as usize) as u8
+        }
+        _ => 0,
+    }
+}
+
+/// Whether the orientation `code` of an entity with `n` vertices reverses it
+/// (scikit-fem's `_is_odd`).
+pub fn orientation_is_odd(n: usize, code: u8) -> bool {
+    match n {
+        2 => code == 1,
+        3 => matches!(code, 1 | 2 | 5),
+        4 => code % 2 == 1,
+        _ => false,
+    }
+}
+
 /// Result of numbering one kind of entity.
 pub struct Numbering {
     /// entity id of each slot
