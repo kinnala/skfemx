@@ -9,7 +9,11 @@ entry positions), with 1 thread and with all threads. The reference is scikit-fe
 scikit-fem master and a C compiler are present, plain scikit-fem
 ``BilinearForm`` otherwise (skipped for the expensive cases).
 
-    python benchmarks/assembly.py [--reps N] [--cases 0,1] [--threads 1,4]
+    python benchmarks/assembly.py [--reps N] [--cases 0,1] [--threads 1,4] [--models]
+
+``--models`` assembles the linear elasticity and Poisson cases with
+``skfemx.models`` (handwritten kernels on affine simplices) instead of the
+same forms written out.
 """
 import argparse
 import json
@@ -89,8 +93,13 @@ def worker(case, reps, lib):
         import skfemx as F
         form, b, kw = setup("skfemx", case)
         b.N
+        bf0 = F.BilinearForm(form)
+        if os.environ.get("SKFEMX_BENCH_MODELS") and case in (1, 2, 3):
+            # the predefined forms of skfemx.models, with handwritten kernels
+            from skfemx.models import laplace, linear_elasticity
+            bf0 = linear_elasticity(lmbda, mu) if case == 1 else laplace
         for cache in (False, True):
-            bf = F.BilinearForm(form)
+            bf = bf0
             bf.assemble(b, cache=cache, **kw).evaluate()      # compile + (cached) pattern
             best = float("inf")
             for _ in range(reps):
@@ -153,8 +162,12 @@ def main():
     ap.add_argument("--cases")
     ap.add_argument("--threads", help="comma-separated thread counts (default 1 and cpu_count)")
     ap.add_argument("--json")
+    ap.add_argument("--models", action="store_true",
+                    help="skfemx assembles cases 1-3 with skfemx.models (handwritten kernels)")
     ap.add_argument("--worker", help=argparse.SUPPRESS)
     a = ap.parse_args()
+    if a.models:
+        os.environ["SKFEMX_BENCH_MODELS"] = "1"
     if a.worker:
         c, lib = a.worker.split(",")
         return worker(int(c), a.reps, lib)

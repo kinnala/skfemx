@@ -48,7 +48,7 @@ same numbers (see `tests/test_vs_skfem.py`).
 | Nonlinear | `NonlinearForm`, imported from `skfemx` and used with the ordinary helpers (scikit-fem master has it in `skfem.autodiff`): residual `form(u, v, w)` or energy `form(u, w)` with `hessian=True`; `assemble(basis, x=..., cache=True)` returns the lazy pair `(J, -F)` |
 | Forms | `BilinearForm`, `LinearForm`, `Functional`; composite signatures `a(u, p, v, q, w)`; two-basis assembly `asm(form, ubasis, vbasis)` |
 | `w` | `w.x`, `w.n`, `w.h`, `w.t` (curves), constants, dof vectors / `basis.interpolate(x)` as fields (`w['u']`, `w.u`, `grad(w['u'])`) |
-| Models | `skfemx.models` (`laplace`, `mass`, `unit_load`, `vector_laplace`, `linear_elasticity`, `divergence`, ...), as `skfem.models` |
+| Models | `skfemx.models` (`laplace`, `mass`, `unit_load`, `vector_laplace`, `linear_elasticity`, `divergence`, ...), as `skfem.models`; `laplace`, `mass`, `vector_laplace` and `linear_elasticity` have handwritten kernels on straight-sided simplices (see [Predefined forms](#predefined-forms-skfemxmodels)) |
 | Helpers | `grad, d, div, curl, sym_grad, dot, ddot, mul, prod, trace, transpose, eye, identity, det, inv, cross, mag, dd`, in `skfemx.helpers` (as in scikit-fem) and at the top level (`from skfemx import *` includes them, except the alias `d`); numpy ufuncs (`np.sin`, `np.exp`, `np.sqrt`, …) inside forms |
 | Linear algebra | lazy `A + B`, `c * A`, `A.T`, `A @ x`, `bmat`, `concatenate`, `condense`, `solve(..., solver="lu" \| "cholesky" \| "cg" \| solver_iter_pcg(...) \| callable)`, `.to_scipy()`, `.toarray()` |
 | Dofs | `get_dofs()`, `get_dofs(name \| {names} \| predicate \| facet indices)`, `.all(["u^1^1", ...])` (skfem dof names), `basis.split(x)`, `doflocs`, `element_dofs` |
@@ -205,6 +205,32 @@ axial = BilinearForm(lambda u, v, w: dot(dot(grad(u), w.t), w.t) * dot(dot(grad(
   (Morley, Argyris), which are not implemented yet; membranes and
   Laplace-Beltrami problems work with the H1 elements.
 
+## Predefined forms (`skfemx.models`)
+
+`skfemx.models` has scikit-fem's predefined forms. On straight-sided
+lines, triangles and tetrahedra (with `gdim == tdim`), `laplace`, `mass`,
+`vector_laplace` and `linear_elasticity(Lambda, Mu)` (numeric parameters)
+assemble with handwritten kernels (`src/model_kernels.rs`). The
+physical gradients are constant multiples of the reference ones, so each
+element matrix is a contraction of reference tensors computed once with the
+basis' quadrature: `|det J| sum_ab (J^-1 J^-T)_ab R^ab` for the Laplacian.
+This skips the geometry, physical gradients and tables at every quadrature
+point. Everywhere else (quads and hexes, curved or embedded meshes, facets,
+other elements) the same forms take the generic path, bit for bit. The
+kernels agree with the generic path to rounding (~1e-16 relative,
+`tests/test_models.py`), but not bitwise; the same form written out
+(`BilinearForm(lambda u, v, w: dot(grad(u), grad(v)))`) keeps the generic path
+and its exact results.
+
+Core assembly time (ms, cached pattern, `benchmarks/assembly.py --models`,
+Linux x86_64, 4 logical CPUs):
+
+| case | generic, 1 thread | kernel, 1 thread | kernel, 4 threads | cforms, 1 / 4 threads |
+|---|---|---|---|---|
+| Poisson P1 tet 36³ | 89.5 | 35.6 | 10.8 | 34.5 / 13.2 |
+| Poisson P2 tet 17³ | 37.6 | 10.5 | 5.2 | 42.6 / 14.4 |
+| linear elasticity, vector P2 tet 13³ | 73.5 | 53.9 | 23.2 | 181.5 / 79.5 |
+
 ## Workbench
 
 `web/workbench/` is a browser IDE for skfemx: a Python editor, an output
@@ -298,8 +324,8 @@ also be forced explicitly with `.evaluate()`, `np.asarray(...)`, `float(...)`
 
 ## Verification
 
-`pytest tests` (393 tests natively with SciPy, scikit-fem master and meshio;
-308 in Pyodide with SciPy and scikit-fem; 227 in Pyodide with NumPy only):
+`pytest tests` (403 tests natively with SciPy, scikit-fem master and meshio;
+318 in Pyodide with SciPy and scikit-fem; 227 in Pyodide with NumPy only):
 
 * agreement with scikit-fem to ~1e-12 on identical meshes for all 8 elements,
   with and without facet terms;

@@ -10,6 +10,7 @@ pub mod geometry;
 pub mod io;
 pub mod iterative;
 pub mod mesh;
+pub mod model_kernels;
 pub mod numbering;
 pub mod partition;
 pub mod quadrature;
@@ -480,9 +481,23 @@ fn clear_symbolic_cache() {
     sparse::clear_symbolic_cache()
 }
 
-/// compile_form(nodes, root, kind) where nodes = [(op, args, ints, floats, shape)].
+/// compile_form(nodes, root, kind, kernel=None) where nodes = [(op, args,
+/// ints, floats, shape)]; `kernel` = (name, params) tags a predefined form
+/// with its handwritten kernel ("laplace", "mass", "vector_laplace",
+/// "elasticity" with [lambda, mu]).
 #[pyfunction]
-fn compile_form(nodes: Vec<(String, Vec<usize>, Vec<i64>, Vec<f64>, Vec<usize>)>, root: usize, kind: &str) -> PyResult<PyForm> {
+#[pyo3(signature = (nodes, root, kind, kernel=None))]
+fn compile_form(nodes: Vec<(String, Vec<usize>, Vec<i64>, Vec<f64>, Vec<usize>)>, root: usize, kind: &str, kernel: Option<(String, Vec<f64>)>) -> PyResult<PyForm> {
+    let kernel = match kernel {
+        None => None,
+        Some((name, p)) => Some(match (name.as_str(), p.as_slice()) {
+            ("laplace", []) => form::Kernel::Laplace,
+            ("mass", []) => form::Kernel::Mass,
+            ("vector_laplace", []) => form::Kernel::VectorLaplace,
+            ("elasticity", [l, m]) => form::Kernel::Elasticity { lambda: *l, mu: *m },
+            _ => return Err(err(format!("unknown kernel '{name}'"))),
+        }),
+    };
     let kind = match kind {
         "bilinear" => FormKind::Bilinear,
         "linear" => FormKind::Linear,
@@ -493,7 +508,9 @@ fn compile_form(nodes: Vec<(String, Vec<usize>, Vec<i64>, Vec<f64>, Vec<usize>)>
         .into_iter()
         .map(|(op, args, ints, floats, shape)| TNode { op, args, ints, floats, shape })
         .collect();
-    Ok(PyForm { inner: compile(&nodes, root, kind).map_err(err)? })
+    let mut inner = compile(&nodes, root, kind).map_err(err)?;
+    inner.kernel = kernel;
+    Ok(PyForm { inner })
 }
 
 /// (data, indices, indptr) as NumPy arrays, indices as int32 when `big`

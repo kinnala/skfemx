@@ -46,6 +46,8 @@ cases = [
     # quadratic (isoparametric) and embedded (manifold) geometry
     ("tet2 ball P2", fx.Basis(fx.MeshTet2.init_ball(3), fx.ElementTetP2()), laplace, "cholesky"),
     ("sphere P2", fx.Basis(fx.MeshTri2.init_sphere(5), fx.ElementTriP2()), fx.BilinearForm(lambda u, v, w: dot(grad(u), grad(v)) + u * v), "cholesky"),
+    # skfemx.models: handwritten kernels
+    ("models P1 tet", fx.Basis(fx.MeshTet.init_tensor(x, x, x), fx.ElementTetP1()), __import__("skfemx.models", fromlist=["x"]).laplace, "cholesky"),
     ("line P2", fx.Basis(fx.MeshLine1(np.linspace(0, 1, 8001)), fx.ElementLineP2()), laplace, "auto"),
 ]
 for name, b, form, method in cases:

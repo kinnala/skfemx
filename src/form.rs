@@ -504,8 +504,25 @@ pub struct Output {
     pub reg: u32,
 }
 
+/// A handwritten element kernel for a predefined form (`skfemx.models`),
+/// used instead of the generic tape and grouped contraction when the basis
+/// allows it (see `crate::model_kernels`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kernel {
+    /// dot(grad u, grad v)
+    Laplace,
+    /// u v
+    Mass,
+    /// ddot(grad u, grad v) of vector fields
+    VectorLaplace,
+    /// 2 mu eps(u) : eps(v) + lambda div u div v
+    Elasticity { lambda: f64, mu: f64 },
+}
+
 #[derive(Clone, Debug)]
 pub struct CompiledForm {
+    /// handwritten kernel of a predefined form, if any
+    pub kernel: Option<Kernel>,
     pub kind: FormKind,
     pub nregs: usize,
     pub consts: Vec<(u32, f64)>,
@@ -645,7 +662,7 @@ pub fn build_tape(dag: &Dag, raw: Vec<(Option<Term>, Option<Term>, u32)>, kind: 
         .into_iter()
         .map(|(trial, test, id)| Output { trial, test, reg: reg[&id] })
         .collect();
-    CompiledForm { kind, nregs: ids.len(), consts, terms: tterms, tape, outputs }
+    CompiledForm { kernel: None, kind, nregs: ids.len(), consts, terms: tterms, tape, outputs }
 }
 
 impl CompiledForm {

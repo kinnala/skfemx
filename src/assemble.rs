@@ -481,6 +481,8 @@ pub fn assemble(
 
     let (ulay, vlay) = (Layout::new(&ubasis.elem), Layout::new(&vbasis.elem));
     let groups = build_groups(form, &ubasis.elem, &vbasis.elem, &ulay, &vlay)?;
+    // handwritten kernel of a predefined form (skfemx.models), if it applies
+    let kprep = crate::model_kernels::prepare(form, ubasis, vbasis);
     // derivative slots of the tables: value and the gdim partial derivatives
     let nd_all = gdim + 1;
 
@@ -492,6 +494,13 @@ pub fn assemble(
     // chunk made threads contend in the allocator (mmap/munmap of large
     // blocks), which cost more than the work itself.
     let work = |items: &[usize], sc: &mut Scratch, sink: &mut dyn FnMut(usize, &[f64])| -> f64 {
+        if let Some(kp) = &kprep {
+            for &it in items {
+                kp.element(vbasis, vbasis.items[it].0, &mut sc.k, &mut sc.h);
+                sink(it, &sc.k);
+            }
+            return 0.0;
+        }
         let Scratch { geom, ug, vg, fg, regs, tv, tu, k, h, kg, cv } = sc;
         geometry(prep.basis, items, &prep.gtabs, prep.needs, geom);
         let geom = &*geom;

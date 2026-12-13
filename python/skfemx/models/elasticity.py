@@ -66,4 +66,8 @@ def linear_elasticity(Lambda=1., Mu=1.):
     def weakform(u, v, w):
         return ddot(C(sym_grad(u)), sym_grad(v))
 
+    import numbers
+    if isinstance(Lambda, numbers.Real) and isinstance(Mu, numbers.Real):
+        # handwritten kernel on straight-sided simplices (src/model_kernels.rs)
+        weakform._kernel = ("elasticity", [float(Lambda), float(Mu)])
     return weakform

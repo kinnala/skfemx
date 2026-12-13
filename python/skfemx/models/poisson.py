@@ -23,3 +23,10 @@ def mass(u, v, _):
 @LinearForm
 def unit_load(v, _):
     return v
+
+
+# handwritten kernels on straight-sided simplices (src/model_kernels.rs);
+# the generic compiled form is used everywhere else
+laplace._kernel = ("laplace", [])
+vector_laplace._kernel = ("vector_laplace", [])
+mass._kernel = ("mass", [])

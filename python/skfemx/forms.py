@@ -139,7 +139,7 @@ class Form:
             if out.shape != ():
                 raise ValueError(f"{self!r} must return a scalar, got shape {out.shape}")
             nodes, root = serialize(out)
-            compiled = _core.compile_form(nodes, root, self.kind)
+            compiled = _core.compile_form(nodes, root, self.kind, getattr(self, "_kernel", None))
             self._cache[ckey] = compiled
         return compiled, fields
 
