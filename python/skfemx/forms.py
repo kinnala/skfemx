@@ -142,9 +142,9 @@ class BilinearForm(Form):
 
     def assemble(self, ubasis, vbasis=None, *, cache=False, **kwargs):
         """Lazy assembly. With ``cache=True`` the sparsity pattern is kept
-        value-independent (explicit zeros are stored), the COO to CSC
-        conversion is cached for the basis pair and solves reuse the
-        symbolic factorisation (as long as condense keeps the same dofs)."""
+        value-independent (explicit zeros are stored), the CSR pattern
+        and the position of every element entry are cached for the basis
+        pair and solves reuse the symbolic factorisation (as long as condense keeps the same dofs)."""
         from .lazy import AssembledMatrix
         if not isinstance(ubasis, AbstractBasis):
             raise TypeError("assemble expects a basis")

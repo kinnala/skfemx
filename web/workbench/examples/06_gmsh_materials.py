@@ -5,7 +5,6 @@
 # legacy VTK and read back.
 import numpy as np
 from skfemx import *
-from skfemx.helpers import dot, grad
 
 m = Mesh.load('examples/two_materials.msh')
 print(f'{type(m).__name__}: {m.nvertices} vertices, {m.nelements} elements')

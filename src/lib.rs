@@ -7,7 +7,10 @@ pub mod bench;
 pub mod element;
 pub mod form;
 pub mod io;
+pub mod iterative;
 pub mod mesh;
+pub mod numbering;
+pub mod partition;
 pub mod quadrature;
 pub mod sample;
 pub mod refcell;
@@ -23,7 +26,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 use refcell::CellType;
-use sparse::Csc;
+use sparse::Csr;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -394,13 +397,34 @@ fn compile_form(nodes: Vec<(String, Vec<usize>, Vec<i64>, Vec<f64>, Vec<usize>)>
     Ok(PyForm { inner: compile(&nodes, root, kind).map_err(err)? })
 }
 
+/// (data, indices, indptr) as NumPy arrays, indices as int32 when `big`
+/// (the largest index-like quantity) fits, int64 otherwise.
+fn compressed_arrays<'py>(
+    py: Python<'py>,
+    vals: Vec<f64>,
+    idx: &[usize],
+    ptr: &[usize],
+    big: usize,
+) -> (Bound<'py, PyArray1<f64>>, Bound<'py, PyAny>, Bound<'py, PyAny>) {
+    let data = vals.into_pyarray(py);
+    if big <= i32::MAX as usize {
+        let i: Vec<i32> = idx.iter().map(|&x| x as i32).collect();
+        let p: Vec<i32> = ptr.iter().map(|&x| x as i32).collect();
+        (data, i.into_pyarray(py).into_any(), p.into_pyarray(py).into_any())
+    } else {
+        let i: Vec<i64> = idx.iter().map(|&x| x as i64).collect();
+        let p: Vec<i64> = ptr.iter().map(|&x| x as i64).collect();
+        (data, i.into_pyarray(py).into_any(), p.into_pyarray(py).into_any())
+    }
+}
+
 #[pyclass(name = "SparseMatrix", module = "skfemx._core", frozen)]
 struct PySparse {
-    inner: Arc<Csc>,
+    inner: Arc<Csr>,
 }
 
 impl PySparse {
-    fn wrap(c: Csc) -> PySparse {
+    fn wrap(c: Csr) -> PySparse {
         PySparse { inner: Arc::new(c) }
     }
 }
@@ -441,21 +465,26 @@ impl PySparse {
         let x = x.as_slice()?;
         Ok(self.inner.matvec(x).map_err(err)?.into_pyarray(py))
     }
-    /// CSC arrays (data, indices, indptr) for scipy.sparse.csc_matrix.
-    fn csc<'py>(&self, py: Python<'py>) -> (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<i64>>, Bound<'py, PyArray1<i64>>) {
+    /// CSR arrays (data, indices, indptr) for scipy.sparse.csr_matrix. The
+    /// index arrays are int32 when nnz and the shape fit (scipy's default
+    /// index type, so scipy keeps them as they are), int64 otherwise.
+    fn csr<'py>(&self, py: Python<'py>) -> (Bound<'py, PyArray1<f64>>, Bound<'py, PyAny>, Bound<'py, PyAny>) {
         let c = &self.inner;
-        (
-            c.vals.clone().into_pyarray(py),
-            c.rowidx.iter().map(|&x| x as i64).collect::<Vec<_>>().into_pyarray(py),
-            c.colptr.iter().map(|&x| x as i64).collect::<Vec<_>>().into_pyarray(py),
-        )
+        compressed_arrays(py, c.vals.clone(), &c.colidx, &c.rowptr, c.nnz().max(c.nrows).max(c.ncols))
+    }
+    /// CSC arrays (data, indices, indptr) for scipy.sparse.csc_matrix
+    /// (computed through the transpose; kept for compatibility).
+    fn csc<'py>(&self, py: Python<'py>) -> (Bound<'py, PyArray1<f64>>, Bound<'py, PyAny>, Bound<'py, PyAny>) {
+        let t = self.inner.transpose();
+        let big = t.nnz().max(t.nrows).max(t.ncols);
+        compressed_arrays(py, t.vals, &t.colidx, &t.rowptr, big)
     }
     fn toarray<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
         let c = &self.inner;
         let mut d = vec![0.0; c.nrows * c.ncols];
-        for j in 0..c.ncols {
-            for k in c.colptr[j]..c.colptr[j + 1] {
-                d[c.rowidx[k] * c.ncols + j] += c.vals[k];
+        for i in 0..c.nrows {
+            for k in c.rowptr[i]..c.rowptr[i + 1] {
+                d[i * c.ncols + c.colidx[k]] += c.vals[k];
             }
         }
         to2d(py, c.nrows, c.ncols, d)
@@ -468,17 +497,41 @@ impl PySparse {
         let x = py.detach(move || a.solve(&b, &m)).map_err(err)?;
         Ok(x.into_pyarray(py))
     }
+    /// Conjugate gradients (Jacobi-preconditioned unless `jacobi=False`),
+    /// threaded over row blocks: (x, iterations, relative residual, converged).
+    /// `maxiter` defaults to 10 n.
+    #[pyo3(signature = (b, x0=None, rtol=1e-8, atol=0.0, maxiter=None, jacobi=true))]
+    fn cg<'py>(
+        &self,
+        py: Python<'py>,
+        b: PyReadonlyArray1<f64>,
+        x0: Option<PyReadonlyArray1<f64>>,
+        rtol: f64,
+        atol: f64,
+        maxiter: Option<usize>,
+        jacobi: bool,
+    ) -> PyResult<(Bound<'py, PyArray1<f64>>, usize, f64, bool)> {
+        let b = b.as_slice()?.to_vec();
+        let x0 = match x0 {
+            Some(v) => Some(v.as_slice()?.to_vec()),
+            None => None,
+        };
+        let a = Arc::clone(&self.inner);
+        let maxiter = maxiter.unwrap_or(10 * a.nrows.max(1));
+        let info = py.detach(move || iterative::pcg(&a, &b, x0.as_deref(), rtol, atol, maxiter, jacobi)).map_err(err)?;
+        Ok((info.x.into_pyarray(py), info.iterations, info.residual, info.converged))
+    }
     /// (ordering, nnz(L), predicted flops, supernodes) of skfemx's symbolic analysis
     fn symbolic_info(&self) -> (String, usize, f64, usize) {
         let c = &self.inner;
-        let s = direct::Symbolic::analyze(c.nrows, &c.colptr, &c.rowidx);
+        let s = direct::Symbolic::analyze(c.nrows, &c.rowptr, &c.colidx);
         (s.ordering.to_string(), s.nnz_l, s.flops, s.nsuper())
     }
     /// AMD fill-reducing order (perm[new] = old) of the pattern of A + A^T, as
     /// used by the Cholesky and LU factorisations.
     fn amd_order(&self, py: Python<'_>) -> Vec<usize> {
         let c = Arc::clone(&self.inner);
-        py.detach(move || direct::symbolic::amd_of_csc(c.nrows, &c.colptr, &c.rowidx))
+        py.detach(move || direct::symbolic::amd_of_csc(c.nrows, &c.rowptr, &c.colidx))
     }
     /// benchmark Cholesky with skfemx's own order or a user order:
     /// (ordering, nnz(L), flops, nsuper, t_analyze, t_factor, t_solve, rel. residual)
@@ -488,20 +541,21 @@ impl PySparse {
         py.detach(move || {
             use std::time::Instant;
             let t = Instant::now();
-            let s = Arc::new(direct::Symbolic::analyze_with(c.nrows, &c.colptr, &c.rowidx, order));
+            let s = Arc::new(direct::Symbolic::analyze_with(c.nrows, &c.rowptr, &c.colidx, order));
             let ta = t.elapsed().as_secs_f64();
             let (mut tf, mut ts) = (f64::INFINITY, f64::INFINITY);
             let mut x = vec![];
             for _ in 0..reps.max(1) {
                 let t = Instant::now();
-                let f = direct::CholFactor::factor(Arc::clone(&s), &c.colptr, &c.rowidx, &c.vals).map_err(err)?;
+                let f = direct::CholFactor::factor(Arc::clone(&s), &c.rowptr, &c.colidx, &c.vals).map_err(err)?;
                 tf = tf.min(t.elapsed().as_secs_f64());
                 let t = Instant::now();
                 x = f.solve(&b);
                 ts = ts.min(t.elapsed().as_secs_f64());
             }
             let mut r = b.clone();
-            for j in 0..c.ncols { for k in c.colptr[j]..c.colptr[j+1] { r[c.rowidx[k]] -= c.vals[k]*x[j]; } }
+            let ax = c.matvec(&x).map_err(err)?;
+            for (ri, a) in r.iter_mut().zip(&ax) { *ri -= a; }
             let nr = r.iter().map(|v| v*v).sum::<f64>().sqrt() / b.iter().map(|v| v*v).sum::<f64>().sqrt();
             Ok((s.ordering.to_string(), s.nnz_l, s.flops, s.nsuper(), ta, tf, ts, nr))
         })
@@ -509,18 +563,18 @@ impl PySparse {
     /// number of delayed pivots in skfemx's LU of this matrix
     fn lu_delayed(&self) -> PyResult<usize> {
         let c = &self.inner;
-        let s = std::sync::Arc::new(direct::Symbolic::analyze(c.nrows, &c.colptr, &c.rowidx));
-        Ok(direct::LuFactor::factor(s, &c.colptr, &c.rowidx, &c.vals).map_err(err)?.delayed)
+        let s = std::sync::Arc::new(direct::Symbolic::analyze(c.nrows, &c.rowptr, &c.colidx));
+        Ok(direct::LuFactor::factor_csr(s, &c.rowptr, &c.colidx, &c.vals).map_err(err)?.delayed)
     }
     #[staticmethod]
     fn bmat(blocks: Vec<Vec<Option<PyRef<PySparse>>>>) -> PyResult<PySparse> {
-        let grid: Vec<Vec<Option<&Csc>>> =
+        let grid: Vec<Vec<Option<&Csr>>> =
             blocks.iter().map(|r| r.iter().map(|b| b.as_ref().map(|b| &*b.inner)).collect()).collect();
-        Ok(PySparse::wrap(Csc::bmat(&grid).map_err(err)?))
+        Ok(PySparse::wrap(Csr::bmat(&grid).map_err(err)?))
     }
     #[staticmethod]
     fn from_triplets(nrows: usize, ncols: usize, rows: Vec<usize>, cols: Vec<usize>, vals: Vec<f64>) -> PySparse {
-        PySparse::wrap(Csc::from_triplets(nrows, ncols, &rows, &cols, &vals))
+        PySparse::wrap(Csr::from_triplets(nrows, ncols, &rows, &cols, &vals))
     }
 }
 
@@ -532,7 +586,7 @@ fn run(
     ubasis: &PyBasis,
     vbasis: &PyBasis,
     fields: Vec<FieldArg<'_>>,
-    keep_zeros: bool,
+    cache: bool,
 ) -> PyResult<Assembled> {
     let fdata: Vec<(Arc<Basis>, Vec<f64>)> = fields
         .iter()
@@ -544,47 +598,29 @@ fn run(
         let fs: Vec<Field> = fdata.iter().map(|(b, x)| Field { basis: b, x }).collect();
         // same object => share physical gradient tables
         if Arc::ptr_eq(&u, &v) {
-            assemble(f, &u, &u, &fs, keep_zeros)
+            assemble(f, &u, &u, &fs, cache)
         } else {
-            assemble(f, &u, &v, &fs, keep_zeros)
+            assemble(f, &u, &v, &fs, cache)
         }
     })
     .map_err(err)
 }
 
-/// With `cache=True` the full element blocks (explicit zeros included) are
-/// kept, so the pattern is value-independent: the COO->CSC map is cached on
-/// the trial basis and solves reuse the symbolic factorisation.
+/// Assembled straight into CSC storage (see `partition`).  With `cache=True`
+/// the full element blocks (explicit zeros included) are kept, so the pattern
+/// is value-independent: the pattern and the position of every element-matrix
+/// entry are cached on the trial basis and solves reuse the symbolic
+/// factorisation.
 #[pyfunction]
 #[pyo3(signature = (form, ubasis, vbasis, fields, cache=false))]
 fn assemble_bilinear(py: Python<'_>, form: &PyForm, ubasis: &PyBasis, vbasis: &PyBasis, fields: Vec<FieldArg<'_>>, cache: bool) -> PyResult<PySparse> {
     let t = std::time::Instant::now();
     let assembled = run(py, form, ubasis, vbasis, fields, cache)?;
     if std::env::var("SKFEMX_PROFILE").is_ok() {
-        eprintln!("  element loop: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        eprintln!("  core assembly: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
     }
     match assembled {
-        Assembled::Matrix { nrows, ncols, rows, cols, vals } => {
-            if !cache {
-                let t = std::time::Instant::now();
-                let c = py.detach(|| Csc::from_triplets(nrows, ncols, &rows, &cols, &vals));
-                if std::env::var("SKFEMX_PROFILE").is_ok() {
-                    eprintln!("  triplets -> CSC ({} entries): {:.1} ms", vals.len(), t.elapsed().as_secs_f64() * 1e3);
-                }
-                return Ok(PySparse::wrap(c));
-            }
-            let key = Arc::as_ptr(&vbasis.inner) as usize;
-            let cached = ubasis.inner.patterns.lock().unwrap().get(&key).cloned();
-            let c = py.detach(|| {
-                if let Some(p) = cached.as_ref().and_then(|p| p.assemble(&vals)) {
-                    return p;
-                }
-                let p = Arc::new(sparse::Pattern::from_triplets(nrows, ncols, &rows, &cols));
-                ubasis.inner.patterns.lock().unwrap().insert(key, Arc::clone(&p));
-                p.assemble(&vals).unwrap()
-            });
-            Ok(PySparse::wrap(c))
-        }
+        Assembled::Matrix(c) => Ok(PySparse::wrap(c)),
         _ => Err(err("not a bilinear form".into())),
     }
 }
@@ -757,6 +793,15 @@ fn weld<'py>(py: Python<'py>, points: PyReadonlyArray2<'py, f64>) -> PyResult<Bo
 #[pyfunction]
 fn func_names() -> Vec<&'static str> {
     form::FUNCS.to_vec()
+}
+
+/// Threads available to data-parallel loops (1 without the `parallel` feature
+/// and in WebAssembly).
+pub fn parallel_threads() -> usize {
+    #[cfg(all(feature = "parallel", not(target_os = "emscripten")))]
+    return rayon::current_num_threads();
+    #[cfg(not(all(feature = "parallel", not(target_os = "emscripten"))))]
+    return 1;
 }
 
 #[pyfunction]

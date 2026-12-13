@@ -76,43 +76,9 @@ pub struct Mesh {
 }
 
 impl Mesh {
-    pub fn new(cell: CellType, p: Vec<f64>, t: Vec<usize>) -> Result<Mesh, String> {
-        let dim = cell.dim();
-        if p.len() % dim != 0 || t.len() % cell.nverts() != 0 {
-            return Err("inconsistent mesh arrays".into());
-        }
-        let nv = p.len() / dim;
-        if t.iter().any(|&v| v >= nv) {
-            return Err("connectivity refers to a nonexistent vertex".into());
-        }
-        Ok(Mesh { cell, dim, p, t, tags: Tags::default(), topo: Arc::new(OnceLock::new()), fmap: Arc::new(OnceLock::new()) })
-    }
-    pub fn nverts(&self) -> usize {
-        self.p.len() / self.dim
-    }
-    pub fn nvc(&self) -> usize {
-        self.cell.nverts()
-    }
-    pub fn nelems(&self) -> usize {
-        self.t.len() / self.nvc()
-    }
-    pub fn cell_vertices(&self, e: usize) -> &[usize] {
-        let n = self.nvc();
-        &self.t[e * n..(e + 1) * n]
-    }
-    pub fn vertex(&self, v: usize) -> [f64; 3] {
-        let mut x = [0.0; 3];
-        for d in 0..self.dim {
-            x[d] = self.p[v * self.dim + d];
-        }
-        x
-    }
-
-    pub fn topo(&self) -> &Topology {
-        self.topo.get_or_init(|| self.build_topology())
-    }
-
-    fn build_topology(&self) -> Topology {
+    /// The original hash-map sweep, kept as the reference for the numbering.
+    #[cfg(test)]
+    pub(crate) fn build_topology_reference(&self) -> Topology {
         let cell = self.cell;
         let ne = self.nelems();
         let nfc = cell.nfacets();
@@ -160,6 +126,111 @@ impl Mesh {
                 }
             }
         }
+        Topology { nvf, facets, t2f, f2t, f2t_local, edges, t2e }
+    }
+
+
+    pub fn new(cell: CellType, p: Vec<f64>, t: Vec<usize>) -> Result<Mesh, String> {
+        let dim = cell.dim();
+        if p.len() % dim != 0 || t.len() % cell.nverts() != 0 {
+            return Err("inconsistent mesh arrays".into());
+        }
+        let nv = p.len() / dim;
+        if t.iter().any(|&v| v >= nv) {
+            return Err("connectivity refers to a nonexistent vertex".into());
+        }
+        Ok(Mesh { cell, dim, p, t, tags: Tags::default(), topo: Arc::new(OnceLock::new()), fmap: Arc::new(OnceLock::new()) })
+    }
+    pub fn nverts(&self) -> usize {
+        self.p.len() / self.dim
+    }
+    pub fn nvc(&self) -> usize {
+        self.cell.nverts()
+    }
+    pub fn nelems(&self) -> usize {
+        self.t.len() / self.nvc()
+    }
+    pub fn cell_vertices(&self, e: usize) -> &[usize] {
+        let n = self.nvc();
+        &self.t[e * n..(e + 1) * n]
+    }
+    pub fn vertex(&self, v: usize) -> [f64; 3] {
+        let mut x = [0.0; 3];
+        for d in 0..self.dim {
+            x[d] = self.p[v * self.dim + d];
+        }
+        x
+    }
+
+    pub fn topo(&self) -> &Topology {
+        self.topo.get_or_init(|| self.build_topology())
+    }
+
+    fn build_topology(&self) -> Topology {
+        let cell = self.cell;
+        let ne = self.nelems();
+        let nv = self.nverts();
+        let nfc = cell.nfacets();
+        let lf = cell.facets();
+        let nvf = lf[0].len();
+        let fkey = |s: usize| {
+            let tv = self.cell_vertices(s / nfc);
+            let mut key = [NONE; 4];
+            for (i, &v) in lf[s % nfc].iter().enumerate() {
+                key[i] = tv[v];
+            }
+            crate::numbering::sort_key(&mut key, nvf);
+            key
+        };
+        let num = crate::numbering::number(ne * nfc, nv, nvf, fkey);
+        let nf = num.first.len();
+        let mut facets = vec![0; nf * nvf];
+        let mut f2t = vec![[NONE; 2]; nf];
+        let mut f2t_local = vec![[NONE; 2]; nf];
+        {
+            use crate::numbering::Ptr;
+            let fp = Ptr(facets.as_mut_ptr());
+            let (tp, lp) = (Ptr(f2t.as_mut_ptr() as *mut usize), Ptr(f2t_local.as_mut_ptr() as *mut usize));
+            let num = &num;
+            let par = nf >= 1 << 16;
+            // each facet f writes only its own entries
+            crate::numbering::for_chunks(nf, par, move |lo, hi| {
+                for f in lo..hi {
+                    let (s0, s1) = (num.first[f], num.last[f]);
+                    let k = fkey(s0);
+                    unsafe {
+                        for i in 0..nvf {
+                            fp.write(f * nvf + i, k[i]);
+                        }
+                        tp.write(2 * f, s0 / nfc);
+                        lp.write(2 * f, s0 % nfc);
+                        if s1 != NONE {
+                            tp.write(2 * f + 1, s1 / nfc);
+                            lp.write(2 * f + 1, s1 % nfc);
+                        }
+                    }
+                }
+            });
+        }
+        let t2f = num.ids;
+        let nec = cell.nedges();
+        let (edges, t2e) = if nec > 0 {
+            let le = cell.edges();
+            let ekey = |s: usize| {
+                let tv = self.cell_vertices(s / nec);
+                let ev = le[s % nec];
+                let (a, b) = (tv[ev[0]], tv[ev[1]]);
+                [a.min(b), a.max(b), NONE, NONE]
+            };
+            let num = crate::numbering::number(ne * nec, nv, 2, ekey);
+            let edges = num.first.iter().map(|&s| {
+                let k = ekey(s);
+                [k[0], k[1]]
+            });
+            (edges.collect(), num.ids)
+        } else {
+            (vec![], vec![])
+        };
         Topology { nvf, facets, t2f, f2t, f2t_local, edges, t2e }
     }
 
@@ -568,5 +639,45 @@ impl Dofs {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod topology_tests {
+    use super::*;
+
+    fn base(cell: CellType) -> Mesh {
+        let (p, t): (Vec<f64>, Vec<usize>) = match cell {
+            CellType::Tri => (vec![0., 0., 1., 0., 0., 1., 1., 1.], vec![0, 1, 2, 1, 3, 2]),
+            CellType::Quad => (vec![0., 0., 1., 0., 1., 1., 0., 1.], vec![0, 1, 2, 3]),
+            CellType::Tet => (vec![0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 1., 1., 1.], vec![0, 1, 2, 3, 1, 2, 3, 4]),
+            CellType::Hex => {
+                let mut p = vec![];
+                for i in 0..8 {
+                    p.extend([(i & 1) as f64, ((i >> 1) & 1) as f64, ((i >> 2) & 1) as f64]);
+                }
+                (p, vec![0, 1, 3, 2, 4, 5, 7, 6])
+            }
+        };
+        Mesh::new(cell, p, t).unwrap()
+    }
+
+    /// The sort-based numbering reproduces the hash-map sweep exactly, both
+    /// below and above the parallel cutoff.
+    #[test]
+    fn topology_matches_reference_numbering() {
+        for (cell, nref) in [(CellType::Tri, 3), (CellType::Tri, 8), (CellType::Quad, 7), (CellType::Tet, 2), (CellType::Tet, 5), (CellType::Hex, 5)] {
+            let mut m = base(cell);
+            for _ in 0..nref {
+                m = m.refined();
+            }
+            let (a, b) = (m.build_topology(), m.build_topology_reference());
+            assert_eq!(a.facets, b.facets, "{cell:?} {nref}");
+            assert_eq!(a.t2f, b.t2f);
+            assert_eq!(a.f2t, b.f2t);
+            assert_eq!(a.f2t_local, b.f2t_local);
+            assert_eq!(a.edges, b.edges);
+            assert_eq!(a.t2e, b.t2e);
+        }
     }
 }

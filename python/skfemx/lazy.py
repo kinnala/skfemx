@@ -98,12 +98,19 @@ class LazyMatrix(Lazy):
     todense = toarray
 
     def to_scipy(self, format="csr"):
+        """scipy.sparse matrix (CSR by default, built from skfemx's own CSR
+        arrays without a format conversion; other formats via ``asformat``)."""
         import scipy.sparse as sp
         m = self.evaluate()
-        data, indices, indptr = m.csc()
-        return sp.csc_matrix((data, indices, indptr), shape=m.shape).asformat(format)
+        data, indices, indptr = m.csr()
+        A = sp.csr_matrix((data, indices, indptr), shape=m.shape)
+        # skfemx keeps rows sorted and duplicate-free
+        A.has_sorted_indices = True
+        A.has_canonical_format = True
+        return A if format == "csr" else A.asformat(format)
 
-    tocsr = to_scipy
+    def tocsr(self):
+        return self.to_scipy("csr")
 
 
 class AssembledMatrix(LazyMatrix):
@@ -423,13 +430,20 @@ def solve(A, b, x=None, I=None, solver=None, **kwargs):
     sparse direct solvers.
 
     ``solver``: ``None``/``"auto"`` (Cholesky if the matrix is symmetric, LU
-    if it is unsymmetric or not positive definite), ``"lu"``, ``"cholesky"`` or
-    a callable ``solver(scipy_matrix, b)``.
+    if it is unsymmetric or not positive definite), ``"lu"``, ``"cholesky"``,
+    ``"cg"`` or ``solver_iter_pcg(...)`` (conjugate gradients in Rust; the
+    condensed form starts from ``x`` on the free dofs), or a callable
+    ``solver(scipy_matrix, b)``.
     """
+    from .iterative import IterativeSolver
     A = as_lazy_matrix(A)
     Am = A.evaluate()
     bv = np.ascontiguousarray(evaluate(b), dtype=np.float64)
-    if callable(solver):
+    if isinstance(solver, str) and solver == "cg":
+        solver = IterativeSolver()
+    if isinstance(solver, IterativeSolver):
+        y = solver._run(Am, bv, solver._initial_guess(Am.shape[0], x, I))
+    elif callable(solver):
         y = np.asarray(solver(A.to_scipy(), bv))
     else:
         y = Am.solve(bv, solver or "auto")

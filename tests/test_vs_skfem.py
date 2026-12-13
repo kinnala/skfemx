@@ -52,3 +52,37 @@ def test_composite_dofnames_match():
         b = lib.Basis(lib.MeshTri().refined(1), e)
         counts.append([len(np.asarray(b.get_dofs().all(n))) for n in (["u^1^1", "u^2^1"], ["u^2"], ["u^1^1"])])
     assert counts[0] == counts[1]
+
+
+def _scipy(M):
+    import scipy.sparse as sp
+    M = M.evaluate() if hasattr(M, "evaluate") else M
+    if hasattr(M, "csr"):
+        d, i, p = M.csr()
+        return sp.csr_matrix((np.asarray(d), np.asarray(i), np.asarray(p)), shape=M.shape)
+    return sp.csr_matrix(M)
+
+
+@pytest.mark.parametrize("Ms, Es, n", [("MeshTri", "ElementTriP1", 7), ("MeshTet", "ElementTetP1", 4), ("MeshQuad", "ElementQuad1", 7)])
+def test_partitioned_assembly(Ms, Es, n):
+    """Meshes large enough for many assembly blocks and interface colours."""
+    ms = getattr(skfem, Ms)().refined(n)
+    mr = getattr(skfemx, Ms)(ms.p, ms.t)
+    out = []
+    for lib, m in ((skfem, ms), (skfemx, mr)):
+        H = importlib.import_module(lib.__name__ + ".helpers")
+        b = lib.Basis(m, getattr(lib, Es)())
+        fb = lib.FacetBasis(m, getattr(lib, Es)())
+        a = lib.BilinearForm(lambda u, v, w: H.dot(H.grad(u), H.grad(v)) + (1.0 + w.x[0]) * u * v)
+        f = lib.LinearForm(lambda v, w: (1.0 + w.x[1]) * v)
+        g = lib.BilinearForm(lambda u, v, w: (1.0 + w.x[1]) * u * v)
+        mats = [a.assemble(b), g.assemble(fb)]
+        if lib is skfemx:
+            mats.append(a.assemble(b, cache=True))
+        out.append(([_scipy(M) for M in mats], np.asarray(f.assemble(b)), np.asarray(f.assemble(fb))))
+    (As, Fs, Gs), (Ar, Fr, Gr) = out
+    for X, Y in zip(As, Ar):
+        assert abs(X - Y).max() <= 1e-12 * abs(X).max()
+    # the cached pattern holds the same values, bit for bit
+    assert (Ar[2] - Ar[0]).nnz == 0
+    assert np.allclose(Fs, Fr, rtol=1e-11, atol=1e-14) and np.allclose(Gs, Gr, rtol=1e-11, atol=1e-14)

@@ -665,14 +665,41 @@ impl Symbolic {
             tick("compress");
             let ecomp = gc.adj.len() as f64;
             let mut nd_flops = f64::INFINITY;
+            type Cand = (Vec<usize>, (Vec<usize>, Vec<usize>));
+            let metis_cand = || {
+                metis_compressed(n, &gc, &members).map(|mo| {
+                    let pc = counts_of(&mo);
+                    (mo, pc)
+                })
+            };
+            let mut metis_done: Option<Option<Cand>> = None;
             if mode != "metis" {
                 let nd = nd_compressed(n, &gc, &members);
                 tick("nd");
                 let (parent, cc) = counts_of(&nd);
                 nd_flops = flops_of(&cc);
-                if cands.is_empty() && mode != "nd" {
-                    let nnz_l: usize = cc.iter().sum();
-                    if nnz_l > 30 * nnz_a {
+                let nnz_l: usize = cc.iter().sum();
+                let need_amd = cands.is_empty() && mode != "nd" && nnz_l > 30 * nnz_a;
+                let need_metis = mode != "nd" && nd_flops > METIS_K * ecomp;
+                let _ = need_metis; // used by the parallel build only
+                if need_amd {
+                    // When both are needed, the AMD safeguard runs next to
+                    // METIS (only what the sequential rules ask for is run).
+                    #[cfg(all(feature = "parallel", not(target_os = "emscripten")))]
+                    if need_metis && crate::parallel_threads() > 1 {
+                        let (a, m) = rayon::join(
+                            || {
+                                let p = amd_order(&g);
+                                let pc = counts_of(&p);
+                                (p, pc)
+                            },
+                            metis_cand,
+                        );
+                        cands.push(("amd", a.0, Some(a.1)));
+                        metis_done = Some(m);
+                        tick("amd (safeguard) + metis, concurrently");
+                    }
+                    if metis_done.is_none() {
                         run_amd(&mut cands);
                         tick("amd (safeguard)");
                     }
@@ -681,9 +708,12 @@ impl Symbolic {
             }
             let try_metis = mode == "metis" || (mode != "nd" && nd_flops > METIS_K * ecomp);
             if try_metis {
-                if let Some(mo) = metis_compressed(n, &gc, &members) {
+                let mo = metis_done.take().unwrap_or_else(|| {
+                    let r = metis_cand();
                     tick("metis");
-                    let pc = counts_of(&mo);
+                    r
+                });
+                if let Some((mo, pc)) = mo {
                     cands.push(("metis", mo, Some(pc)));
                 } else if mode == "metis" {
                     cands.push(("nd", nd_compressed(n, &gc, &members), None));

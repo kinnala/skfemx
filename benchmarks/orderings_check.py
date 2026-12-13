@@ -45,14 +45,14 @@ def stokes_pattern():
     b = fx.Basis(fx.MeshTri().refined(4), fx.ElementVector(fx.ElementTriP2()) * fx.ElementTriP1(), intorder=4)
     from skfemx.helpers import div
     A = fx.BilinearForm(lambda u, p, v, q, w: ddot(grad(u), grad(v)) - div(v) * p - div(u) * q).assemble(b).evaluate()
-    return spd_from_pattern(*csc_pattern(A))
+    return spd_from_pattern(*coo_pattern(A))
 
 
-def csc_pattern(M):
-    _, ri, cp = M.csc()
+def coo_pattern(M):
+    _, ci, rp = M.csr()
     n = M.shape[0]
-    cols = np.repeat(np.arange(n), np.diff(cp).astype(np.intp))
-    return n, np.asarray(ri), cols
+    rows = np.repeat(np.arange(n), np.diff(rp).astype(np.intp))
+    return n, rows, np.asarray(ci)
 
 
 def spd_from_pattern(n, rows, cols):

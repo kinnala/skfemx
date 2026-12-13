@@ -12,7 +12,6 @@ A prototype of a scikit-fem-like finite element package with a Rust core
 
 ```python
 from skfemx import *
-from skfemx.helpers import dot, grad
 
 m = MeshTri().refined(4)
 basis = Basis(m, ElementTriP2())
@@ -44,11 +43,11 @@ same numbers (see `tests/test_vs_skfem.py`).
 | Elements | `ElementTriP1/P2`, `ElementQuad1/2`, `ElementTetP1/P2`, `ElementHex1/2` |
 | Vector/mixed | `ElementVector(e)`, `ElementComposite(e1, e2, ...)` and `e1 * e2` |
 | Bases | `Basis`/`CellBasis`, `FacetBasis` (boundary or any facet set; `w.n`), `intorder=` |
-| Nonlinear | `NonlinearForm`, imported from `skfemx` and used with the ordinary `skfemx.helpers` (scikit-fem master has it in `skfem.autodiff`): residual `form(u, v, w)` or energy `form(u, w)` with `hessian=True`; `assemble(basis, x=..., cache=True)` returns the lazy pair `(J, -F)` |
+| Nonlinear | `NonlinearForm`, imported from `skfemx` and used with the ordinary helpers (scikit-fem master has it in `skfem.autodiff`): residual `form(u, v, w)` or energy `form(u, w)` with `hessian=True`; `assemble(basis, x=..., cache=True)` returns the lazy pair `(J, -F)` |
 | Forms | `BilinearForm`, `LinearForm`, `Functional`; composite signatures `a(u, p, v, q, w)`; two-basis assembly `asm(form, ubasis, vbasis)` |
 | `w` | `w.x`, `w.n`, `w.h`, constants, dof vectors / `basis.interpolate(x)` as fields (`w['u']`, `w.u`, `grad(w['u'])`) |
-| Helpers | `grad, d, div, curl, sym_grad, dot, ddot, mul, prod, trace, transpose, eye, identity, det, inv, cross, mag`; numpy ufuncs (`np.sin`, `np.exp`, `np.sqrt`, …) inside forms |
-| Linear algebra | lazy `A + B`, `c * A`, `A.T`, `A @ x`, `bmat`, `concatenate`, `condense`, `solve(..., solver="lu" \| "cholesky" \| callable)`, `.to_scipy()`, `.toarray()` |
+| Helpers | `grad, d, div, curl, sym_grad, dot, ddot, mul, prod, trace, transpose, eye, identity, det, inv, cross, mag, dd`, in `skfemx.helpers` (as in scikit-fem) and at the top level (`from skfemx import *` includes them, except the alias `d`); numpy ufuncs (`np.sin`, `np.exp`, `np.sqrt`, …) inside forms |
+| Linear algebra | lazy `A + B`, `c * A`, `A.T`, `A @ x`, `bmat`, `concatenate`, `condense`, `solve(..., solver="lu" \| "cholesky" \| "cg" \| solver_iter_pcg(...) \| callable)`, `.to_scipy()`, `.toarray()` |
 | Dofs | `get_dofs()`, `get_dofs(name \| {names} \| predicate \| facet indices)`, `.all(["u^1^1", ...])` (skfem dof names), `basis.split(x)`, `doflocs`, `element_dofs` |
 
 Reference cells (vertex, edge and facet orderings) follow scikit-fem, so `p`/`t`
@@ -198,11 +197,16 @@ also be forced explicitly with `.evaluate()`, `np.asarray(...)`, `float(...)`
   also checked: one that is not bilinear (or linear) is rejected with a clear
   error. Coefficients, which depend only on `x`, `n`, `h` and interpolated
   fields, become a register tape evaluated over batches of quadrature points.
-* **Assembly (`src/assemble.rs`).** Elements are processed in chunks of 128
-  (in parallel with rayon on native builds, serially on Emscripten). The
-  tabulated coefficients are contracted with only the basis functions that each
-  coefficient touches, which is what keeps vector and mixed elements cheap.
-* **Linear algebra (`src/sparse.rs`).** A small CSC type handles sums,
+* **Assembly (`src/assemble.rs`, `src/partition.rs`).** The tabulated
+  coefficients are grouped by (test, trial) component and contracted with
+  only the basis functions each group touches, as one small matrix product
+  per element and block, which is what keeps vector and mixed elements cheap.
+  Element matrices are added straight into CSR storage. The elements are
+  split into compact blocks by coordinate bisection; blocks assemble their
+  interior elements simultaneously and their interface elements colour by
+  colour, so no two threads ever write the same entry. With `cache=True`
+  the pattern and the position of every element entry are kept.
+* **Linear algebra (`src/sparse.rs`).** A small CSR type handles sums,
   transposes, submatrices (condensation) and block matrices; `solve` hands the
   matrix to skfemx's sparse LU or Cholesky (`src/direct/`).
 * **Quadrature.** Gauss–Legendre tensor rules on quads and hexes, and collapsed
@@ -211,8 +215,8 @@ also be forced explicitly with `.evaluate()`, `np.asarray(...)`, `float(...)`
 
 ## Verification
 
-`pytest tests` (293 tests natively with SciPy, scikit-fem master and meshio;
-215 in Pyodide with SciPy and scikit-fem; 165 in Pyodide with NumPy only):
+`pytest tests` (320 tests natively with SciPy, scikit-fem master and meshio;
+241 in Pyodide with SciPy and scikit-fem; 174 in Pyodide with NumPy only):
 
 * agreement with scikit-fem to ~1e-12 on identical meshes for all 8 elements,
   with and without facet terms;
@@ -229,7 +233,23 @@ also be forced explicitly with `.evaluate()`, `np.asarray(...)`, `float(...)`
   payloads equal to scikit-fem's; the Workbench examples.
 
 The full suite passes for both the parallel build and the serial build
-(`--no-default-features`, which is the code path Pyodide uses).
+(`--no-default-features`, which is the code path Pyodide uses), and with
+`RAYON_NUM_THREADS=1`.
+
+### Threads
+
+Native builds use rayon's global thread pool (feature `parallel`, on by
+default) for assembly, mesh topology, the numeric factorizations (subtrees
+of the elimination tree in parallel, large dense updates split over
+threads) and the choice of fill-reducing ordering. Set
+`RAYON_NUM_THREADS` to limit the threads. Small problems stay on one
+thread, as do Pyodide builds, which have no threads.
+
+Results do not depend on the number of threads: matrices, vectors, factors
+and solutions are bitwise identical for any thread count and equal to the
+serial build, because every sum is formed in an order fixed by the problem
+alone (`tests/test_determinism.py` compares hashes across thread counts).
+DOF, facet and edge numbering are the same as without threads.
 
 Rough timings on a 2-core sandbox (assembly / solve, in seconds):
 
@@ -238,6 +258,49 @@ Rough timings on a 2-core sandbox (assembly / solve, in seconds):
 | Tri P2, refined 7× | 66 049 | 0.13 / 0.89 | 0.10 / 0.47 |
 | Hex Q2, refined 4× | 35 937 | 16.9 / 15.6 | 2.5 / 4.4 |
 | Tet P2, refined 4× | 30 481 | 0.43 / 11.0 | 0.58 / 3.6 |
+
+## Solvers
+
+`solve(A, b, ...)` (and `solve(*condense(...))`) chooses between:
+
+* **Direct** (default): `solver=None`/`"auto"` (Cholesky for symmetric
+  matrices, LU otherwise or if Cholesky fails), `"lu"` or `"cholesky"`.
+  Robust for any nonsingular matrix and fast for 2D and moderate 3D problems;
+  see the next section.
+* **Conjugate gradients**: `solver="cg"`, or `solver_iter_pcg(rtol=1e-8,
+  atol=0.0, maxiter=None, pc="diag", x0=None, verbose=False)` for settings
+  (names as in scikit-fem; `pc=build_pc_diag(A)` and the callable form
+  `solver(scipy_matrix, b)` work too). Diagonally (Jacobi) preconditioned CG
+  in Rust, threaded over matrix rows with results identical for any number
+  of threads, and without scipy. With `condense(A, b, x=x, D=D)` it starts
+  from `x` on the free dofs, so Newton iterations and time stepping that
+  pass the previous state get a warm start. `solver.last_info` holds the
+  iteration count, the relative residual and whether it converged; not
+  converging within `maxiter` (default 10 n) gives a `RuntimeWarning` and the
+  last iterate, a matrix that is not symmetric positive definite a
+  `ValueError`.
+
+Use CG for large symmetric positive definite 3D problems, when memory is
+tight, or when a good initial guess is at hand. Jacobi-preconditioned CG
+needs many iterations on fine meshes (the count grows like 1/h), so it does
+not replace the direct solver on small, 2D or ill-conditioned problems.
+Stronger preconditioners (incomplete factorizations, algebraic multigrid)
+are not implemented yet.
+
+Time to rtol = 1e-8 in ms (`benchmarks/iterative.py`, 4-core x86-64 VM, 1 / 4
+threads; Cholesky one-shot includes the analysis):
+
+| Problem | dofs | CG iterations | CG | Cholesky one-shot | Cholesky, analysis reused |
+|---|---|---|---|---|---|
+| Poisson P1, tetrahedra, 36³ | 39 304 | 84 | 32 / 23 | 321 / 206 | 205 / 101 |
+| Poisson P1, tetrahedra, refined 6× | 206 367 | 220 | 818 / 287 | 10 302 / 5 567 | 5 529 / 1 955 |
+| Poisson P2, tetrahedra, 17³ | 29 791 | 94 | 59 / 33 | 581 / 346 | 413 / 185 |
+| Elasticity Q1, hexahedra, refined 4× | 10 125 | 44 | 28 / 28 | 179 / 132 | 127 / 75 |
+| Poisson P1, triangles, refined 8× | 65 025 | 468 | 267 / 158 | 111 / 99 | 42 / 27 |
+
+The iteration counts equal those of scipy's `cg` with scikit-fem's
+`build_pc_diag`. For the 206k-dof problem, the Cholesky solve adds 977 MiB
+to the peak memory; CG adds five work vectors (8 MB).
 
 ## Sparse direct solvers
 
@@ -290,7 +353,9 @@ SciPy's `spsolve` (SuperLU):
 
 The LU is 2–3× faster than `spsolve` both in Pyodide and natively. Wasm
 timings are from Pyodide 314 under Node 22, native ones from a 4-core x86-64 VM
-with AVX-512; the solvers are single-threaded in both. The VM is noisy, so
+with AVX-512; the solvers ran single-threaded in both (the native
+factorizations are multithreaded now, see
+`benchmarks/scaling.py`). The VM is noisy, so
 timings vary by about 20%. `tests/test_direct.py` covers random
 unsymmetric matrices, zero diagonals (delayed pivots), saddle points with a
 zero block, disconnected and dense-row patterns, and singular/indefinite
@@ -307,7 +372,8 @@ counts, solutions equal to 1e-9) and is 1.2 to 2.6 times faster.
 
 `assemble(..., cache=True)` (on `NonlinearForm` and `BilinearForm`) keeps the
 full element blocks, explicit zeros included, so the sparsity pattern does not
-depend on the values. The COO to CSC map is cached per basis pair, and solves
+depend on the values. The CSR pattern and the position of every element entry
+are cached per basis pair, and solves
 of such matrices, including after `+`, scaling, `.T` and `condense` with the
 same dofs, reuse the symbolic LU (or Cholesky) analysis.
 `skfemx._core.solver_stats()` reports (symbolic built, symbolic reused, numeric
@@ -400,3 +466,5 @@ included in the wheels.
   and mixed-cell meshes.
 * Streaming VTU output for very large results.
 * Workbench: a file tree for outputs, and opening VTU results in the viewer.
+* Stronger preconditioners for `solver_iter_pcg`: incomplete Cholesky / ILU
+  and algebraic multigrid.

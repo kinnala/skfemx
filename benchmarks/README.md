@@ -6,6 +6,9 @@
 | `solvers.py` | skfemx's own sparse LU/Cholesky vs `scipy.sparse.linalg.spsolve`, one-shot and with a reused analysis | — |
 | `orderings_check.py` | ordering chosen, nnz(L) and flops per matrix (AMD and default policy); `--json`/`--check` for regression checks, `--timing` for AMD alone | — |
 | `metis_ordering.py` | fill-reducing orderings for the Cholesky on 3D meshes: auto, BFS nested dissection, built-in METIS, AMD | `pymetis` (optional reference) |
+| `scaling.py` | thread scaling stage by stage (mesh, topology, dofs, assembly, condense, analysis, factorization, solve), one subprocess per thread count (`RAYON_NUM_THREADS`), with a SHA-256 of each solution to check bitwise determinism; `--json` | — |
+| `iterative.py` | conjugate gradients (Jacobi) vs Cholesky (one-shot and with reused analysis) for 1..N threads, scipy `cg` + `build_pc_diag` as the iteration-count reference; `--memory` for peak RSS | scikit-fem for the reference (optional) |
+| `assembly.py` | bilinear-form assembly (time in the Rust core, one-shot, `cache=True`) for 1 and N threads, against scikit-fem's `cforms` (or plain scikit-fem) | scikit-fem master + C compiler for `cforms` (optional) |
 | `../examples/matbench.py` | material-model derivatives: symbolic tape vs dual numbers vs num-dual vs analytic | a build with `--features bench` |
 
 Every script prints best-of-N wall times in milliseconds, and has `--quick`
@@ -28,6 +31,17 @@ python benchmarks/metis_ordering.py 0 4         # selected cases by number
 `maturin develop --release` matters: a debug build is 10–50× slower.
 Threads are on by default (rayon); set `RAYON_NUM_THREADS=1` for
 single-thread numbers comparable to WebAssembly.
+
+Thread scaling (each case in a fresh process per thread count; the default
+thread counts are 1, 2, 4, ... up to `os.cpu_count()`):
+
+```bash
+python benchmarks/scaling.py --json scaling.json
+python benchmarks/scaling.py --threads 1,4 --cases 0,4   # selected cases and thread counts
+```
+
+Every case prints the solution's SHA-256 prefix per thread count and a final
+line saying whether all thread counts gave bitwise identical solutions.
 
 Material-model benchmark (extra Rust dependencies, off by default):
 

@@ -2,7 +2,6 @@
 # Stokes flow driven by a body force: Taylor-Hood P2-P1 with ElementComposite
 import numpy as np
 from skfemx import *
-from skfemx.helpers import ddot, div, grad
 
 m = MeshTri.init_sqsymmetric().refined(4)
 basis = Basis(m, ElementVector(ElementTriP2()) * ElementTriP1(), intorder=4)

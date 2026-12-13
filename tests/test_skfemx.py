@@ -248,3 +248,21 @@ def test_no_legacy_names():
     with pytest.raises(ImportError):
         importlib.import_module("skfemx.autodiff")
     assert skfemx.NonlinearForm is skfemx.forms.NonlinearForm
+
+
+def test_helpers_at_top_level():
+    import skfemx
+    from skfemx import helpers
+    ns = {}
+    exec("from skfemx import *", ns)
+    for name in helpers.__all__:
+        if name == "d":            # one-letter alias: only in skfemx.helpers
+            assert "d" not in ns
+            continue
+        assert getattr(skfemx, name) is getattr(helpers, name)
+        assert ns[name] is getattr(helpers, name)
+    m = ns["MeshTri"]().refined(2)
+    b = ns["Basis"](m, ns["ElementTriP1"]())
+    dot, grad = ns["dot"], ns["grad"]
+    A = ns["BilinearForm"](lambda u, v, w: dot(grad(u), grad(v))).assemble(b)
+    assert abs(A.toarray().sum()) < 1e-12
