@@ -227,9 +227,9 @@ Linux x86_64, 4 logical CPUs):
 
 | case | generic, 1 thread | kernel, 1 thread | kernel, 4 threads | cforms, 1 / 4 threads |
 |---|---|---|---|---|
-| Poisson P1 tet 36³ | 89.5 | 35.6 | 10.8 | 34.5 / 13.2 |
-| Poisson P2 tet 17³ | 37.6 | 10.5 | 5.2 | 42.6 / 14.4 |
-| linear elasticity, vector P2 tet 13³ | 73.5 | 53.9 | 23.2 | 181.5 / 79.5 |
+| Poisson P1 tet 36³ | 89.5 | 31.3 | 10.1 | 34.3 / 13.0 |
+| Poisson P2 tet 17³ | 37.6 | 9.6 | 4.9 | 44.0 / 13.9 |
+| linear elasticity, vector P2 tet 13³ | 73.5 | 39.6 | 17.9 | 180.2 / 78.5 |
 
 ## Workbench
 

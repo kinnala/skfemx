@@ -36,8 +36,9 @@ pub struct Prep {
     r: Vec<f64>,
     /// `M[i * ns + j]`
     m: Vec<f64>,
-    /// (scalar function, vector component) of each local DOF
-    loc: Vec<(usize, usize)>,
+    /// local DOF of (scalar function s, vector component k): `pos[s * vdim + k]`
+    pos: Vec<usize>,
+    vdim: usize,
     /// reference gradients of the vertex shape functions (constant)
     vgrad: Vec<[f64; 3]>,
 }
@@ -90,8 +91,13 @@ pub fn prepare(form: &CompiledForm, ubasis: &Basis, vbasis: &Basis) -> Option<Pr
     let nvc = mesh.nvc();
     let (mut gv, mut vgrad) = (vec![0.0; nvc], vec![[0.0; 3]; nvc]);
     mesh.cell.geom_basis(&mesh.cell.entity_centroid(3, 0), &mut gv, &mut vgrad);
-    let loc = elem.local.iter().map(|ld| (ld.s, ld.k)).collect();
-    Some(Prep { kernel, dim, ns, nb: elem.nbfun(), r, m, loc, vgrad })
+    let loc: Vec<(usize, usize)> = elem.local.iter().map(|ld| (ld.s, ld.k)).collect();
+    let vdim = c.vdim;
+    let mut pos = vec![0; ns * vdim];
+    for (j, &(s, k)) in loc.iter().enumerate() {
+        pos[s * vdim + k] = j;
+    }
+    Some(Prep { kernel, dim, ns, nb: elem.nbfun(), r, m, pos, vdim, vgrad })
 }
 
 impl Prep {
@@ -113,12 +119,16 @@ impl Prep {
         // A[a][m] = d xi_a / d x_m
         let (det, a) = square_inverse(&j, dim);
         let ad = det.abs();
-        out.clear();
-        out.resize(nb * nb, 0.0);
+        // every kernel writes all entries it uses (the zero blocks of
+        // vector_laplace stay zero), so the buffer is zeroed only once
+        if out.len() != nb * nb {
+            out.clear();
+            out.resize(nb * nb, 0.0);
+        }
         let nn = ns * ns;
         let laplace = |tmp: &mut Vec<f64>| {
-            // tmp[i * ns + j] = |det J| sum_ab C_ab R^ab_ij
-            tmp.clear();
+            // tmp[i * ns + j] = |det J| sum_ab C_ab R^ab_ij (no zeroing: the
+            // first term is assigned)
             tmp.resize(nn, 0.0);
             for p in 0..dim {
                 for q in 0..dim {
@@ -128,8 +138,14 @@ impl Prep {
                     }
                     let c = ad * c;
                     let rr = &self.r[(p * dim + q) * nn..(p * dim + q + 1) * nn];
-                    for (t, x) in tmp.iter_mut().zip(rr) {
-                        *t += c * x;
+                    if p == 0 && q == 0 {
+                        for (t, x) in tmp.iter_mut().zip(rr) {
+                            *t = c * x;
+                        }
+                    } else {
+                        for (t, x) in tmp.iter_mut().zip(rr) {
+                            *t += c * x;
+                        }
                     }
                 }
             }
@@ -146,10 +162,13 @@ impl Prep {
             }
             Kernel::VectorLaplace => {
                 laplace(tmp);
-                for (i, &(si, ki)) in self.loc.iter().enumerate() {
-                    for (jj, &(sj, kj)) in self.loc.iter().enumerate() {
-                        if ki == kj {
-                            out[i * nb + jj] = tmp[si * ns + sj];
+                // the same scalar block on the diagonal of each component
+                let (pos, vd) = (&self.pos, self.vdim);
+                for k in 0..vd {
+                    for i in 0..ns {
+                        let row = pos[i * vd + k] * nb;
+                        for j in 0..ns {
+                            out[row + pos[j * vd + k]] = tmp[i * ns + j];
                         }
                     }
                 }
@@ -157,17 +176,23 @@ impl Prep {
             Kernel::Elasticity { lambda, mu } => {
                 // T^an = sum_b A_bn R^ab, then S^mn = |det J| sum_a A_am T^an
                 let d2 = dim * dim;
-                tmp.clear();
-                tmp.resize(2 * d2 * nn, 0.0);
-                let (t, s) = tmp.split_at_mut(d2 * nn);
+                tmp.resize(2 * d2 * nn + nn, 0.0);
+                let (t, rest) = tmp.split_at_mut(d2 * nn);
+                let (s, tr) = rest.split_at_mut(d2 * nn);
                 for p in 0..dim {
                     for n in 0..dim {
                         let tt = &mut t[(p * dim + n) * nn..(p * dim + n + 1) * nn];
                         for b in 0..dim {
                             let c = a[b][n];
                             let rr = &self.r[(p * dim + b) * nn..(p * dim + b + 1) * nn];
-                            for (x, y) in tt.iter_mut().zip(rr) {
-                                *x += c * y;
+                            if b == 0 {
+                                for (x, y) in tt.iter_mut().zip(rr) {
+                                    *x = c * y;
+                                }
+                            } else {
+                                for (x, y) in tt.iter_mut().zip(rr) {
+                                    *x += c * y;
+                                }
                             }
                         }
                     }
@@ -178,24 +203,43 @@ impl Prep {
                         for p in 0..dim {
                             let c = ad * a[p][m];
                             let tt = &t[(p * dim + n) * nn..(p * dim + n + 1) * nn];
-                            for (x, y) in ss.iter_mut().zip(tt) {
-                                *x += c * y;
+                            if p == 0 {
+                                for (x, y) in ss.iter_mut().zip(tt) {
+                                    *x = c * y;
+                                }
+                            } else {
+                                for (x, y) in ss.iter_mut().zip(tt) {
+                                    *x += c * y;
+                                }
                             }
                         }
                     }
                 }
-                let sm = |m: usize, n: usize, i: usize, j: usize| s[(m * dim + n) * nn + i * ns + j];
-                for (i, &(si, k)) in self.loc.iter().enumerate() {
-                    for (jj, &(sj, l)) in self.loc.iter().enumerate() {
-                        let mut v = mu * sm(l, k, si, sj) + lambda * sm(k, l, si, sj);
-                        if k == l {
-                            let mut tr = 0.0;
-                            for m in 0..dim {
-                                tr += sm(m, m, si, sj);
+                // trace sum_m S^mm, once
+                tr.copy_from_slice(&s[..nn]);
+                for m in 1..dim {
+                    for (x, y) in tr.iter_mut().zip(&s[(m * dim + m) * nn..(m * dim + m + 1) * nn]) {
+                        *x += y;
+                    }
+                }
+                // block (test component k, trial component l):
+                // mu S^lk + lambda S^kl (+ mu trace on the diagonal)
+                let (pos, vd) = (&self.pos, self.vdim);
+                for k in 0..dim {
+                    for l in 0..dim {
+                        let slk = &s[(l * dim + k) * nn..(l * dim + k + 1) * nn];
+                        let skl = &s[(k * dim + l) * nn..(k * dim + l + 1) * nn];
+                        for i in 0..ns {
+                            let row = pos[i * vd + k] * nb;
+                            let (a_, b_, t_) = (&slk[i * ns..(i + 1) * ns], &skl[i * ns..(i + 1) * ns], &tr[i * ns..(i + 1) * ns]);
+                            for j in 0..ns {
+                                let mut v = mu * a_[j] + lambda * b_[j];
+                                if k == l {
+                                    v += mu * t_[j];
+                                }
+                                out[row + pos[j * vd + l]] = v;
                             }
-                            v += mu * tr;
                         }
-                        out[i * nb + jj] = v;
                     }
                 }
             }
