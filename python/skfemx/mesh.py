@@ -9,12 +9,21 @@ import itertools
 import numpy as np
 
 from . import _core
-from .element import ElementHex1, ElementQuad1, ElementTetP1, ElementTriP1
+from .element import (
+    ElementHex1, ElementHex2, ElementLineP1, ElementLineP2, ElementQuad1, ElementQuad2, ElementTetP1,
+    ElementTetP2, ElementTriP1, ElementTriP2,
+)
+
+_NVC = {"line": 2, "tri": 3, "quad": 4, "tet": 4, "hex": 8}
 
 
 class Mesh:
     _kind = None
+    #: topological dimension (of the cells); the points may have more
+    #: coordinates (``gdim()``: curves in 2D/3D, surfaces in 3D)
     _dim = None
+    #: quadratic (curved) geometry: ``MeshTri2``, ``MeshQuad2``, ...
+    _quadratic = False
     #: Point and cell data read from a mesh file by ``Mesh.load(...,
     #: read_data=True)``: ``{'point_data': {name: array}, 'cell_data': {name:
     #: array}}``, rows aligned with ``p`` and ``t``. ``None`` otherwise. Kept by
@@ -22,16 +31,44 @@ class Mesh:
     #: ``t``), dropped by ``refined`` and conversions.
     data = None
 
-    def __init__(self, p=None, t=None, _boundaries=None, _subdomains=None, *, _parent=None, _nref=0):
-        if _parent is None:
-            if p is None:
-                p, t = self._default()
-            self._p0 = np.ascontiguousarray(p, dtype=np.float64)
-            self._t0 = np.ascontiguousarray(t, dtype=np.int64)
-            if self._p0.ndim != 2 or self._p0.shape[0] != self._dim:
-                raise ValueError(f"p must have shape ({self._dim}, N)")
+    def __init__(self, p=None, t=None, _boundaries=None, _subdomains=None, *, _parent=None, _nref=0,
+                 _curved=False, _source=None, _gdim=None, sort_t=False, validate=None):
+        # sort_t and validate: scikit-fem's options, accepted for
+        # compatibility; skfemx never reorders the connectivity
+        self._doflocs0 = None
+        if _parent is None and _source is None:
+            if p is None and self._quadratic:
+                lin = self._linear_type()
+                p0, t0 = lin._default()
+                _source = lambda: _core.Mesh(self._kind, np.asarray(p0, float), np.asarray(t0, np.int64)).to_quadratic()
+                _gdim = lin._dim
+            else:
+                if p is None:
+                    p, t = self._default()
+                p = np.asarray(p, dtype=np.float64)
+                if p.ndim == 1:
+                    p = p[None, :]
+                if t is None:
+                    t = self._default_t(p)
+                t = np.asarray(t, dtype=np.int64)
+                if t.ndim == 1:
+                    t = t[:, None]
+                if p.ndim != 2 or not self._dim <= p.shape[0] <= 3:
+                    raise ValueError(f"p must have shape (d, N) with {self._dim} <= d <= 3")
+                if self._quadratic and t.shape[0] == _NVC[self._kind]:
+                    # doflocs numbered like the P2/Q2 DOFs: vertices first
+                    self._doflocs0 = np.ascontiguousarray(p)
+                    p = p[:, : int(t.max()) + 1 if t.size else 0]
+                self._p0 = np.ascontiguousarray(p, dtype=np.float64)
+                self._t0 = np.ascontiguousarray(t, dtype=np.int64)
+                _gdim = self._p0.shape[0]
+        elif _parent is not None:
+            _gdim = _parent._gdim
+        self._gdim_ = _gdim
+        self._source = _source
         self._parent = _parent
         self._nref = _nref
+        self._curved = _curved
         # tag specifications of this level: name -> ("pred", f, boundaries_only)
         # or ("ix", array[, orientation]); index sets of the parent reach a
         # refined mesh through the Rust refinement
@@ -52,7 +89,11 @@ class Mesh:
             base = self._rs_base
             if base is None:
                 if self._parent is not None:
-                    base = self._parent._core.refined(self._nref)
+                    base = self._parent._core.refined(self._nref, self._curved)
+                elif self._source is not None:
+                    base = self._source()
+                elif self._doflocs0 is not None:
+                    base = _core.Mesh(self._kind, self._p0, self._t0, self._doflocs0)
                 else:
                     base = _core.Mesh(self._kind, self._p0, self._t0)
                 self._rs_base = base
@@ -126,18 +167,38 @@ class Mesh:
         m._rs = None  # tags are resolved again; the geometry is kept
         return m
 
-    def refined(self, times_or_ix=1):
+    @property
+    def _gdim(self):
+        """Coordinates per point, known without materializing the mesh."""
+        return self._gdim_
+
+    def gdim(self):
+        """Geometric dimension: the number of coordinates of the points."""
+        return self._gdim
+
+    @property
+    def affine(self):
+        """Straight-sided simplices (constant Jacobian per element)."""
+        return self._kind in ("line", "tri", "tet") and not self._quadratic
+
+    def refined(self, times_or_ix=1, curved=False):
         """Uniformly refined mesh (lazy). Index-set tags are refined with the
-        mesh; predicates are evaluated again on the refined mesh."""
+        mesh; predicates are evaluated again on the refined mesh.
+
+        Quadratic meshes are refined through their linear mesh, as in
+        scikit-fem: the new nodes lie on straight edges. With ``curved=True``
+        they are placed by the quadratic map instead, so that curved
+        boundaries stay curved."""
         if not isinstance(times_or_ix, (int, np.integer)):
             raise NotImplementedError("adaptive refinement is not supported")
         if times_or_ix == 0:
             return self
+        curved = bool(curved) and self._quadratic
         own_ix = any(v[0] == "ix" for v in (*self._boundaries.values(), *self._subdomains.values()))
-        if self._parent is not None and self._rs is None and not own_ix:
-            m = type(self)(_parent=self._parent, _nref=self._nref + int(times_or_ix))
+        if self._parent is not None and self._rs is None and not own_ix and self._curved == curved:
+            m = type(self)(_parent=self._parent, _nref=self._nref + int(times_or_ix), _curved=curved)
         else:
-            m = type(self)(_parent=self, _nref=int(times_or_ix))
+            m = type(self)(_parent=self, _nref=int(times_or_ix), _curved=curved)
         m._boundaries = {k: v for k, v in self._boundaries.items() if v[0] == "pred"}
         m._subdomains = {k: v for k, v in self._subdomains.items() if v[0] == "pred"}
         return m
@@ -145,7 +206,7 @@ class Mesh:
     def with_defaults(self):
         """Name the sides of the bounding box: left/right (x), bottom/top (y)
         and, in 3D, front/back (z), as in scikit-fem."""
-        names = [("left", "right"), ("bottom", "top"), ("front", "back")][: self._dim]
+        names = [("left", "right"), ("bottom", "top"), ("front", "back")][: self._gdim]
         p = self.p
         lo, hi = p.min(axis=1), p.max(axis=1)
         tol = 1e-10 * max(1.0, float(np.max(hi - lo)))
@@ -180,7 +241,26 @@ class Mesh:
 
     @property
     def doflocs(self):
-        return self.p
+        """Nodes of the geometry: the vertices of linear meshes, all P2/Q2
+        nodes of quadratic ones (numbered like the P2/Q2 DOFs)."""
+        return self._core.doflocs()
+
+    @property
+    def t2e_orient(self):
+        """Orientation of the element edges (3D), ``(nedges per cell,
+        nelements)``: 0 if the global direction (from the lower to the higher
+        global vertex index, scikit-fem's convention) agrees with the local
+        one, 1 if reversed."""
+        return self._core.t2e_orient()
+
+    @property
+    def t2f_orient(self):
+        """Orientation of the element facets, ``(nfacets per cell,
+        nelements)``: the index of the vertex permutation taking the local
+        facet to its global orientation (vertices by increasing global
+        index), among scikit-fem's ``element_transforms._states``: 2 states
+        for lines, 6 for triangles, 8 for quadrilaterals, 0 for points."""
+        return self._core.t2f_orient()
 
     @property
     def facets(self):
@@ -211,7 +291,16 @@ class Mesh:
         return self._core.nedges
 
     def dim(self):
+        """Topological dimension (of the cells)."""
         return self._dim
+
+    @classmethod
+    def _default_t(cls, p):
+        raise ValueError("t is required")
+
+    @classmethod
+    def _linear_type(cls):
+        return cls
 
     def boundary_facets(self):
         return self._core.boundary_facets()
@@ -329,11 +418,18 @@ class Mesh:
         """Convert a scikit-fem mesh (same ``p``, ``t``). Named boundaries and
         subdomains are carried over as index sets; facets are matched by their
         vertices, as facet numbering differs between the packages."""
-        kinds = {"MeshTri1": MeshTri1, "MeshQuad1": MeshQuad1, "MeshTet1": MeshTet1, "MeshHex1": MeshHex1}
+        kinds = {"MeshTri1": MeshTri1, "MeshQuad1": MeshQuad1, "MeshTet1": MeshTet1, "MeshHex1": MeshHex1,
+                 "MeshLine1": MeshLine1, "MeshTri2": MeshTri2, "MeshQuad2": MeshQuad2, "MeshTet2": MeshTet2,
+                 "MeshHex2": MeshHex2}
         cls = kinds.get(type(sm).__name__)
         if cls is None:
             raise NotImplementedError(f"{type(sm).__name__} is not supported by skfemx")
-        out = cls(np.asarray(sm.p, float), np.asarray(sm.t, np.int64))
+        if cls._quadratic:
+            # all nodes per element in the local DOF order: independent of
+            # the edge and facet numbering, which differs between the packages
+            out = cls(np.asarray(sm.doflocs, float), np.asarray(sm.dofs.element_dofs, np.int64))
+        else:
+            out = cls(np.asarray(sm.p, float), np.asarray(sm.t, np.int64))
         sb = getattr(sm, "boundaries", None) or {}
         if sb:
             rs = out._core
@@ -358,8 +454,12 @@ class Mesh:
     def to_skfem(self):
         """The equivalent scikit-fem mesh (needs scikit-fem), with tags."""
         import skfem
-        cls = getattr(skfem, type(self).__name__.rstrip("1") + "1")
-        sm = cls(self.p, self.t, sort_t=False)
+        name = type(self).__name__
+        cls = getattr(skfem, name if name[-1] in "12" else name + "1")
+        if self._quadratic:
+            sm = cls(self.doflocs, self._core.geometry_nodes(), sort_t=False)
+        else:
+            sm = cls(self.p, self.t, sort_t=False)
         b = self.boundaries
         if b:
             oris = self.boundary_orientations
@@ -530,7 +630,185 @@ class MeshHex1(Mesh):
         return cls(p, t)
 
 
+class MeshLine1(Mesh):
+    """A one-dimensional mesh: ``p`` of shape ``(1, N)`` (or a 1D array), or
+    ``(2, N)``/``(3, N)`` for curves in the plane and in space. Without
+    ``t`` the points are joined in the given order, as with scikit-fem's
+    ``MeshLine(p)``."""
+
+    elem = ElementLineP1
+    _kind, _dim = "line", 1
+
+    @classmethod
+    def _default(cls):
+        return [[0.0, 1.0]], [[0], [1]]
+
+    @classmethod
+    def _default_t(cls, p):
+        n = np.asarray(p).shape[-1]
+        return np.vstack((np.arange(n - 1), np.arange(1, n)))
+
+    @classmethod
+    def init_tensor(cls, p):
+        return cls(np.asarray(p, dtype=float))
+
+    def __mul__(self, other):
+        if isinstance(other, MeshLine1):
+            return MeshQuad1.init_tensor(self.p[0], other.p[0])
+        return NotImplemented
+
+    def params(self):
+        return np.abs(self.p[0, self.t[1]] - self.p[0, self.t[0]])
+
+    def param(self):
+        return float(np.max(self.params()))
+
+
 MeshTri = MeshTri1
 MeshQuad = MeshQuad1
 MeshTet = MeshTet1
 MeshHex = MeshHex1
+MeshLine = MeshLine1
+
+
+def _project_boundary(rs, nodes_of):
+    """The Rust mesh with the given nodes moved to the unit sphere."""
+    d = np.array(rs.doflocs())
+    ix = nodes_of(rs)
+    d[:, ix] /= np.linalg.norm(d[:, ix], axis=0)
+    if rs.is_quadratic:
+        return rs.with_doflocs(np.ascontiguousarray(d))
+    return _core.Mesh(rs.kind, np.ascontiguousarray(d), np.ascontiguousarray(rs.t()))
+
+
+def _boundary_vertices(rs):
+    return np.unique(rs.facets()[:, rs.boundary_facets()])
+
+
+def _boundary_nodes(rs):
+    """All P2/Q2 nodes on the boundary facets of a quadratic Rust mesh."""
+    spec = {"line": "LineP2", "tri": "TriP2", "quad": "QuadQ2", "tet": "TetP2", "hex": "HexQ2"}[rs.kind]
+    return np.unique(_core.Basis(rs.linear(), spec).facet_dofs([int(f) for f in rs.boundary_facets()])[0])
+
+
+def _refine_project(m, nrefs):
+    """Refine ``nrefs`` times, moving the boundary vertices to the unit
+    circle or sphere after each step (lazily)."""
+    def build():
+        rs = m._core
+        for _ in range(nrefs):
+            rs = _project_boundary(rs.refined(1), _boundary_vertices)
+        return rs
+    return type(m)(_source=build, _gdim=m._gdim)
+
+
+def _init_circle(cls, nrefs=3, smoothed=False):
+    if smoothed:
+        raise NotImplementedError("init_circle(smoothed=True) is not supported")
+    p = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]]).T
+    t = np.array([[0, 1, 2], [0, 1, 4], [0, 2, 3], [0, 3, 4]]).T
+    return _refine_project(cls(p, t), nrefs)
+
+
+def _init_sphere(cls, nrefs=3):
+    """The surface of the unit sphere (triangles in 3D)."""
+    def build():
+        x = np.linspace(-1.0, 1.0, 3)
+        tet = MeshTet1.init_tensor(x, x, x)._core
+        f = tet.facets()[:, tet.boundary_facets()]
+        ix, inv = np.unique(f, return_inverse=True)
+        rs = _core.Mesh("tri", np.ascontiguousarray(tet.p()[:, ix]), np.ascontiguousarray(inv.reshape(f.shape)))
+        for _ in range(nrefs):
+            rs = rs.refined(1)
+            rs = _core.Mesh("tri", np.ascontiguousarray(rs.p() / np.linalg.norm(rs.p(), axis=0)), rs.t())
+        return rs
+    return cls(_source=build, _gdim=3)
+
+
+def _init_ball(cls, nrefs=3):
+    p = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0],
+                  [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]]).T
+    t = np.array([[0, 1, 2, 3], [0, 4, 5, 6], [0, 1, 2, 6], [0, 1, 3, 5],
+                  [0, 2, 3, 4], [0, 4, 5, 3], [0, 4, 6, 2], [0, 5, 6, 1]]).T
+    return _refine_project(cls(p, t), nrefs)
+
+
+MeshTri1.init_circle = classmethod(_init_circle)
+MeshTri1.init_sphere = classmethod(_init_sphere)
+MeshTet1.init_ball = classmethod(_init_ball)
+
+
+class _QuadraticMesh:
+    """Quadratic (curved) meshes: the linear topology (``p``, ``t``: the
+    vertices) and ``doflocs``, the coordinates of all P2/Q2 nodes numbered
+    like the DOFs of the P2/Q2 element on the linear mesh (vertices, then
+    edges, facets and interiors; skfemx's numbering of the edges and facets,
+    which differs from scikit-fem's). The geometry is mapped with the P2/Q2
+    element in every basis.
+
+    ``Mesh(doflocs, t)``: ``t`` of the vertices and ``doflocs`` in that
+    numbering (e.g. ``m.doflocs`` of a skfemx mesh), or ``t`` listing all
+    nodes of each element in the local DOF order (6 for triangles, 9 for
+    quadrilaterals, 10 for tetrahedra, 27 for hexahedra), as external formats
+    and scikit-fem's ``Mesh.__post_init__`` take them; the second form does
+    not depend on how the edges are numbered (``Mesh.from_skfem`` uses it).
+    """
+
+    _quadratic = True
+
+    @classmethod
+    def from_mesh(cls, mesh):
+        """Quadratic mesh with straight sides: the extra nodes at the edge,
+        facet and cell midpoints of ``mesh`` (lazy)."""
+        return cls(_source=lambda: mesh._core.to_quadratic(), _gdim=mesh._gdim)
+
+    def to_linear(self):
+        """The linear mesh of the vertices (same topology)."""
+        lin = self._linear_type()
+        return lin(_source=lambda: self._core.linear(), _gdim=self._gdim)
+
+    @classmethod
+    def _linear_type(cls):
+        return next(b for b in cls.__mro__[1:] if issubclass(b, Mesh) and not getattr(b, "_quadratic", False))
+
+
+class MeshTri2(_QuadraticMesh, MeshTri1):
+    """A quadratic triangular mesh."""
+
+    elem = ElementTriP2
+
+    @classmethod
+    def init_circle(cls, nrefs=3, smoothed=False):
+        """The unit disk with its boundary nodes on the circle."""
+        m = cls.from_mesh(MeshTri1.init_circle(nrefs=nrefs, smoothed=smoothed))
+        return cls(_source=lambda: _project_boundary(m._core, _boundary_nodes), _gdim=2)
+
+    @classmethod
+    def init_sphere(cls, nrefs=3):
+        """The unit sphere (all nodes on the sphere), a surface in 3D."""
+        m = cls.from_mesh(MeshTri1.init_sphere(nrefs=nrefs))
+        return cls(_source=lambda: _project_boundary(m._core, lambda rs: np.arange(rs.doflocs().shape[1])), _gdim=3)
+
+
+class MeshQuad2(_QuadraticMesh, MeshQuad1):
+    """A quadratic quadrilateral mesh."""
+
+    elem = ElementQuad2
+
+
+class MeshTet2(_QuadraticMesh, MeshTet1):
+    """A quadratic tetrahedral mesh."""
+
+    elem = ElementTetP2
+
+    @classmethod
+    def init_ball(cls, nrefs=3):
+        """The unit ball with its boundary nodes on the sphere."""
+        m = cls.from_mesh(MeshTet1.init_ball(nrefs=nrefs))
+        return cls(_source=lambda: _project_boundary(m._core, _boundary_nodes), _gdim=3)
+
+
+class MeshHex2(_QuadraticMesh, MeshHex1):
+    """A quadratic hexahedral mesh."""
+
+    elem = ElementHex2

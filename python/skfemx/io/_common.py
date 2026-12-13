@@ -105,7 +105,7 @@ def _basis_vertex_values(basis, x, nv):
     from ..element import ElementComposite, ElementVector
     if isinstance(elem, ElementComposite):
         raise ValueError("split composite solutions first, e.g. with basis.split(x)")
-    k = basis.mesh.dim() if isinstance(elem, ElementVector) else 1
+    k = elem.vdim if isinstance(elem, ElementVector) else 1
     x = np.asarray(x, dtype=np.float64)
     if x.shape[0] != basis.N:
         raise ValueError(f"the array has {x.shape[0]} entries but the basis has {basis.N} DOFs")
@@ -141,8 +141,8 @@ def fields(data, n, nv, what, mesh_dim):
 
 def write(fmt, mesh, point_data=None, cell_data=None, binary=False, compress=False, skfem_tags=True):
     mesh = as_mesh(mesh)
-    pd = fields(point_data, mesh.nvertices, mesh.nvertices, "point", mesh.dim())
-    cd = fields(cell_data, mesh.nelements, mesh.nvertices, "cell", mesh.dim())
+    pd = fields(point_data, mesh.nvertices, mesh.nvertices, "point", mesh.gdim())
+    cd = fields(cell_data, mesh.nelements, mesh.nvertices, "cell", mesh.gdim())
     return _core.write_mesh(fmt, mesh._core, pd, cd, binary, compress, skfem_tags)
 
 

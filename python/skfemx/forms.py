@@ -14,19 +14,35 @@ from .expr import Expr, FunctionExpr, as_expr, serialize
 
 
 class FormExtraParams:
-    """The ``w`` argument: ``w.x``, ``w.n``, ``w.h``, fields and constants."""
+    """The ``w`` argument: ``w.x``, ``w.n``, ``w.h``, fields and constants.
 
-    def __init__(self, dim, facet, values):
+    ``w.x`` has ``gdim`` components. ``w.n`` is the outward unit normal on
+    facet bases (the conormal on surfaces in 3D, the outward tangent at the
+    ends of curves) and, as in scikit-fem, the unit normal of the cells of
+    curves in 2D and surfaces in 3D on cell bases (oriented by the element's
+    vertex order). ``w.t`` is the unit tangent of curves (cell bases)."""
+
+    def __init__(self, dim, facet, values, tdim=None):
+        tdim = dim if tdim is None else tdim
         self.x = Expr("x", shape=(dim,))
         self.h = Expr("h", shape=())
-        self._n = Expr("n", shape=(dim,)) if facet else None
+        self._n = Expr("n", shape=(dim,)) if facet or dim == tdim + 1 else None
+        self._t = Expr("t", shape=(dim,)) if not facet and tdim == 1 and dim > 1 else None
         self._values = values
 
     @property
     def n(self):
         if self._n is None:
-            raise ValueError("w.n is only available on a FacetBasis")
+            raise ValueError("w.n is only available on a FacetBasis, or on cells of curves in 2D and surfaces in 3D")
         return self._n
+
+    @property
+    def t(self):
+        if self._t is None:
+            if "t" in self._values:
+                return self._values["t"]
+            raise ValueError("w.t is only available on cell bases of curves in 2D and 3D")
+        return self._t
 
     def __getitem__(self, key):
         return self._values[key]
@@ -76,7 +92,7 @@ class Form:
         fields = []
         values = {}
         key = []
-        dim = vbasis.mesh._dim
+        dim = vbasis.mesh._gdim
         for name, val in kwargs.items():
             from .lazy import LazyVector
             if isinstance(val, (np.ndarray, LazyVector)) and np.ndim(val) == 1 or isinstance(val, list):
@@ -102,7 +118,7 @@ class Form:
                     f"unsupported form parameter '{name}' ({type(val).__name__}); "
                     "pass numbers, small constant arrays, dof vectors or basis.interpolate(x)"
                 )
-        w = FormExtraParams(dim, vbasis._is_facet, values)
+        w = FormExtraParams(dim, vbasis._is_facet, values, vbasis.mesh._dim)
         return w, fields, tuple(key)
 
     def _compile(self, ubasis, vbasis, kwargs):
@@ -112,6 +128,7 @@ class Form:
             vbasis.elem.spec,
             vbasis._is_facet,
             vbasis.mesh._dim,
+            vbasis.mesh._gdim,
             key,
         )
         compiled = self._cache.get(ckey)
@@ -231,7 +248,7 @@ class NonlinearForm(Form):
         w, fields, key = self._prepare(basis, basis, {"__x__": FieldSpec(basis, x), **kwargs})
         u = w._values.pop("__x__")
         u = list(u) if isinstance(u, tuple) else [u]
-        ckey = ("nl", basis.elem.spec, basis._is_facet, basis.mesh._dim, self.hessian, key[1:])
+        ckey = ("nl", basis.elem.spec, basis._is_facet, basis.mesh._dim, basis.mesh._gdim, self.hessian, key[1:])
         compiled = self._cache.get(ckey)
         if compiled is None:
             args = u if self.hessian else u + basis._args("test")

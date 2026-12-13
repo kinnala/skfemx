@@ -212,16 +212,23 @@ def transpose(x):
 
 class FunctionExpr(Expr):
     """Trial/test function or interpolated field: acts as its value and
-    carries ``.grad`` (and ``.value``), like skfem's DiscreteField."""
+    carries ``.grad`` (and ``.value``), like skfem's DiscreteField.
 
-    __slots__ = ("grad", "role", "comp")
+    ``.div``/``.curl`` are set for elements that provide them directly
+    (H(div)/H(curl) elements, ``Element.provides``); otherwise they are
+    ``None`` and the helpers form them from the gradient. ``dim`` is the
+    number of gradient components (the geometric dimension)."""
 
-    def __init__(self, role, comp, vdim, dim, vector, field=None):
+    __slots__ = ("grad", "div", "curl", "role", "comp")
+
+    def __init__(self, role, comp, vdim, dim, vector, field=None, provides=()):
         op = role if field is None else "field"
         pre = [] if field is None else [field]
         vshape = (vdim,) if vector else ()
         Expr.__init__(self, op, ints=pre + [comp, 0], shape=vshape)
         self.grad = Expr(op, ints=pre + [comp, 1], shape=vshape + (dim,))
+        self.div = Expr(op, ints=pre + [comp, 2], shape=()) if "div" in provides else None
+        self.curl = Expr(op, ints=pre + [comp, 3], shape=(3,) if dim == 3 else ()) if "curl" in provides else None
         self.role = role
         self.comp = comp
 

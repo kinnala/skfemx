@@ -87,6 +87,9 @@ def div(u):
     """Divergence of a vector field."""
     if not hasattr(u, "grad"):
         raise TypeError("div() needs a trial/test function or an interpolated field")
+    if getattr(u, "div", None) is not None:
+        # the element provides the divergence (H(div) elements)
+        return u.div
     g = u.grad
     if g.ndim != 2:
         raise ValueError("div() needs a vector-valued function")
@@ -95,6 +98,9 @@ def div(u):
 
 def curl(u):
     """Curl: 2D scalar -> vector, 2D vector -> scalar, 3D vector -> vector."""
+    if getattr(u, "curl", None) is not None:
+        # the element provides the curl (H(curl) elements)
+        return u.curl
     g = grad(u)
     if g.ndim == 1 and g.shape[0] == 2:
         return stack([g[1], -g[0]])

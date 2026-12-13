@@ -9,8 +9,9 @@ is explicitly requested.
 from . import _core, helpers
 from .basis import Basis, CellBasis, DofsView, FacetBasis
 from .element import (
-    Element, ElementComposite, ElementHex1, ElementHex2, ElementQuad1, ElementQuad2,
-    ElementTetP1, ElementTetP2, ElementTriP1, ElementTriP2, ElementVector,
+    Element, ElementComposite, ElementHex0, ElementHex1, ElementHex2, ElementLineP0, ElementLineP1,
+    ElementLineP2, ElementQuad0, ElementQuad1, ElementQuad2, ElementTetP0, ElementTetP1, ElementTetP2,
+    ElementTriP0, ElementTriP1, ElementTriP2, ElementVector,
 )
 from .forms import BilinearForm, Functional, LinearForm, NonlinearForm
 # the form helpers, also at the top level (skfemx.helpers stays for
@@ -21,14 +22,20 @@ from .helpers import (
 )
 from .iterative import IterativeSolver, build_pc_diag, solver_iter_pcg
 from .lazy import asm, bmat, concatenate, condense, enforce, evaluate, solve
-from .mesh import Mesh, MeshHex, MeshHex1, MeshQuad, MeshQuad1, MeshTet, MeshTet1, MeshTri, MeshTri1
+from .mesh import (
+    Mesh, MeshHex, MeshHex1, MeshHex2, MeshLine, MeshLine1, MeshQuad, MeshQuad1, MeshQuad2, MeshTet, MeshTet1,
+    MeshTet2, MeshTri, MeshTri1, MeshTri2,
+)
 
 __version__ = "0.1.0"
 
 __all__ = [
     "Mesh", "MeshTri", "MeshTri1", "MeshQuad", "MeshQuad1", "MeshTet", "MeshTet1", "MeshHex", "MeshHex1",
+    "MeshLine", "MeshLine1", "MeshTri2", "MeshQuad2", "MeshTet2", "MeshHex2",
     "Element", "ElementTriP1", "ElementTriP2", "ElementQuad1", "ElementQuad2", "ElementTetP1",
     "ElementTetP2", "ElementHex1", "ElementHex2", "ElementVector", "ElementComposite",
+    "ElementLineP0", "ElementLineP1", "ElementLineP2", "ElementTriP0", "ElementQuad0", "ElementTetP0",
+    "ElementHex0",
     "Basis", "CellBasis", "FacetBasis", "DofsView",
     "BilinearForm", "LinearForm", "Functional", "NonlinearForm",
     "asm", "bmat", "concatenate", "condense", "enforce", "evaluate", "solve", "helpers",

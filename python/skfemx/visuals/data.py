@@ -42,7 +42,7 @@ _REF = {
 }
 
 _MESH_NAMES = {"line": "MeshLine1", "tri": "MeshTri1", "quad": "MeshQuad1", "tet": "MeshTet1", "hex": "MeshHex1"}
-_LINEAR_ELEMS = {"tri": "ElementTriP1", "quad": "ElementQuad1", "tet": "ElementTetP1", "hex": "ElementHex1"}
+_LINEAR_ELEMS = {"line": "ElementLineP1", "tri": "ElementTriP1", "quad": "ElementQuad1", "tet": "ElementTetP1", "hex": "ElementHex1"}
 _DIM = {"line": 1, "tri": 2, "quad": 2, "tet": 3, "hex": 3}
 
 
@@ -299,7 +299,8 @@ class VisData:
     def to_mesh(self):
         """A discontinuous linear skfemx mesh of the sub-cells (2D/3D)."""
         from .. import mesh as _m
-        cls = {"tri": _m.MeshTri1, "quad": _m.MeshQuad1, "tet": _m.MeshTet1, "hex": _m.MeshHex1}[self.cell_type]
+        cls = {"line": _m.MeshLine1, "tri": _m.MeshTri1, "quad": _m.MeshQuad1, "tet": _m.MeshTet1,
+               "hex": _m.MeshHex1}[self.cell_type]
         return cls(np.ascontiguousarray(self.points.T), np.ascontiguousarray(self.cells.T))
 
     def save(self, filename, **kwargs):
@@ -520,13 +521,19 @@ def sample(obj, x=None, nrefs=None, elements=None, **kwargs):
     tind = np.arange(mesh.nelements) if elements is None else np.asarray(mesh.normalize_elements(elements),
                                                                           dtype=np.int64)
     fields = _normalize_fields(obj, x)
-    linear = mesh.elem()
+    from .. import element as _el
+    # the points go through the mesh's geometry (quadratic for Mesh*2), the
+    # vertex fields through the linear element
+    linear = getattr(_el, _LINEAR_ELEMS[kind])()
     if nrefs is None:
-        deg = _degree(linear.maxdeg, kind)
+        deg = _degree(mesh.elem().maxdeg, kind)
         for (_, b, _, _) in fields:
             if _is_basis(b):
                 deg = max(deg, _degree(b.elem.maxdeg, kind))
         nrefs = _default_nrefs(deg)
+        if getattr(mesh, "_quadratic", False):
+            # curved cells: enough subdivisions for visibly smooth edges
+            nrefs = max(nrefs, 3 if _DIM[kind] <= 2 else 2)
     R = _subdivision(kind, int(nrefs))
     X = np.ascontiguousarray(R.p)
     nloc, nsub, nel = X.shape[1], R.t.shape[1], len(tind)
@@ -553,13 +560,14 @@ def sample(obj, x=None, nrefs=None, elements=None, **kwargs):
             core = b._core
             _, v, g = core.sample(np.ascontiguousarray(arr, dtype=np.float64), X, tl, grads=func is not None)
             vec = b.elem.spec.startswith("vector(")
-            dim = mesh.dim()
+            gdim = mesh.gdim()
             if vec:
-                value = v.reshape(dim, nel, nloc)
-                grad = None if g is None else g.reshape(dim, dim, nel, nloc)
+                vdim = b.elem.vdim
+                value = v.reshape(vdim, nel, nloc)
+                grad = None if g is None else g.reshape(vdim, gdim, nel, nloc)
             else:
                 value = v.reshape(nel, nloc)
-                grad = None if g is None else g.reshape(dim, nel, nloc)
+                grad = None if g is None else g.reshape(gdim, nel, nloc)
             val = np.asarray(func(_Field(value, grad))) if func is not None else value
             elem_names[name] = type(b.elem).__name__
         if val.shape[-2:] != (nel, nloc):
