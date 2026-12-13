@@ -437,8 +437,17 @@ fn build_groups(form: &CompiledForm, uelem: &Element, velem: &Element) -> Result
     }
     // blocks: groups of the same test (component, vector index), stably sorted
     // so that each block is contiguous; the derivative range is their union
+    // (a handful of groups: a stable insertion sort, which also keeps a
+    // stable-sort instantiation out of the WebAssembly binary)
     let mut order: Vec<usize> = (0..list.len()).collect();
-    order.sort_by_key(|&i| (keys[i].0, keys[i].1));
+    let kk = |i: usize| (keys[i].0, keys[i].1);
+    for i in 1..order.len() {
+        let mut j = i;
+        while j > 0 && kk(order[j - 1]) > kk(order[j]) {
+            order.swap(j - 1, j);
+            j -= 1;
+        }
+    }
     let mut sorted: Vec<Group> = Vec::with_capacity(list.len());
     let mut skeys = vec![];
     for &i in &order {

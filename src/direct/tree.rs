@@ -90,7 +90,10 @@ pub struct BufPool {
 }
 
 /// Bytes kept in a pool at most; beyond it, freed buffers go back to malloc.
-const POOL_MAX_BYTES: usize = 1 << 30;
+/// 128 MiB keeps the parallel first factorization free of page-fault
+/// contention; 1 GiB added ~0.36 GiB to the peak RSS of a 206k-DOF 3D solve
+/// for no measurable gain.
+const POOL_MAX_BYTES: usize = 1 << 27;
 /// Smaller buffers are left to malloc.
 const POOL_MIN_LEN: usize = 1 << 14;
 

@@ -228,7 +228,15 @@ pub fn number<K: Fn(usize) -> [usize; 4] + Sync + Send>(nslots: usize, nv: usize
                     let b = unsafe { std::slice::from_raw_parts((pslot as *const usize).add(lo), hi - lo) };
                     keyed.clear();
                     keyed.extend(b.iter().map(|&s| (key(s), s)));
-                    keyed.sort_unstable();
+                    // rare path (huge meshes); buckets are small, and an
+                    // insertion sort adds no sort instantiation to the binary
+                    for i in 1..keyed.len() {
+                        let mut j = i;
+                        while j > 0 && keyed[j - 1] > keyed[j] {
+                            keyed.swap(j - 1, j);
+                            j -= 1;
+                        }
+                    }
                     link(&keyed, |x| x.0, |x| x.1, rp);
                 }
             }

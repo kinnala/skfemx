@@ -98,20 +98,32 @@ fn join<A: FnOnce() + Send, B: FnOnce() + Send>(par: bool, a: A, b: B) {
     b();
 }
 
-/// Recursive coordinate bisection of `idx` into `nb` blocks of nearly equal
-/// size; ties are broken by item index, so the result is unique.
-fn rcb(idx: &mut [usize], pts: &[[f64; 3]], dim: usize, nb: usize, out: &mut [Vec<usize>]) {
+/// `f64` bits mapped to `u64` so that integer order is `f64::total_cmp`.
+#[inline]
+fn ord_bits(x: f64) -> u64 {
+    let b = x.to_bits();
+    if b >> 63 == 1 { !b } else { b | 1 << 63 }
+}
+
+/// Recursive coordinate bisection into `nb` blocks of nearly equal size.
+/// `keys` hold item indices in their low 64 bits; the high bits are set to
+/// the coordinate along the split axis, so ties are broken by item index and
+/// the result is unique.  (All sorting here is on `u128`, which keeps the
+/// WebAssembly binary small.)
+fn rcb(keys: &mut [u128], pts: &[[f64; 3]], dim: usize, nb: usize, out: &mut [Vec<usize>]) {
+    let idx = |k: u128| (k as u64) as usize;
     if nb == 1 {
-        let mut v = idx.to_vec();
+        let mut v: Vec<usize> = keys.iter().map(|&k| idx(k)).collect();
         v.sort_unstable();
         out[0] = v;
         return;
     }
     let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    for &i in idx.iter() {
+    for &k in keys.iter() {
+        let p = &pts[idx(k)];
         for d in 0..dim {
-            lo[d] = lo[d].min(pts[i][d]);
-            hi[d] = hi[d].max(pts[i][d]);
+            lo[d] = lo[d].min(p[d]);
+            hi[d] = hi[d].max(p[d]);
         }
     }
     let mut ax = 0;
@@ -120,12 +132,21 @@ fn rcb(idx: &mut [usize], pts: &[[f64; 3]], dim: usize, nb: usize, out: &mut [Ve
             ax = d;
         }
     }
-    let nb1 = nb / 2;
-    let k = idx.len() * nb1 / nb;
-    if k > 0 && k < idx.len() {
-        idx.select_nth_unstable_by(k, |&a, &b| pts[a][ax].total_cmp(&pts[b][ax]).then(a.cmp(&b)));
+    for k in keys.iter_mut() {
+        let i = idx(*k);
+        *k = ((ord_bits(pts[i][ax]) as u128) << 64) | i as u128;
     }
-    let (l, r) = idx.split_at_mut(k);
+    let nb1 = nb / 2;
+    let m = keys.len() * nb1 / nb;
+    if m > 0 && m < keys.len() {
+        // the m smallest keys go left; a full sort gives the same split and
+        // reuses the sort already in the WebAssembly binary
+        #[cfg(not(target_family = "wasm"))]
+        keys.select_nth_unstable(m);
+        #[cfg(target_family = "wasm")]
+        keys.sort_unstable();
+    }
+    let (l, r) = keys.split_at_mut(m);
     let (ol, or) = out.split_at_mut(nb1);
     let par = l.len() + r.len() > RCB_PAR_MIN && crate::parallel_threads() > 1;
     join(par, || rcb(l, pts, dim, nb1, ol), || rcb(r, pts, dim, nb - nb1, or));
@@ -162,8 +183,8 @@ impl Partition {
                     x.map(|c| c / nvc as f64)
                 })
                 .collect();
-            let mut idx: Vec<usize> = (0..nitems).collect();
-            rcb(&mut idx, &pts, dim, nb, &mut blocks);
+            let mut keys: Vec<u128> = (0..nitems as u128).collect();
+            rcb(&mut keys, &pts, dim, nb, &mut blocks);
         }
 
         // owner block of every test DOF (SHARED if several blocks touch it)
@@ -195,18 +216,20 @@ impl Partition {
 
         // conflict graph: blocks sharing a test DOF; greedy colouring in
         // block order
-        let mut pairs: Vec<(usize, usize)> = vec![];
+        // (dof << 64 | block), sorted
+        let mut pairs: Vec<u128> = vec![];
         for (b, items) in iface.iter().enumerate() {
             for &it in items {
                 for &d in dofs_of(it) {
                     if owner[d] == SHARED {
-                        pairs.push((d, b));
+                        pairs.push(((d as u128) << 64) | b as u128);
                     }
                 }
             }
         }
         pairs.sort_unstable();
         pairs.dedup();
+        let pairs: Vec<(usize, usize)> = pairs.iter().map(|&x| ((x >> 64) as usize, (x as u64) as usize)).collect();
         let mut adj: Vec<Vec<usize>> = vec![vec![]; nb];
         let mut i = 0;
         while i < pairs.len() {

@@ -125,6 +125,15 @@ def worker(case, reps, lib):
 
 
 def run(case, reps, lib, nt):
+    if sys.platform == "emscripten":
+        # no subprocesses (and no threads) in Pyodide: run in-process
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            worker(case, reps, lib)
+        line = [ln for ln in buf.getvalue().splitlines() if ln.startswith("RESULT ")]
+        return json.loads(line[0][7:]) if line else {"error": buf.getvalue()[-1500:]}
     env = dict(os.environ, RAYON_NUM_THREADS=str(nt), SKFEMX_PROFILE="1")
     p = subprocess.run([sys.executable, os.path.abspath(__file__), "--worker", f"{case},{lib}", "--reps", str(reps)],
                        env=env, capture_output=True, text=True)
@@ -151,6 +160,8 @@ def main():
         return worker(int(c), a.reps, lib)
     ncpu = os.cpu_count() or 1
     threads = [int(s) for s in a.threads.split(",")] if a.threads else sorted({1, ncpu})
+    if sys.platform == "emscripten":
+        threads = [1]
     cases = [int(s) for s in a.cases.split(",")] if a.cases else list(range(len(CASES)))
     import platform
     print(f"# bilinear assembly (ms) | {platform.system()} {platform.machine()} | {ncpu} logical CPUs")
