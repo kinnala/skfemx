@@ -298,8 +298,8 @@ also be forced explicitly with `.evaluate()`, `np.asarray(...)`, `float(...)`
 
 ## Verification
 
-`pytest tests` (320 tests natively with SciPy, scikit-fem master and meshio;
-241 in Pyodide with SciPy and scikit-fem; 174 in Pyodide with NumPy only):
+`pytest tests` (393 tests natively with SciPy, scikit-fem master and meshio;
+308 in Pyodide with SciPy and scikit-fem; 227 in Pyodide with NumPy only):
 
 * agreement with scikit-fem to ~1e-12 on identical meshes for all 8 elements,
   with and without facet terms;
@@ -313,7 +313,14 @@ also be forced explicitly with `.evaluate()`, `np.asarray(...)`, `float(...)`
   `scripts/make_gmsh_fixtures.py`), scikit-fem's example meshes, and
   exchanges with meshio and scikit-fem in both directions;
 * tags under refinement and conversion to and from scikit-fem; viewer
-  payloads equal to scikit-fem's; the Workbench examples.
+  payloads equal to scikit-fem's; the Workbench examples;
+* line meshes (P1/P2 rates, point facets), quadratic meshes (rate 4 of the
+  geometry error against 2, node-for-node agreement with scikit-fem's
+  loader and matrices), curves and surfaces (scikit-fem's `test_manifold`,
+  trusses against analytic member forces, Laplace–Beltrami eigenvalues),
+  orientation codes against scikit-fem's convention;
+* results on the meshes skfemx had before are bitwise identical to that
+  version (`tests/test_bitwise.py`, stored hashes).
 
 The full suite passes for both the parallel build and the serial build
 (`--no-default-features`, which is the code path Pyodide uses), and with
