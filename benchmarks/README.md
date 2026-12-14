@@ -10,6 +10,7 @@
 | `iterative.py` | conjugate gradients (Jacobi) vs Cholesky (one-shot and with reused analysis) for 1..N threads, scipy `cg` + `build_pc_diag` as the iteration-count reference; `--memory` for peak RSS | scikit-fem for the reference (optional) |
 | `curved.py` | assembly on quadratic (MeshTet2, MeshTri2 sphere) and surface meshes against linear meshes of the same size and scikit-fem | scikit-fem master (optional) |
 | `assembly.py` | bilinear-form assembly (time in the Rust core, one-shot, `cache=True`) for 1 and N threads, against scikit-fem's `cforms` (or plain scikit-fem) | scikit-fem master + C compiler for `cforms` (optional) |
+| `quadrature.py` | quadrature-point data: a coefficient as quadrature data vs in the form language, `interpolate(callable)` materialization vs NumPy, inlined expression field vs materialized data, `project` first and repeated | scikit-fem (optional reference) |
 | `../examples/matbench.py` | material-model derivatives: symbolic tape vs dual numbers vs num-dual vs analytic | a build with `--features bench` |
 
 Every script prints best-of-N wall times in milliseconds, and has `--quick`

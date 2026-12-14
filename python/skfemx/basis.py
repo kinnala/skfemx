@@ -324,7 +324,26 @@ class AbstractBasis:
         x = np.asarray(x)
         return [(x[ix], b) for ix, b in zip(self.split_indices(), self.split_bases())]
 
+    def with_element(self, elem):
+        """The same mesh, items and quadrature with another element (as
+        scikit-fem): data at quadrature points can be shared between them."""
+        b = type(self)._like(self, elem)
+        b._intorder = self.intorder
+        return b
+
+    def complement_dofs(self, *D):
+        return np.setdiff1d(np.arange(self.N), np.concatenate([np.asarray(d).ravel() for d in D]))
+
     # -- visualization --------------------------------------------------------
+    def refinterp(self, y, nrefs=1):
+        """Refine and interpolate (for plotting): a discontinuous linear mesh
+        of the subdivided elements and the values of ``y`` at its vertices
+        (component by component), as scikit-fem."""
+        from .visuals.data import sample
+        data = sample(self, y, nrefs=nrefs)
+        w = data.point_data["u"]
+        return data.to_mesh(), np.ascontiguousarray(np.asarray(w).T).flatten()
+
     def plot(self, x, visuals=None, **kwargs):
         """Interactive plot of a DOF vector (``skfemx.visuals.web.plot``)."""
         from .visuals import get_backend

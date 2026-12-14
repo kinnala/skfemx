@@ -47,7 +47,8 @@ same numbers (see `tests/test_vs_skfem.py`).
 | Bases | `Basis`/`CellBasis`, `FacetBasis` (boundary or any facet set, either side of interior facets with `side=1`; `w.n`; end points of 1D meshes and curves), `intorder=` |
 | Nonlinear | `NonlinearForm`, imported from `skfemx` and used with the ordinary helpers (scikit-fem master has it in `skfem.autodiff`): residual `form(u, v, w)` or energy `form(u, w)` with `hessian=True`; `assemble(basis, x=..., cache=True)` returns the lazy pair `(J, -F)` |
 | Forms | `BilinearForm`, `LinearForm`, `Functional`; composite signatures `a(u, p, v, q, w)`; two-basis assembly `asm(form, ubasis, vbasis)` |
-| `w` | `w.x`, `w.n`, `w.h`, `w.t` (curves), constants, dof vectors / `basis.interpolate(x)` as fields (`w['u']`, `w.u`, `grad(w['u'])`) |
+| `w` | `w.x`, `w.n`, `w.h`, `w.t` (curves), constants, dof vectors / `basis.interpolate(x)` as fields (`w['u']`, `w.u`, `grad(w['u'])`), arrays of shape `(..., nelems, nqp)` and `QuadratureField`s, expression fields `basis.interpolate(f, **w)`; see [Working with quadrature-point data](#working-with-quadrature-point-data) |
+| Quadrature points | `Field` (lazy, `.value`, `.grad`), `QuadratureField`, `basis.global_coordinates()`, `mesh_parameters()`, `dx`, `normals`, `zero_w()`, `default_parameters()`, `X`, `W`, `Functional.elemental`, `basis.project`, `projection`; see [Projection](#projection) |
 | Models | `skfemx.models` (`laplace`, `mass`, `unit_load`, `vector_laplace`, `linear_elasticity`, `divergence`, ...), as `skfem.models`; `laplace`, `mass`, `vector_laplace` and `linear_elasticity` have handwritten kernels on straight-sided simplices (see [Predefined forms](#predefined-forms-skfemxmodels)) |
 | Helpers | `grad, d, div, curl, sym_grad, dot, ddot, mul, prod, trace, transpose, eye, identity, det, inv, cross, mag, dd`, in `skfemx.helpers` (as in scikit-fem) and at the top level (`from skfemx import *` includes them, except the alias `d`); numpy ufuncs (`np.sin`, `np.exp`, `np.sqrt`, …) inside forms |
 | Linear algebra | lazy `A + B`, `c * A`, `A.T`, `A @ x`, `bmat`, `concatenate`, `condense`, `solve(..., solver="lu" \| "cholesky" \| "cg" \| solver_iter_pcg(...) \| callable)`, `.to_scipy()`, `.toarray()` |
@@ -231,6 +232,121 @@ Linux x86_64, 4 logical CPUs):
 | Poisson P2 tet 17³ | 37.6 | 9.6 | 4.9 | 44.0 / 13.9 |
 | linear elasticity, vector P2 tet 13³ | 73.5 | 39.6 | 17.9 | 180.2 / 78.5 |
 
+## Working with quadrature-point data
+
+Two public types hold values at the quadrature points of a basis, in
+scikit-fem's layout `(..., nelems, nqp)` (`nelems` is the number of facets
+on a `FacetBasis`):
+
+* **`Field`**: lazy. Every `basis.interpolate(...)` returns one.
+  * `basis.interpolate(x)` with a DOF vector (`field.is_dof_field`,
+    `field.dofs`): values and `.grad`, like scikit-fem's `DiscreteField`; a
+    tuple of fields on composite bases. It can be evaluated on any basis of
+    the same mesh.
+  * `basis.interpolate(f, **w)` with a callable (an skfemx extension): the
+    form-language expression `f(w)`, where `w` is the object forms get
+    (`w.x`, `w.h`, `w.n`, the keyword arguments). A function of the
+    coordinates is `lambda w: np.sin(np.pi * w.x[0])`.
+* **`QuadratureField`**: materialized values. It is an `ndarray` subclass
+  tied to the quadrature of its basis (kind, mesh, items, integration
+  order), with `.value` and, when known, `.grad`. NumPy operations on it
+  return plain arrays.
+
+Both, and plain arrays of shape `(nelems, nqp)` (scalar), `(d, nelems, nqp)`
+(vector) or `(d, d, nelems, nqp)` (matrix), are accepted by `assemble` and
+`interpolate` as keyword arguments:
+
+```python
+x = basis.global_coordinates()                       # QuadratureField (gdim, nelems, nqp)
+k = 1.0 + x[0] ** 2                                  # coefficient computed in NumPy
+A = BilinearForm(lambda u, v, w: w.k * dot(grad(u), grad(v))).assemble(basis, k=k)
+
+sigma = basis.interpolate(                           # an expression Field, lazy
+    lambda w: lmbda * trace(sym_grad(w.u)) * eye(1.0, 3) + 2 * mu * sym_grad(w.u),
+    u=x,  # a DOF vector of `basis`, interpolated automatically
+)
+r = LinearForm(lambda v, w: ddot(w.sigma, sym_grad(v))).assemble(basis, sigma=sigma)  # inlined
+s = np.asarray(sigma)                                # materialized, (3, 3, nelems, nqp)
+```
+
+When to use which:
+
+* **Inlining.** An expression `Field` passed to a form on a basis with the
+  same quadrature is compiled into that form's tape: it is never stored at
+  the quadrature points and costs no memory. This is the default and needs
+  nothing from you.
+* **Materializing.** `.value`, `np.asarray(field)`, NumPy arithmetic and
+  history updates evaluate the expression with the compiled Rust tape
+  (threaded over elements like assembly) into a `QuadratureField`. Do this
+  for history variables, for data reused in many forms, or to post-process
+  in NumPy. A materialized array passed to a form is read in place.
+* **Plain arrays** are for data computed in NumPy (history variables,
+  material models written in NumPy). They are checked by shape only;
+  `QuadratureField`s and expression fields are checked against the
+  quadrature of the basis being assembled ("quadrature data was created on
+  a different quadrature (...) than the basis being assembled (...)").
+
+Rules:
+
+* A 1D array (or list, or lazy vector) of length `N` of the basis is a DOF
+  vector and is interpolated on that basis (`u=x` means
+  `u=basis.interpolate(x)`); otherwise a 1D array of at most 9 entries is a
+  constant vector; anything else is an error naming the length and `N`
+  (pass `other_basis.interpolate(y)` for a DOF vector of another basis).
+  On meshes with fewer than 10 DOFs, length `N` wins.
+* Arrays are copied when `assemble`/`interpolate` is called, so lazy results
+  never see later in-place updates (`x += dx`). Materialized results are
+  read-only and are passed without a copy; `.copy()` them to modify.
+* `.grad` of an expression `Field` is not available (it would need second
+  derivatives of the fields inside): write `grad()` inside the expression or
+  project first. `.hess` is not available for any field yet.
+* `Functional.elemental(basis, **w)` integrates per element (shape
+  `(nelems,)`), from the same pointwise evaluation.
+* Memory: the data are `float64`. A P2 tetrahedral mesh with 1M elements
+  and 14 points per element takes 112 MB per scalar, 1 GB for a symmetric
+  3x3 tensor stored in full and 9 GB for a fourth-order tangent
+  (3, 3, 3, 3, nelems, nqp). Prefer inlined expression fields for large
+  tensors that are only consumed by forms.
+
+`examples/elastoplasticity.py` (also in the Workbench) is small-strain J2
+plasticity with linear isotropic hardening: plastic strain and hardening
+variables stored at quadrature points, the radial return map written once as
+form-language expressions (the stress inlined into the residual, the history
+update materialized), the consistent tangent passed to the Jacobian as
+`(3, 3, 3, 3, nelems, nqp)` data, Newton in load steps. The force-displacement
+curve matches the uniaxial solution to 1e-11, and the same loop runs with
+the return map in NumPy.
+
+### Projection
+
+`basis.project(f)` is scikit-fem's L2 projection. `f` is a number, a
+callable of the coordinates `x` (scikit-fem's convention; compiled when the
+form language can express it, otherwise evaluated in NumPy on
+`global_coordinates()`), a `Field` (a DOF field of any basis on the mesh, so
+P2 -> P1 works, or an expression, compiled into the right-hand side), a
+`QuadratureField` or quadrature-shaped array, or a tuple of these for
+composite bases. Data given on another quadrature of the same mesh and
+items is integrated on that quadrature.
+
+The mass matrix is assembled with `cache=True` and its Cholesky
+factorization is kept on the basis (per set of free DOFs: `FacetBasis`
+projects onto the facet DOFs, `elements=` is not supported yet): repeated
+projections cost one right-hand-side assembly and two triangular solves.
+`skfemx.projection` (`skfemx.utils.projection`) has scikit-fem's
+deprecated signature.
+
+### Differences from scikit-fem
+
+* `Field` is lazy and is not an `ndarray` (scikit-fem's `DiscreteField` is):
+  NumPy functions and arithmetic work on it and return arrays, `.value` and
+  `np.asarray(field)` give the array, but `isinstance(f, np.ndarray)` is
+  false and array methods (`f.reshape`) need `f.value` first.
+* `basis.interpolate` also accepts a callable `f(w)` (expression fields).
+* Same-basis DOF vectors passed to `interpolate(f, **w)` are interpolated
+  automatically, as `assemble` does.
+* `.value` of a `QuadratureField` is not deprecated, and materialized
+  arrays are read-only.
+
 ## Workbench
 
 `web/workbench/` is a browser IDE for skfemx: a Python editor, an output
@@ -324,7 +440,7 @@ also be forced explicitly with `.evaluate()`, `np.asarray(...)`, `float(...)`
 
 ## Verification
 
-`pytest tests` (403 tests natively with SciPy, scikit-fem master and meshio;
+`pytest tests` (434 tests natively with SciPy, scikit-fem master and meshio;
 318 in Pyodide with SciPy and scikit-fem; 227 in Pyodide with NumPy only):
 
 * agreement with scikit-fem to ~1e-12 on identical meshes for all 8 elements,
@@ -345,6 +461,12 @@ also be forced explicitly with `.evaluate()`, `np.asarray(...)`, `float(...)`
   loader and matrices), curves and surfaces (scikit-fem's `test_manifold`,
   trusses against analytic member forces, Laplace–Beltrami eigenvalues),
   orientation codes against scikit-fem's convention;
+* quadrature-point data: values, gradients, coordinates, `dx`, mesh
+  parameters and facet normals equal to scikit-fem's on the same points,
+  quadrature-data coefficients equal to the same coefficient in the form
+  language, inlined expression fields bitwise equal to the same expression
+  written in the form, projection rates, J2 plasticity against the uniaxial
+  solution (`tests/test_quadrature.py`);
 * results on the meshes skfemx had before are bitwise identical to that
   version (`tests/test_bitwise.py`, stored hashes).
 
@@ -564,8 +686,9 @@ included in the wheels.
   quality). Pass scikit-fem's `p, t` to get identical meshes.
 * Hex/quad meshes must follow scikit-fem's vertex ordering; `init_tensor`
   produces it.
-* Form parameters must be numbers, small constant arrays or dof vectors, not
-  arbitrary per-quadrature-point arrays.
+* No `.grad` of expression fields and no `.hess` at quadrature points;
+  `Basis.project(elements=...)` and DG block-diagonal projection are not
+  implemented.
 * Interior-facet terms (`jump`/`average`) are not implemented; a `FacetBasis`
   on interior facets integrates from one side only.
 * Mesh files:
