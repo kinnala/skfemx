@@ -178,3 +178,18 @@ def test_probes_vs_skfem(M, E):
     pts = np.random.default_rng(1).uniform(0.01, 0.99, (sm.p.shape[0], 25))
     assert np.allclose(np.asarray(xb.probes(pts) @ u[p]), sb.probes(pts) @ u, atol=1e-12)
 
+
+
+@pytest.mark.parametrize("M,E", [("MeshTri", "ElementTriP1"), ("MeshTet", "ElementTetP1"), ("MeshHex", "ElementHex1")])
+def test_probes_graded_mesh(M, E):
+    # thin, stretched cells (their boxes are only widened for rounding) and
+    # points clustered where the cells are small, on the boundary and at
+    # the vertices
+    g = np.linspace(0, 1, 12) ** 4
+    m = getattr(X, M).init_tensor(*([g] * getattr(X, M)._dim))
+    b = X.Basis(m, getattr(X, E)())
+    f = lambda x: 1.0 + 2.0 * x[0] - x[-1]  # noqa: E731
+    u = f(b.doflocs)
+    rng = np.random.default_rng(3)
+    pts = np.hstack([rng.uniform(0, 1, (m.dim(), 200)) ** 4, m.p[:, ::5]])
+    assert np.allclose(np.asarray(b.probes(pts) @ u), f(pts), rtol=0, atol=1e-12)

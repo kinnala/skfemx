@@ -437,8 +437,7 @@ class CellBasis(AbstractBasis):
         after the other. Points outside of the mesh raise ``ValueError``."""
         from .lazy import SparseLiteral
         x = np.ascontiguousarray(np.atleast_2d(np.asarray(x, dtype=np.float64)))
-        nrows, rows, cols, vals = self._core.probes(x)
-        return SparseLiteral(_core.SparseMatrix.from_triplets(nrows, self.N, rows, cols, vals))
+        return SparseLiteral(self._core.probes(x))
 
     def interpolator(self, y):
         """A function of points ``x`` (``(gdim, ...)``) returning the values of

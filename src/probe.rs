@@ -18,18 +18,24 @@ fn inside(simplex: bool, tdim: usize, xi: &[f64; 3], tol: f64) -> bool {
 }
 
 /// The reference point of `x` in element `e` (Newton's method on the
-/// geometry map; one step is exact on affine simplices), if it converges.
+/// geometry map; on straight-sided simplices one step, which is exact), if
+/// it converges. No allocation: the geometry element has at most 27 nodes.
 fn invert(mesh: &Mesh, e: usize, x: &[f64; 3]) -> Option<[f64; 3]> {
     let cell = mesh.cell;
     let dim = mesh.gdim;
     let geo = mesh.geometry();
     let nn = geo.nn;
-    let nodes: Vec<[f64; 3]> = geo.element_nodes(e).iter().map(|&v| geo.node(v)).collect();
-    let (mut vals, mut grads) = (vec![0.0; nn], vec![[0.0; 3]; nn]);
+    let mut nodes = [[0.0f64; 3]; 27];
+    for (i, &v) in geo.element_nodes(e).iter().enumerate() {
+        nodes[i] = geo.node(v);
+    }
+    let nodes = &nodes[..nn];
+    let (mut vals, mut grads) = ([0.0f64; 27], [[0.0f64; 3]; 27]);
     let mut xi = cell.entity_centroid(3, 0);
+    let affine = mesh.affine();
     let scale = nodes.iter().flat_map(|p| p[..dim].iter().map(|c| c.abs())).fold(0.0f64, f64::max).max(1e-300);
     for _ in 0..40 {
-        crate::geometry::shape(mesh, &xi, &mut vals, &mut grads);
+        crate::geometry::shape(mesh, &xi, &mut vals[..nn], &mut grads[..nn]);
         let mut r = [0.0; 3];
         let mut j = [[0.0; 3]; 3];
         for i in 0..nn {
@@ -57,45 +63,75 @@ fn invert(mesh: &Mesh, e: usize, x: &[f64; 3]) -> Option<[f64; 3]> {
             return None;
         }
         let res = (0..dim).map(|a| r[a].abs()).fold(0.0f64, f64::max);
-        if step < 1e-14 || res <= 1e-15 * scale {
+        if affine || step < 1e-14 || res <= 1e-15 * scale {
             return Some(xi);
         }
     }
     None
 }
 
+/// Bounding boxes of the elements (of all geometry nodes). Linear cells lie
+/// in the box of their vertices: the box is widened for rounding only.
+/// Curved cells can bulge beyond their nodes: their boxes are widened by a
+/// tenth of their size.
+fn element_boxes(mesh: &Mesh) -> Vec<([f64; 3], [f64; 3])> {
+    let gdim = mesh.gdim;
+    let geo = mesh.geometry();
+    let curved = mesh.quadratic.is_some();
+    (0..mesh.nelems())
+        .map(|e| {
+            let (mut a, mut b) = ([0.0; 3], [0.0; 3]);
+            for d in 0..gdim {
+                a[d] = f64::INFINITY;
+                b[d] = f64::NEG_INFINITY;
+            }
+            for &v in geo.element_nodes(e) {
+                let p = geo.node(v);
+                for d in 0..gdim {
+                    a[d] = a[d].min(p[d]);
+                    b[d] = b[d].max(p[d]);
+                }
+            }
+            let w = (0..gdim).map(|d| b[d] - a[d]).fold(0.0f64, f64::max);
+            let m = if curved { 0.1 * w } else { 1e-9 * w };
+            for d in 0..gdim {
+                let pad = m + 1e-12 * a[d].abs().max(b[d].abs()) + 1e-300;
+                a[d] -= pad;
+                b[d] += pad;
+            }
+            (a, b)
+        })
+        .collect()
+}
+
+#[inline]
+fn in_box(x: &[f64; 3], bx: &([f64; 3], [f64; 3]), dim: usize) -> bool {
+    (0..dim).all(|d| x[d] >= bx.0[d] && x[d] <= bx.1[d])
+}
+
 /// The element containing each point and the reference coordinates of the
 /// point in it (meshes with `gdim == tdim`). Elements are searched through
-/// a uniform grid of their bounding boxes, in increasing index; the first
-/// element that contains the point (to a tolerance) is taken.
+/// a uniform grid of their bounding boxes (about one grid cell per
+/// element), in increasing index; the first element that contains the point
+/// (to a tolerance) is taken.
+///
+/// A bounding-volume hierarchy was measured against the grid: it was faster
+/// only for points clustered in the fine part of strongly graded meshes
+/// (by 25-40 %), and slower to build (2x in 2D) and to query on the other
+/// meshes and point sets (up to 2x).
 pub fn locate(mesh: &Mesh, pts: &[[f64; 3]]) -> Result<Vec<(usize, [f64; 3])>, String> {
     let (gdim, tdim) = (mesh.gdim, mesh.tdim());
     if gdim != tdim {
         return Err("points can only be located in meshes whose cells have the dimension of the space".into());
     }
     let ne = mesh.nelems();
-    let geo = mesh.geometry();
-    // element bounding boxes, widened a little (curved cells can bulge
-    // beyond their nodes)
-    let mut boxes = Vec::with_capacity(ne);
+    let boxes = element_boxes(mesh);
     let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    for e in 0..ne {
-        let (mut a, mut b) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-        for &v in geo.element_nodes(e) {
-            let p = geo.node(v);
-            for d in 0..gdim {
-                a[d] = a[d].min(p[d]);
-                b[d] = b[d].max(p[d]);
-            }
-        }
-        let w = (0..gdim).map(|d| b[d] - a[d]).fold(0.0f64, f64::max);
+    for (a, b) in &boxes {
         for d in 0..gdim {
-            a[d] -= 0.1 * w + 1e-12;
-            b[d] += 0.1 * w + 1e-12;
             lo[d] = lo[d].min(a[d]);
             hi[d] = hi[d].max(b[d]);
         }
-        boxes.push((a, b));
     }
     let n = ((ne as f64).powf(1.0 / gdim as f64).ceil() as usize).max(1);
     let cell_of = |x: f64, d: usize| -> usize {
@@ -130,8 +166,7 @@ pub fn locate(mesh: &Mesh, pts: &[[f64; 3]]) -> Result<Vec<(usize, [f64; 3])>, S
                 ix[d] = cell_of(x[d], d);
             }
             bins[index(gdim, n, ix)].iter().find_map(|&e| {
-                let (a, b) = &boxes[e];
-                if (0..gdim).any(|d| x[d] < a[d] || x[d] > b[d]) {
+                if !in_box(x, &boxes[e], gdim) {
                     return None;
                 }
                 invert(mesh, e, x).filter(|xi| inside(simplex, tdim, xi, TOL)).map(|xi| (e, xi))

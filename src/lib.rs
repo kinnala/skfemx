@@ -503,10 +503,10 @@ impl PyBasis {
         let l: Vec<i64> = fd.iter().map(|x| x.1 as i64).collect();
         Ok((g.into_pyarray(py), l.into_pyarray(py)))
     }
-    /// probes(points (gdim, npts)) -> (nrows, rows, cols, values): the
+    /// probes(points (gdim, npts)) -> SparseMatrix (ncomp * npts, N): the
     /// values of the basis functions at the points (scikit-fem's
     /// `CellBasis.probes`), rows `c * npts + p` for scalar component `c`.
-    fn probes(&self, py: Python<'_>, points: PyReadonlyArray2<f64>) -> PyResult<probe::Triplets> {
+    fn probes(&self, py: Python<'_>, points: PyReadonlyArray2<f64>) -> PyResult<PySparse> {
         let a = points.as_array();
         let g = self.inner.mesh.gdim;
         if a.shape()[0] != g {
@@ -522,7 +522,11 @@ impl PyBasis {
             })
             .collect();
         let b = Arc::clone(&self.inner);
-        py.detach(move || probe::probes(&b, &pts)).map_err(err)
+        let ncols = b.dofs.n;
+        let csr = py
+            .detach(move || probe::probes(&b, &pts).map(|(n, r, c, v)| Csr::from_triplets(n, ncols, &r, &c, &v)))
+            .map_err(err)?;
+        Ok(PySparse::wrap(csr))
     }
     /// Dofs of the given vertices, edges (3D), facets and elements (each
     /// entity alone, not its closure): (global dofs, local dof index of each).
