@@ -274,7 +274,11 @@ When to use which:
 * **Inlining.** An expression `Field` passed to a form on a basis with the
   same quadrature is compiled into that form's tape: it is never stored at
   the quadrature points and costs no memory. This is the default and needs
-  nothing from you.
+  nothing from you. It saves memory, not time: the fields inside are
+  interpolated again by every form that consumes the expression
+  (`benchmarks/quadrature.py`, vector P2 tets, 10k elements: residual with
+  the stress inlined 10 ms, with the stress materialized once 5 ms, to
+  materialize it 6 ms).
 * **Materializing.** `.value`, `np.asarray(field)`, NumPy arithmetic and
   history updates evaluate the expression with the compiled Rust tape
   (threaded over elements like assembly) into a `QuadratureField`. Do this
@@ -384,7 +388,7 @@ end-to-end test are described in
 | `pip install skfemx[gmsh]` | `gmsh`, for regenerating the test fixtures and the Workbench meshes |
 
 The tests use `pytest.importorskip` for the optional packages. With only NumPy
-and pytest installed, 153 tests pass and 79 are skipped.
+and pytest installed, 275 tests pass and 107 are skipped.
 
 ## Laziness
 
@@ -441,7 +445,7 @@ also be forced explicitly with `.evaluate()`, `np.asarray(...)`, `float(...)`
 ## Verification
 
 `pytest tests` (434 tests natively with SciPy, scikit-fem master and meshio;
-318 in Pyodide with SciPy and scikit-fem; 227 in Pyodide with NumPy only):
+347 in Pyodide with SciPy and scikit-fem; 261 in Pyodide with NumPy only):
 
 * agreement with scikit-fem to ~1e-12 on identical meshes for all 8 elements,
   with and without facet terms;

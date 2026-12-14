@@ -406,6 +406,8 @@ def test_elastoplasticity_example():
     import importlib.util
     import pathlib
     p = pathlib.Path(__file__).parent.parent / "examples" / "elastoplasticity.py"
+    if not p.exists():
+        pytest.skip("examples/ is not available (Pyodide test runs copy tests/ only)")
     spec = importlib.util.spec_from_file_location("elastoplasticity", p)
     ex = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ex)
