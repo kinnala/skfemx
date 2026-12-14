@@ -607,7 +607,48 @@ fn groups(mesh: &Mesh) -> (Vec<Group>, Vec<(usize, i64, String)>) {
         });
         out[g].cells.push(facet_vertices(mesh, f, side));
     }
+    // paths of 3D meshes: physical curves of line cells, in the direction of
+    // oriented paths (read back unoriented)
+    if !mesh.tags.paths.is_empty() {
+        let edges = &mesh.topo().edges;
+        let mut path_tag: BTreeMap<&str, i64> = BTreeMap::new();
+        for k in mesh.tags.paths.keys() {
+            tag += 1;
+            path_tag.insert(k, tag);
+            names.push((1, tag, k.clone()));
+        }
+        let mut esig: BTreeMap<usize, (Vec<i64>, bool)> = BTreeMap::new();
+        for (k, v) in &mesh.tags.paths {
+            let ori = mesh.tags.path_orientations.get(k);
+            for (i, &e) in v.iter().enumerate() {
+                let s = esig.entry(e).or_insert((vec![], ori.is_some_and(|o| o[i] == 1)));
+                s.0.push(path_tag[k.as_str()]);
+            }
+        }
+        let mut by_esig: HashMap<Vec<i64>, usize> = HashMap::new();
+        let mut eentity = 0;
+        for (e, (s, rev)) in esig {
+            let g = *by_esig.entry(s.clone()).or_insert_with(|| {
+                eentity += 1;
+                out.push(Group { dim: 1, tag: eentity, phys: s.clone(), cells: vec![], elems: vec![] });
+                out.len() - 1
+            });
+            let [a, b] = edges[e];
+            out[g].cells.push(if rev { vec![b, a] } else { vec![a, b] });
+        }
+    }
     (out, names)
+}
+
+/// The kind of the cells of a group of dimension `d`.
+fn group_kind(mesh: &Mesh, d: usize) -> Kind {
+    if d == mesh.tdim() {
+        Kind::of_cell(mesh.cell)
+    } else if d + 1 == mesh.tdim() {
+        facet_kind(mesh.cell)
+    } else {
+        Kind::Line
+    }
 }
 
 fn facet_kind(c: CellType) -> Kind {
@@ -643,7 +684,6 @@ pub fn write(mesh: &Mesh, point_data: &[Field], cell_data: &[Field], version41: 
         o.text("$EndPhysicalNames\n");
     }
     let main_kind = Kind::of_cell(mesh.cell);
-    let fkind = facet_kind(mesh.cell);
     let x = |v: usize, d: usize| pts[v][d];
     // quadratic cells: triangle6, quad9, tetra10, hexahedron27
     let main_type = match (mesh.quadratic.is_some(), main_kind) {
@@ -745,7 +785,7 @@ pub fn write(mesh: &Mesh, point_data: &[Field], cell_data: &[Field], version41: 
         o.nl();
         let mut id = 0u64;
         for g in &groups {
-            let k = if g.dim == dim { main_kind } else { fkind };
+            let k = group_kind(mesh, g.dim);
             o.int(g.dim as i64);
             o.sp();
             o.int(g.tag);
@@ -785,7 +825,7 @@ pub fn write(mesh: &Mesh, point_data: &[Field], cell_data: &[Field], version41: 
         let mut lines: Vec<(Kind, i64, i64, &Vec<usize>, usize)> = vec![];
         let mut id = 0;
         for g in &groups {
-            let k = if g.dim == dim { main_kind } else { fkind };
+            let k = group_kind(mesh, g.dim);
             for c in &g.cells {
                 id += 1;
                 if g.phys.is_empty() {

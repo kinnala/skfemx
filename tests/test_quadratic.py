@@ -253,3 +253,28 @@ def test_viewer_samples_curved_cells():
     r = np.linalg.norm(v.points, axis=1)
     # 8 boundary edges with 2^3 + 1 points each
     assert r.max() <= 1.0 + 1e-12 and np.sum(r > 0.999) >= 8 * 8
+
+
+@pytest.mark.parametrize("M", [F.MeshTri2, F.MeshQuad2, F.MeshTet2, F.MeshHex2])
+def test_quadratic_init_tensor(M):
+    # the linear class's tensor mesh with straight sides, like from_mesh
+    lin = M._linear_type()
+    xs = [np.linspace(0, 1, 3), np.linspace(0, 2, 4), np.linspace(-1, 0, 2)][: lin._dim]
+    m = M.init_tensor(*xs)
+    ref = M.from_mesh(lin.init_tensor(*xs))
+    assert type(m) is M and not m.is_materialized
+    assert np.array_equal(m.doflocs, ref.doflocs) and np.array_equal(m.t, ref.t)
+    vol = np.prod([x[-1] - x[0] for x in xs])
+    E = {F.MeshTri2: F.ElementTriP2, F.MeshQuad2: F.ElementQuad2, F.MeshTet2: F.ElementTetP2,
+         F.MeshHex2: F.ElementHex2}[M]
+    assert np.isclose(F.Basis(m, E()).dx.sum(), vol)
+    # p of the vertices only: an immediate error that points to from_mesh
+    lm = lin.init_tensor(*xs)
+    with pytest.raises(ValueError, match="from_mesh"):
+        M(lm.p, lm.t)
+
+
+def test_quadratic_init_sqsymmetric():
+    m = F.MeshTri2.init_sqsymmetric()
+    assert type(m) is F.MeshTri2
+    assert np.array_equal(m.doflocs, F.MeshTri2.from_mesh(F.MeshTri.init_sqsymmetric()).doflocs)

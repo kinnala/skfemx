@@ -30,6 +30,33 @@ pub type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
 pub const NONE: usize = usize::MAX;
 
+/// scikit-fem's error for paths on meshes of lines, triangles and
+/// quadrilaterals (`Mesh._check_paths_supported`).
+pub const PATHS_3D_ONLY: &str = "Paths are supported only for meshes with three-dimensional elements; \
+                                 use boundaries for the edges of a two-dimensional mesh.";
+
+/// Sort and deduplicate tag indices with an optional 0/1 orientation each
+/// (the first one of a duplicate index is kept).
+fn sorted_with_orientation(name: &str, v: Vec<usize>, ori: Option<&Vec<u8>>) -> Result<(Vec<usize>, Option<Vec<u8>>), String> {
+    match ori {
+        Some(o) => {
+            if o.len() != v.len() {
+                return Err(format!("orientation of '{name}' has the wrong length"));
+            }
+            let mut pairs: Vec<(usize, u8)> = v.into_iter().zip(o.iter().copied()).collect();
+            pairs.sort_by_key(|x| x.0);
+            pairs.dedup_by_key(|x| x.0);
+            Ok((pairs.iter().map(|x| x.0).collect(), Some(pairs.iter().map(|x| x.1.min(1)).collect())))
+        }
+        None => {
+            let mut v = v;
+            v.sort_unstable();
+            v.dedup();
+            Ok((v, None))
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Topology {
     /// facets as sorted vertex lists (nvf per facet)
@@ -49,7 +76,7 @@ impl Topology {
     }
 }
 
-/// Named sets of facets and elements.
+/// Named sets of facets, elements and (3D) edges.
 #[derive(Debug, Clone, Default)]
 pub struct Tags {
     /// facet indices, sorted and unique
@@ -59,6 +86,187 @@ pub struct Tags {
     /// optional side of each facet of a boundary (0/1: the element
     /// `f2t[f][ori]` is on the inside), aligned with `boundaries[name]`
     pub orientations: BTreeMap<String, Vec<u8>>,
+    /// paths: edge indices of 3D meshes, sorted and unique
+    pub paths: BTreeMap<String, Vec<usize>>,
+    /// optional direction of each edge of a path, aligned with
+    /// `paths[name]`: 0 if the path runs from `edges[e][0]` to `edges[e][1]`
+    /// (lower to higher vertex index), 1 if reversed (scikit-fem's
+    /// `OrientedBoundary` of `edges_satisfying(..., tangent=...)`)
+    pub path_orientations: BTreeMap<String, Vec<u8>>,
+}
+
+impl Tags {
+    pub fn is_empty(&self) -> bool {
+        self.boundaries.is_empty() && self.subdomains.is_empty() && self.paths.is_empty()
+    }
+}
+
+/// How the cells of a refined mesh descend from the cells of the mesh they
+/// were refined from. Every vertex of a child cell is a node of the P2/Q2
+/// element of its parent cell (a vertex, or the midpoint of an edge, facet or
+/// cell): this holds for uniform refinement and for the refinements that
+/// split edges of the parent at their midpoints (bisection, red-green).
+#[derive(Debug, Clone, Default)]
+pub struct Lineage {
+    /// parent cell of each child cell
+    pub cell: Vec<usize>,
+    /// `nodes[c * nvc + i]`: the local P2/Q2 node of the parent cell at
+    /// vertex `i` of child cell `c`
+    pub nodes: Vec<u8>,
+}
+
+/// Child to parent maps of a refinement (see [`Lineage::maps`]); `NONE` for
+/// entities that lie inside a parent entity of higher dimension (e.g. a
+/// facet inside a parent cell). Empty when not requested.
+#[derive(Debug, Clone, Default)]
+pub struct ParentMaps {
+    /// parent vertex of each child vertex (`NONE` for new vertices)
+    pub vertex: Vec<usize>,
+    /// parent edge of each child edge (3D)
+    pub edge: Vec<usize>,
+    /// parent facet of each child facet
+    pub facet: Vec<usize>,
+    /// parent cell of each child cell
+    pub cell: Vec<usize>,
+}
+
+impl Lineage {
+    /// The child to parent maps of `child`, refined from `parent`; vertices,
+    /// edges and facets only as requested by `want = [vertex, edge, facet]`.
+    pub fn maps(&self, parent: &Mesh, child: &Mesh, want: [bool; 3]) -> ParentMaps {
+        let cell = parent.cell;
+        let el = ScalarElement::new(cell, 2).unwrap();
+        let nvc = cell.nverts();
+        let nc = child.nelems();
+        let mut out = ParentMaps { cell: self.cell.clone(), ..Default::default() };
+        // local vertices of each parent node
+        let node_verts: Vec<Vec<usize>> = el.dofs.iter().map(|&(kind, ent)| cell.entity_vertices(kind, ent)).collect();
+        // node n lies on (closure of) the parent entity with local vertices lv
+        let on = |n: usize, lv: &[usize]| node_verts[n].iter().all(|v| lv.contains(v));
+        let nodes = |c: usize| &self.nodes[c * nvc..(c + 1) * nvc];
+        if want[0] {
+            out.vertex = vec![NONE; child.nverts()];
+            for c in 0..nc {
+                let pv = parent.cell_vertices(self.cell[c]);
+                for (i, &n) in nodes(c).iter().enumerate() {
+                    if el.dofs[n as usize].0 == 0 {
+                        out.vertex[child.t[c * nvc + i]] = pv[el.dofs[n as usize].1];
+                    }
+                }
+            }
+        }
+        if want[1] && cell.nedges() > 0 {
+            let (ct, pt) = (child.topo(), parent.topo());
+            let nec = cell.nedges();
+            out.edge = vec![NONE; ct.edges.len()];
+            for c in 0..nc {
+                let (pe, nd) = (self.cell[c], nodes(c));
+                for (k, ev) in cell.edges().iter().enumerate() {
+                    let (a, b) = (nd[ev[0]] as usize, nd[ev[1]] as usize);
+                    if let Some(le) = cell.edges().iter().position(|pv| on(a, pv) && on(b, pv)) {
+                        out.edge[ct.t2e[c * nec + k]] = pt.t2e[pe * nec + le];
+                    }
+                }
+            }
+        }
+        if want[2] {
+            let (ct, pt) = (child.topo(), parent.topo());
+            let nfc = cell.nfacets();
+            out.facet = vec![NONE; ct.nfacets()];
+            for c in 0..nc {
+                let (pe, nd) = (self.cell[c], nodes(c));
+                for (k, fv) in cell.facets().iter().enumerate() {
+                    let lf = cell.facets().iter().position(|pf| fv.iter().all(|&i| on(nd[i] as usize, pf)));
+                    if let Some(lf) = lf {
+                        out.facet[ct.t2f[c * nfc + k]] = pt.t2f[pe * nfc + lf];
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The tags of `parent` on `child` through the child to parent maps of a
+/// refinement (`maps.cell`; `maps.facet` if `parent` has boundaries,
+/// `maps.edge` if it has paths): subdomains through the cells, boundaries
+/// through the facets keeping the inside of oriented boundaries, paths
+/// through the edges keeping their direction (a split edge gives both
+/// halves).
+pub fn transfer_tags(parent: &Mesh, child: &Mesh, maps: &ParentMaps) -> Tags {
+    let mut out = Tags::default();
+    for (k, v) in &parent.tags.subdomains {
+        let mut mark = vec![false; parent.nelems()];
+        for &e in v {
+            mark[e] = true;
+        }
+        out.subdomains.insert(k.clone(), (0..child.nelems()).filter(|&c| mark[maps.cell[c]]).collect());
+    }
+    if !parent.tags.boundaries.is_empty() {
+        let (pt, ct) = (parent.topo(), child.topo());
+        for (k, v) in &parent.tags.boundaries {
+            let ori = parent.tags.orientations.get(k);
+            // position in the boundary of each parent facet
+            let mut pos = vec![NONE; pt.nfacets()];
+            for (i, &f) in v.iter().enumerate() {
+                pos[f] = i;
+            }
+            let (mut facets, mut oris) = (vec![], vec![]);
+            for (cf, &pf) in maps.facet.iter().enumerate() {
+                if pf == NONE || pos[pf] == NONE {
+                    continue;
+                }
+                facets.push(cf);
+                if let Some(o) = ori {
+                    // the element of the inside, as a parent element
+                    let inside = pt.f2t[pf][o[pos[pf]] as usize];
+                    oris.push((maps.cell[ct.f2t[cf][0]] != inside) as u8);
+                }
+            }
+            out.boundaries.insert(k.clone(), facets);
+            if ori.is_some() {
+                out.orientations.insert(k.clone(), oris);
+            }
+        }
+    }
+    if !parent.tags.paths.is_empty() {
+        let (pt, ct) = (parent.topo(), child.topo());
+        for (k, v) in &parent.tags.paths {
+            let ori = parent.tags.path_orientations.get(k);
+            let mut pos = vec![NONE; pt.edges.len()];
+            for (i, &e) in v.iter().enumerate() {
+                pos[e] = i;
+            }
+            let (mut edges, mut oris) = (vec![], vec![]);
+            for (ce, &pe) in maps.edge.iter().enumerate() {
+                if pe == NONE || pos[pe] == NONE {
+                    continue;
+                }
+                edges.push(ce);
+                if let Some(o) = ori {
+                    // the direction of the parent edge, from s to e
+                    let [a, b] = pt.edges[pe];
+                    let (s, e) = if o[pos[pe]] == 0 { (a, b) } else { (b, a) };
+                    let [c0, c1] = ct.edges[ce];
+                    let reversed = if c0 == s || c1 == e {
+                        false
+                    } else if c1 == s || c0 == e {
+                        true
+                    } else {
+                        // an inner piece of the parent edge: by geometry
+                        let (xs, xe, x0, x1) = (parent.vertex(s), parent.vertex(e), child.vertex(c0), child.vertex(c1));
+                        (0..3).map(|d| (x1[d] - x0[d]) * (xe[d] - xs[d])).sum::<f64>() < 0.0
+                    };
+                    oris.push(reversed as u8);
+                }
+            }
+            out.paths.insert(k.clone(), edges);
+            if ori.is_some() {
+                out.path_orientations.insert(k.clone(), oris);
+            }
+        }
+    }
+    out
 }
 
 /// Orientation of the edges and facets of every element relative to their
@@ -521,7 +729,93 @@ impl Mesh {
             v.dedup();
             m.tags.subdomains.insert(k, v);
         }
+        if !tags.paths.is_empty() {
+            if self.tdim() != 3 {
+                return Err(PATHS_3D_ONLY.into());
+            }
+            let ned = self.topo().edges.len();
+            for (k, v) in tags.paths {
+                if v.iter().any(|&e| e >= ned) {
+                    return Err(format!("path '{k}': edge index out of range"));
+                }
+                let (v, o) = sorted_with_orientation(&k, v, tags.path_orientations.get(&k))?;
+                m.tags.paths.insert(k.clone(), v);
+                match o {
+                    Some(o) => m.tags.path_orientations.insert(k, o),
+                    None => m.tags.path_orientations.remove(&k),
+                };
+            }
+        }
         Ok(m)
+    }
+
+    /// Copy of the mesh with other coordinates: the vertices of linear
+    /// meshes, all P2/Q2 nodes of quadratic ones (`coords[n * gdim + d]`,
+    /// numbered as `geometry().coords`). Topology, orientations and tags are
+    /// shared with `self`.
+    pub fn with_coordinates(&self, coords: Vec<f64>) -> Result<Mesh, String> {
+        let g = self.geometry();
+        if coords.len() != g.coords.len() {
+            return Err(format!(
+                "expected {} coordinates for {} nodes, got {}",
+                g.coords.len(),
+                g.coords.len() / self.gdim,
+                coords.len()
+            ));
+        }
+        let mut m = self.clone();
+        match &self.quadratic {
+            None => m.p = coords,
+            Some(q) => {
+                let nv = self.p.len();
+                m.p.copy_from_slice(&coords[..nv]);
+                m.quadratic = Some(Arc::new(QuadraticGeometry { doflocs: coords, nodes: q.nodes.clone(), nn: q.nn }));
+            }
+        }
+        Ok(m)
+    }
+
+    /// Midpoints of the edges (3D), `out[e * gdim + d]`.
+    pub fn edge_midpoints(&self) -> Vec<f64> {
+        let g = self.gdim;
+        let edges = &self.topo().edges;
+        let mut out = vec![0.0; edges.len() * g];
+        for (e, &[a, b]) in edges.iter().enumerate() {
+            for d in 0..g {
+                out[e * g + d] = 0.5 * (self.p[a * g + d] + self.p[b * g + d]);
+            }
+        }
+        out
+    }
+
+    /// Edges (3D) of the boundary facets, sorted.
+    pub fn boundary_edges(&self) -> Vec<usize> {
+        let topo = self.topo();
+        let nec = self.cell.nedges();
+        let mut mark = vec![false; topo.edges.len()];
+        for f in 0..topo.nfacets() {
+            if topo.f2t[f][1] != NONE {
+                continue;
+            }
+            let (e, lf) = (topo.f2t[f][0], topo.f2t_local[f][0]);
+            let fv = self.cell.facets()[lf];
+            for (le, ev) in self.cell.edges().iter().enumerate() {
+                if fv.contains(&ev[0]) && fv.contains(&ev[1]) {
+                    mark[topo.t2e[e * nec + le]] = true;
+                }
+            }
+        }
+        (0..mark.len()).filter(|&e| mark[e]).collect()
+    }
+
+    /// Map from the (sorted) vertex pair of each edge (3D) to its index.
+    pub fn edge_map(&self) -> FastMap<[usize; 2], usize> {
+        let edges = &self.topo().edges;
+        let mut m = FastMap::with_capacity_and_hasher(edges.len(), Default::default());
+        for (i, &e) in edges.iter().enumerate() {
+            m.insert(e, i);
+        }
+        m
     }
 
     pub fn element_midpoints(&self) -> Vec<f64> {
@@ -603,13 +897,16 @@ impl Mesh {
 
     /// Uniform refinement; with `curved`, the nodes of a refined quadratic
     /// mesh are placed by evaluating its quadratic map, so that curved
-    /// boundaries stay curved.
+    /// boundaries stay curved. Tags are carried over with [`transfer_tags`].
     pub fn refined_with(&self, curved: bool) -> Mesh {
         if self.quadratic.is_none() {
-            return self.refine_linear(None);
+            let (mut out, lineage) = self.refine_linear(!self.tags.is_empty());
+            self.transfer_tags_to(&mut out, &lineage);
+            return out;
         }
-        let mut children = vec![];
-        let out = self.linear().refine_linear(if curved { Some(&mut children) } else { None });
+        let lin = self.linear();
+        let (mut out, lineage) = lin.refine_linear(curved || !self.tags.is_empty());
+        lin.transfer_tags_to(&mut out, &lineage);
         if !curved {
             return out.to_quadratic();
         }
@@ -617,22 +914,21 @@ impl Mesh {
         let el = ScalarElement::new(self.cell, 2).unwrap();
         let q = out.to_quadratic();
         let geo = q.quadratic.as_ref().unwrap();
-        let nchild = out.nelems() / self.nelems();
         let g = self.gdim;
         let nvc = self.nvc();
         let mut doflocs = geo.doflocs.clone();
         let (mut vals, mut grads) = (vec![0.0; nvc], vec![[0.0; 3]; nvc]);
         for ce in 0..out.nelems() {
-            let verts: &[[f64; 3]] = &children[ce % nchild][ce / nchild];
+            let verts = &lineage.nodes[ce * nvc..(ce + 1) * nvc];
             for (j, xi) in el.nodes.iter().enumerate() {
                 self.cell.geom_basis(xi, &mut vals, &mut grads);
                 let mut y = [0.0; 3];
-                for (i, v) in verts.iter().enumerate() {
+                for (i, &v) in verts.iter().enumerate() {
                     for d in 0..3 {
-                        y[d] += vals[i] * v[d];
+                        y[d] += vals[i] * el.nodes[v as usize][d];
                     }
                 }
-                let x = self.map_point(ce / nchild, &y);
+                let x = self.map_point(lineage.cell[ce], &y);
                 let n = geo.nodes[ce * geo.nn + j];
                 doflocs[n * g..(n + 1) * g].copy_from_slice(&x[..g]);
             }
@@ -640,10 +936,22 @@ impl Mesh {
         out.with_quadratic(doflocs).unwrap()
     }
 
-    /// Refinement of the vertices and elements; `children[k][e]`, if given,
-    /// receives the reference coordinates (in element `e`) of the vertices of
-    /// its `k`-th child.
-    fn refine_linear(&self, mut children_out: Option<&mut Vec<Vec<Vec<[f64; 3]>>>>) -> Mesh {
+    /// Set the tags of `child`, refined from `self` as described by
+    /// `lineage`, from the tags of `self`.
+    pub fn transfer_tags_to(&self, child: &mut Mesh, lineage: &Lineage) {
+        if self.tags.is_empty() {
+            return;
+        }
+        let want = [false, !self.tags.paths.is_empty(), !self.tags.boundaries.is_empty()];
+        let maps = lineage.maps(self, child, want);
+        child.tags = transfer_tags(self, child, &maps);
+    }
+
+    /// Refinement of the vertices and elements (linear meshes, without tags):
+    /// the refined mesh and, if `record`, how its cells descend from those of
+    /// `self` (empty otherwise). The children of element `e` are
+    /// `e * nchild .. (e + 1) * nchild`.
+    pub fn refine_linear(&self, record: bool) -> (Mesh, Lineage) {
         let cell = self.cell;
         let el = ScalarElement::new(cell, 2).unwrap();
         let elem = Element::parse(Mesh::quadratic_spec(cell)).unwrap();
@@ -663,7 +971,7 @@ impl Mesh {
             ],
             CellType::Tet => {
                 // corner tetrahedra; the inner octahedron is split per element
-                // along its shortest diagonal (see `tet_octahedra` below)
+                // along its shortest diagonal (see `octa` below)
                 let (m01, m12, m02, m03, m13, m23) =
                     (mid(0, 1), mid(1, 2), mid(0, 2), mid(0, 3), mid(1, 3), mid(2, 3));
                 vec![
@@ -719,10 +1027,10 @@ impl Mesh {
         };
         let nb = elem.nbfun();
         let nchild = templates.len() + octa.first().map_or(0, |o| o.2.len());
-        if let Some(c) = children_out.as_deref_mut() {
-            *c = vec![vec![vec![]; self.nelems()]; nchild];
-        }
-        let mut t = Vec::with_capacity(self.nelems() * nchild * self.nvc());
+        let nvc = self.nvc();
+        let mut t = Vec::with_capacity(self.nelems() * nchild * nvc);
+        let nrec = if record { self.nelems() * nchild } else { 0 };
+        let mut lineage = Lineage { cell: Vec::with_capacity(nrec), nodes: Vec::with_capacity(nrec * nvc) };
         let dim = self.gdim;
         // the orientation of elements is kept positive only in flat meshes
         let orient = cell.is_simplex() && dim == cell.dim() && dim >= 2;
@@ -738,7 +1046,7 @@ impl Mesh {
                     .unwrap();
                 tmpls.extend(octa[best].2.iter());
             }
-            for (k, tmpl) in tmpls.into_iter().enumerate() {
+            for tmpl in tmpls {
                 let mut loc = tmpl.clone();
                 if orient {
                     // keep positive orientation
@@ -759,77 +1067,14 @@ impl Mesh {
                         loc.swap(1, 2);
                     }
                 }
-                if let Some(c) = children_out.as_deref_mut() {
-                    c[k][e] = loc.iter().map(|&i| el.nodes[i]).collect();
+                if record {
+                    lineage.cell.push(e);
+                    lineage.nodes.extend(loc.iter().map(|&i| i as u8));
                 }
                 t.extend(loc.iter().map(|&i| ed[i]));
             }
         }
-        let mut out = Mesh::new(cell, self.gdim, p, t).unwrap();
-        // subdomains: the children of element e are e * nchild .. (e + 1) * nchild
-        for (k, v) in &self.tags.subdomains {
-            let c: Vec<usize> = v.iter().flat_map(|&e| e * nchild..(e + 1) * nchild).collect();
-            out.tags.subdomains.insert(k.clone(), c);
-        }
-        if !self.tags.boundaries.is_empty() {
-            // child facets of each local facet, as local P2/Q2 node indices,
-            // collected from the faces of the child templates
-            let on_facet = |n: usize, lf: usize| {
-                let fv = cell.facets()[lf];
-                let (kind, ent) = el.dofs[n];
-                match kind {
-                    0 => fv.contains(&ent),
-                    1 => cell.edges()[ent].iter().all(|v| fv.contains(v)),
-                    2 => ent == lf,
-                    _ => false,
-                }
-            };
-            let mut all: Vec<&Vec<usize>> = templates.iter().collect();
-            if let Some(o) = octa.first() {
-                all.extend(o.2.iter());
-            }
-            let mut fchildren: Vec<Vec<Vec<usize>>> = vec![vec![]; cell.nfacets()];
-            for (lf, fc) in fchildren.iter_mut().enumerate() {
-                for tmpl in &all {
-                    for cf in cell.facets() {
-                        let mut nodes: Vec<usize> = cf.iter().map(|&i| tmpl[i]).collect();
-                        if nodes.iter().all(|&n| on_facet(n, lf)) {
-                            nodes.sort_unstable();
-                            if !fc.contains(&nodes) {
-                                fc.push(nodes);
-                            }
-                        }
-                    }
-                }
-                debug_assert_eq!(fc.len(), 1 << (cell.dim() - 1));
-            }
-            let topo = self.topo();
-            for (k, v) in &self.tags.boundaries {
-                let ori = self.tags.orientations.get(k);
-                let mut pairs: Vec<(usize, u8)> = vec![];
-                for (i, &f) in v.iter().enumerate() {
-                    let (e, lf) = (topo.f2t[f][0], topo.f2t_local[f][0]);
-                    let ed = &dofs.element_dofs[e * nb..(e + 1) * nb];
-                    let inside = ori.map(|o| topo.f2t[f][o[i] as usize]);
-                    for nodes in &fchildren[lf] {
-                        let verts: Vec<usize> = nodes.iter().map(|&n| ed[n]).collect();
-                        let cf = out.find_facet(&verts).expect("child facet");
-                        let o = match inside {
-                            Some(ie) => (out.topo().f2t[cf][0] / nchild != ie) as u8,
-                            None => 0,
-                        };
-                        pairs.push((cf, o));
-                    }
-                }
-                pairs.sort_unstable();
-                pairs.dedup_by_key(|x| x.0);
-                out.tags.boundaries.insert(k.clone(), pairs.iter().map(|x| x.0).collect());
-                if ori.is_some() {
-                    out.tags.orientations.insert(k.clone(), pairs.iter().map(|x| x.1).collect());
-                }
-            }
-        }
-        out
+        (Mesh::new(cell, self.gdim, p, t).unwrap(), lineage)
     }
 }
 
@@ -959,6 +1204,29 @@ impl Dofs {
         }
         out
     }
+
+    /// Global dofs (with the local dof index of each, for naming) of the
+    /// marked entities: `marked[kind][global entity]` for kinds vertex, edge
+    /// (3D), facet and cell; an empty vector marks nothing of that kind.
+    /// Each dof is listed once, in the order first met.
+    pub fn entity_dofs(&self, mesh: &Mesh, elem: &Element, marked: &[Vec<bool>; 4]) -> Vec<(usize, usize)> {
+        let mut seen = vec![false; self.n];
+        let mut out = vec![];
+        for e in 0..mesh.nelems() {
+            for (j, ld) in elem.local.iter().enumerate() {
+                let m = &marked[ld.kind];
+                if m.is_empty() || !m[mesh.entity(e, ld.kind, ld.ent)] {
+                    continue;
+                }
+                let g = self.element_dofs[e * self.nbfun + j];
+                if !seen[g] {
+                    seen[g] = true;
+                    out.push((g, j));
+                }
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -998,6 +1266,49 @@ mod topology_tests {
             assert_eq!(a.f2t_local, b.f2t_local);
             assert_eq!(a.edges, b.edges);
             assert_eq!(a.t2e, b.t2e);
+        }
+    }
+
+    /// The child to parent maps of uniform refinement: every child entity on
+    /// a parent entity of the same dimension maps to it, the others to NONE,
+    /// and a split entity has 2^dim children.
+    #[test]
+    fn refinement_parent_maps() {
+        for cell in [CellType::Line, CellType::Tri, CellType::Quad, CellType::Tet, CellType::Hex] {
+            let m = base(cell).refined();
+            let (r, lineage) = m.refine_linear(true);
+            let maps = lineage.maps(&m, &r, [true, true, true]);
+            assert_eq!(maps.cell.len(), r.nelems());
+            // vertices keep their numbers
+            for v in 0..r.nverts() {
+                assert_eq!(maps.vertex[v], if v < m.nverts() { v } else { NONE }, "{cell:?}");
+            }
+            let (pt, ct) = (m.topo(), r.topo());
+            let fd = cell.dim() - 1;
+            let mut nchild = vec![0; pt.nfacets()];
+            for (cf, &pf) in maps.facet.iter().enumerate() {
+                if pf == NONE {
+                    assert!(ct.f2t[cf][1] != NONE, "{cell:?}: a boundary facet inside a cell");
+                    continue;
+                }
+                nchild[pf] += 1;
+                assert_eq!(ct.f2t[cf][1] == NONE, pt.f2t[pf][1] == NONE);
+                // the elements of the child facet are children of the parent facet's
+                assert!(pt.f2t[pf].contains(&maps.cell[ct.f2t[cf][0]]));
+            }
+            assert!(nchild.iter().all(|&n| n == 1 << fd), "{cell:?}");
+            if cell.nedges() > 0 {
+                let mut nchild = vec![0; pt.edges.len()];
+                for (ce, &pe) in maps.edge.iter().enumerate() {
+                    if pe != NONE {
+                        nchild[pe] += 1;
+                        // one end is an end of the parent edge
+                        let [a, b] = pt.edges[pe];
+                        assert!(ct.edges[ce].contains(&a) || ct.edges[ce].contains(&b));
+                    }
+                }
+                assert!(nchild.iter().all(|&n| n == 2), "{cell:?}");
+            }
         }
     }
 

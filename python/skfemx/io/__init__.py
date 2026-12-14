@@ -61,8 +61,9 @@ def load(source, read_data=False, force_meshio_type=None, file_format=None, igno
         dict ``{'point_data': {name: array}, 'cell_data': {name: array}}``
         with one row per vertex of ``m.p`` and per element of ``m.t``
         (shape ``(n,)`` or ``(n, ncomp)``). The fields that encode tags
-        (``gmsh:physical``, ``CellEntityIds``, ``skfem:s:``/``skfem:b:``)
-        become ``m.boundaries``/``m.subdomains`` and are not included. By
+        (``gmsh:physical``, ``CellEntityIds``, ``skfem:s:``/``skfem:b:``/
+        ``skfem:p:``) become ``m.boundaries``/``m.subdomains``/``m.paths``
+        and are not included. By
         default the data is skipped while parsing and ``Mesh.data`` is
         ``None``.
     force_meshio_type
@@ -106,11 +107,14 @@ def _strip(m, no_ori, no_interior):
     for k, v in b.items():
         keep = np.isin(v, bf) if bf is not None else np.ones(len(v), bool)
         new[k] = _Oriented(v[keep], oris[k][keep]) if k in oris else v[keep]
-    base = type(m)(m.p, m.t)
+    # quadratic meshes: all nodes of each element (vertices keep their numbers)
+    base = type(m)(m.doflocs, m._core.geometry_nodes()) if m._quadratic else type(m)(m.p, m.t)
     base.data = m.data
     base = base.with_boundaries(new)
     if m.subdomains:
         base = base.with_subdomains(m.subdomains)
+    if m.dim() == 3 and m.paths:
+        base = base.with_paths(m.paths)
     return base
 
 
@@ -119,8 +123,8 @@ def save(mesh, filename, point_data=None, cell_data=None, file_format=None, bina
     """Write a mesh and fields; the format follows the file extension.
 
     * ``.msh``: MSH 4.1 ASCII (``.msh2`` or ``file_format='gmsh22'``: MSH 2.2);
-      ``binary=True`` for binary. Subdomains and boundaries become physical
-      groups.
+      ``binary=True`` for binary. Subdomains, boundaries and paths become
+      physical groups.
     * ``.vtu``: base64-encoded binary (``ascii=True`` for text,
       ``compress=True`` or ``compression='zlib'`` for zlib).
     * ``.vtk``: legacy ASCII (``binary=True`` for binary).
