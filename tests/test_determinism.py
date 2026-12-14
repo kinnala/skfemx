@@ -99,6 +99,10 @@ out["interior facets jump elemental"] = h(jmp.elemental(ib[0], u1=ib[0].interpol
 mp = mt.with_paths({"diag": lambda x: np.isclose(x[0], x[1])})
 eb = fx.EdgeBasis(mp, fx.ElementTetP2(), edges="diag")
 out["edge basis matrix"] = mat(fx.BilinearForm(lambda u, v, w: dot(grad(u), w.t) * dot(grad(v), w.t) + u * v).assemble(eb).evaluate())
+# adaptive refinement with tags carried over
+ma = fx.MeshTet.init_tensor(xg, xg, xg).with_defaults().with_paths({"diag": lambda x: np.isclose(x[0], x[1])})
+ra = ma.refined(np.arange(0, ma.nelements, 5)).refined(np.arange(0, 400))
+out["adaptive tet"] = h(ra.p, ra.t, *ra.boundaries.values(), *ra.paths.values())
 print("RESULT " + json.dumps(out))
 '''
 

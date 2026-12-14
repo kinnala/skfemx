@@ -1,5 +1,6 @@
 //! skfemx core: PyO3 bindings.
 
+pub mod adaptive;
 pub mod assemble;
 pub mod direct;
 pub mod element;
@@ -113,29 +114,22 @@ impl PyMesh {
     #[pyo3(signature = (n, curved=false, skip_boundaries=false, skip_subdomains=false, skip_paths=false))]
     fn refined(&self, py: Python<'_>, n: usize, curved: bool, skip_boundaries: bool, skip_subdomains: bool, skip_paths: bool) -> PyMesh {
         let inner = py.detach(|| {
-            let mut m = Arc::clone(&self.inner);
-            if skip_boundaries || skip_subdomains || skip_paths {
-                let mut stripped = (*m).clone();
-                let t = &mut stripped.tags;
-                if skip_boundaries {
-                    t.boundaries.clear();
-                    t.orientations.clear();
-                }
-                if skip_subdomains {
-                    t.subdomains.clear();
-                }
-                if skip_paths {
-                    t.paths.clear();
-                    t.path_orientations.clear();
-                }
-                m = Arc::new(stripped);
-            }
+            let mut m = stripped(&self.inner, [skip_boundaries, skip_subdomains, skip_paths]);
             for _ in 0..n {
                 m = Arc::new(m.refined_with(curved));
             }
             m
         });
         PyMesh { inner }
+    }
+
+    /// Adaptive refinement of the marked elements (line, triangle and
+    /// tetrahedral meshes), as scikit-fem's; tags are carried over.
+    #[pyo3(signature = (marked, curved=false, skip_boundaries=false, skip_subdomains=false, skip_paths=false))]
+    fn refined_adaptive(&self, py: Python<'_>, marked: Vec<usize>, curved: bool, skip_boundaries: bool, skip_subdomains: bool, skip_paths: bool) -> PyResult<PyMesh> {
+        let m = stripped(&self.inner, [skip_boundaries, skip_subdomains, skip_paths]);
+        let out = py.detach(move || m.refined_adaptive(&marked, curved)).map_err(err)?;
+        Ok(PyMesh { inner: Arc::new(out) })
     }
 
     /// The quadratic mesh with straight sides (scikit-fem's `from_mesh`).
@@ -339,6 +333,27 @@ impl PyMesh {
         let m = self.inner.facet_midpoints();
         to2d_t(py, self.inner.topo().nfacets(), self.inner.gdim, &m)
     }
+}
+
+/// The mesh without the kinds of tags skipped (boundaries, subdomains, paths).
+fn stripped(m: &Arc<Mesh>, skip: [bool; 3]) -> Arc<Mesh> {
+    if !skip.iter().any(|&s| s) {
+        return Arc::clone(m);
+    }
+    let mut out = (**m).clone();
+    let t = &mut out.tags;
+    if skip[0] {
+        t.boundaries.clear();
+        t.orientations.clear();
+    }
+    if skip[1] {
+        t.subdomains.clear();
+    }
+    if skip[2] {
+        t.paths.clear();
+        t.path_orientations.clear();
+    }
+    Arc::new(out)
 }
 
 #[pyclass(name = "Basis", module = "skfemx._core", frozen)]

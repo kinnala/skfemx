@@ -102,17 +102,28 @@ impl Tags {
 }
 
 /// How the cells of a refined mesh descend from the cells of the mesh they
-/// were refined from. Every vertex of a child cell is a node of the P2/Q2
-/// element of its parent cell (a vertex, or the midpoint of an edge, facet or
-/// cell): this holds for uniform refinement and for the refinements that
-/// split edges of the parent at their midpoints (bisection, red-green).
+/// were refined from: the parent cell of each child cell and, for each
+/// vertex of a child, its *support*, the smallest entity of the parent cell
+/// containing it, as a bitmask of the parent's local vertices (one bit: a
+/// vertex of the parent; two: a point on one of its edges; ...). This
+/// describes uniform refinement as well as adaptive refinement, recursive
+/// bisection included (the support of a midpoint is the union of the
+/// supports of the ends of its edge).
 #[derive(Debug, Clone, Default)]
 pub struct Lineage {
     /// parent cell of each child cell
     pub cell: Vec<usize>,
-    /// `nodes[c * nvc + i]`: the local P2/Q2 node of the parent cell at
-    /// vertex `i` of child cell `c`
-    pub nodes: Vec<u8>,
+    /// `support[c * nvc + i]`: the support of vertex `i` of child cell `c`
+    pub support: Vec<u8>,
+    /// if recorded (curved refinement): the reference coordinates in the
+    /// parent cell of vertex `i` of child cell `c`, `xi[c * nvc + i]`
+    pub xi: Vec<[f64; 3]>,
+}
+
+/// The bitmask of a set of local vertices.
+#[inline]
+pub fn vertex_mask(verts: &[usize]) -> u8 {
+    verts.iter().fold(0u8, |m, &v| m | (1 << v))
 }
 
 /// Child to parent maps of a refinement (see [`Lineage::maps`]); `NONE` for
@@ -135,22 +146,20 @@ impl Lineage {
     /// edges and facets only as requested by `want = [vertex, edge, facet]`.
     pub fn maps(&self, parent: &Mesh, child: &Mesh, want: [bool; 3]) -> ParentMaps {
         let cell = parent.cell;
-        let el = ScalarElement::new(cell, 2).unwrap();
         let nvc = cell.nverts();
         let nc = child.nelems();
         let mut out = ParentMaps { cell: self.cell.clone(), ..Default::default() };
-        // local vertices of each parent node
-        let node_verts: Vec<Vec<usize>> = el.dofs.iter().map(|&(kind, ent)| cell.entity_vertices(kind, ent)).collect();
-        // node n lies on (closure of) the parent entity with local vertices lv
-        let on = |n: usize, lv: &[usize]| node_verts[n].iter().all(|v| lv.contains(v));
-        let nodes = |c: usize| &self.nodes[c * nvc..(c + 1) * nvc];
+        let sup = |c: usize| &self.support[c * nvc..(c + 1) * nvc];
+        // a set of child vertices lies on (the closure of) the parent entity
+        // with local vertex mask `m` if the union of their supports is in it
+        let within = |s: u8, m: u8| s & !m == 0;
         if want[0] {
             out.vertex = vec![NONE; child.nverts()];
             for c in 0..nc {
                 let pv = parent.cell_vertices(self.cell[c]);
-                for (i, &n) in nodes(c).iter().enumerate() {
-                    if el.dofs[n as usize].0 == 0 {
-                        out.vertex[child.t[c * nvc + i]] = pv[el.dofs[n as usize].1];
+                for (i, &s) in sup(c).iter().enumerate() {
+                    if s.count_ones() == 1 {
+                        out.vertex[child.t[c * nvc + i]] = pv[s.trailing_zeros() as usize];
                     }
                 }
             }
@@ -158,12 +167,13 @@ impl Lineage {
         if want[1] && cell.nedges() > 0 {
             let (ct, pt) = (child.topo(), parent.topo());
             let nec = cell.nedges();
+            let emask: Vec<u8> = cell.edges().iter().map(|e| vertex_mask(e)).collect();
             out.edge = vec![NONE; ct.edges.len()];
             for c in 0..nc {
-                let (pe, nd) = (self.cell[c], nodes(c));
+                let (pe, sp) = (self.cell[c], sup(c));
                 for (k, ev) in cell.edges().iter().enumerate() {
-                    let (a, b) = (nd[ev[0]] as usize, nd[ev[1]] as usize);
-                    if let Some(le) = cell.edges().iter().position(|pv| on(a, pv) && on(b, pv)) {
+                    let s = sp[ev[0]] | sp[ev[1]];
+                    if let Some(le) = emask.iter().position(|&m| within(s, m)) {
                         out.edge[ct.t2e[c * nec + k]] = pt.t2e[pe * nec + le];
                     }
                 }
@@ -172,12 +182,13 @@ impl Lineage {
         if want[2] {
             let (ct, pt) = (child.topo(), parent.topo());
             let nfc = cell.nfacets();
+            let fmask: Vec<u8> = cell.facets().iter().map(|f| vertex_mask(f)).collect();
             out.facet = vec![NONE; ct.nfacets()];
             for c in 0..nc {
-                let (pe, nd) = (self.cell[c], nodes(c));
+                let (pe, sp) = (self.cell[c], sup(c));
                 for (k, fv) in cell.facets().iter().enumerate() {
-                    let lf = cell.facets().iter().position(|pf| fv.iter().all(|&i| on(nd[i] as usize, pf)));
-                    if let Some(lf) = lf {
+                    let s = fv.iter().fold(0u8, |m, &i| m | sp[i]);
+                    if let Some(lf) = fmask.iter().position(|&m| within(s, m)) {
                         out.facet[ct.t2f[c * nfc + k]] = pt.t2f[pe * nfc + lf];
                     }
                 }
@@ -928,6 +939,33 @@ impl Mesh {
         if !curved {
             return out.to_quadratic();
         }
+        self.curved_children(&out, &lineage)
+    }
+
+    /// Adaptive refinement of the marked elements of line, triangle and
+    /// tetrahedral meshes, as scikit-fem's (see `crate::adaptive`), with the
+    /// tags carried over. Quadratic meshes are refined through their linear
+    /// mesh: the new nodes lie on straight edges, or, with `curved`, are
+    /// placed by the quadratic map.
+    pub fn refined_adaptive(&self, marked: &[usize], curved: bool) -> Result<Mesh, String> {
+        if self.quadratic.is_none() {
+            let (mut out, lineage) = crate::adaptive::refine(self, marked, false)?;
+            self.transfer_tags_to(&mut out, &lineage);
+            return Ok(out);
+        }
+        let lin = self.linear();
+        let (mut out, lineage) = crate::adaptive::refine(&lin, marked, curved)?;
+        lin.transfer_tags_to(&mut out, &lineage);
+        if !curved {
+            return Ok(out.to_quadratic());
+        }
+        Ok(self.curved_children(&out, &lineage))
+    }
+
+    /// The quadratic mesh of the refined linear mesh `out` (from `self`, a
+    /// quadratic mesh), its P2/Q2 nodes placed by the quadratic map of
+    /// `self` (`lineage.xi`: the reference coordinates of the children).
+    fn curved_children(&self, out: &Mesh, lineage: &Lineage) -> Mesh {
         // P2/Q2 nodes of every child, mapped through the parent's quadratic map
         let el = ScalarElement::new(self.cell, 2).unwrap();
         let q = out.to_quadratic();
@@ -937,13 +975,13 @@ impl Mesh {
         let mut doflocs = geo.doflocs.clone();
         let (mut vals, mut grads) = (vec![0.0; nvc], vec![[0.0; 3]; nvc]);
         for ce in 0..out.nelems() {
-            let verts = &lineage.nodes[ce * nvc..(ce + 1) * nvc];
+            let verts = &lineage.xi[ce * nvc..(ce + 1) * nvc];
             for (j, xi) in el.nodes.iter().enumerate() {
                 self.cell.geom_basis(xi, &mut vals, &mut grads);
                 let mut y = [0.0; 3];
-                for (i, &v) in verts.iter().enumerate() {
+                for (i, v) in verts.iter().enumerate() {
                     for d in 0..3 {
-                        y[d] += vals[i] * el.nodes[v as usize][d];
+                        y[d] += vals[i] * v[d];
                     }
                 }
                 let x = self.map_point(lineage.cell[ce], &y);
@@ -1048,7 +1086,9 @@ impl Mesh {
         let nvc = self.nvc();
         let mut t = Vec::with_capacity(self.nelems() * nchild * nvc);
         let nrec = if record { self.nelems() * nchild } else { 0 };
-        let mut lineage = Lineage { cell: Vec::with_capacity(nrec), nodes: Vec::with_capacity(nrec * nvc) };
+        let mut lineage = Lineage { cell: Vec::with_capacity(nrec), support: Vec::with_capacity(nrec * nvc), xi: Vec::with_capacity(nrec * nvc) };
+        // the support of every P2/Q2 node: the vertices of its entity
+        let node_mask: Vec<u8> = el.dofs.iter().map(|&(kind, ent)| vertex_mask(&cell.entity_vertices(kind, ent))).collect();
         let dim = self.gdim;
         // the orientation of elements is kept positive only in flat meshes
         let orient = cell.is_simplex() && dim == cell.dim() && dim >= 2;
@@ -1087,7 +1127,8 @@ impl Mesh {
                 }
                 if record {
                     lineage.cell.push(e);
-                    lineage.nodes.extend(loc.iter().map(|&i| i as u8));
+                    lineage.support.extend(loc.iter().map(|&i| node_mask[i]));
+                    lineage.xi.extend(loc.iter().map(|&i| el.nodes[i]));
                 }
                 t.extend(loc.iter().map(|&i| ed[i]));
             }

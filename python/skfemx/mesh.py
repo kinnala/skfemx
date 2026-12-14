@@ -33,7 +33,7 @@ class Mesh:
     data = None
 
     def __init__(self, p=None, t=None, _boundaries=None, _subdomains=None, *, _parent=None, _nref=0,
-                 _curved=False, _source=None, _gdim=None, sort_t=False, validate=None):
+                 _curved=False, _source=None, _gdim=None, _marked=None, sort_t=False, validate=None):
         # sort_t and validate: scikit-fem's options, accepted for
         # compatibility; skfemx never reorders the connectivity
         self._doflocs0 = None
@@ -77,6 +77,8 @@ class Mesh:
         self._source = _source
         self._parent = _parent
         self._nref = _nref
+        # adaptive refinement of the parent: the marked elements
+        self._marked = _marked
         self._curved = _curved
         # tag specifications of this level: name -> ("pred", f, boundaries_only)
         # or ("ix", array[, orientation]); index sets of the parent reach a
@@ -100,7 +102,10 @@ class Mesh:
         if self._rs is None:
             base = self._rs_base
             if base is None:
-                if self._parent is not None:
+                if self._parent is not None and self._marked is not None:
+                    base = self._parent._core.refined_adaptive([int(e) for e in self._marked], self._curved,
+                                                               *self._skip)
+                elif self._parent is not None:
                     base = self._parent._core.refined(self._nref, self._curved, *self._skip)
                 elif self._source is not None:
                     base = self._source()
@@ -209,27 +214,49 @@ class Mesh:
 
     def refined(self, times_or_ix=1, curved=False, skip_boundaries=False, skip_subdomains=False,
                 skip_paths=False):
-        """Uniformly refined mesh (lazy). Index-set tags (boundaries,
-        subdomains, paths) are refined with the mesh, keeping the inside of
-        oriented boundaries and the direction of oriented paths; predicates
-        are evaluated again on the refined mesh. ``skip_boundaries``,
-        ``skip_subdomains`` and ``skip_paths`` drop those tags instead, as in
-        scikit-fem.
+        """Refined mesh (lazy): ``times_or_ix`` uniform refinements, or, with
+        an array of element indices (or a boolean mask over the elements),
+        adaptive refinement of those elements (lines, triangles and
+        tetrahedra, with scikit-fem's algorithms and numbering). Index-set
+        tags (boundaries, subdomains, paths) are refined with the mesh,
+        keeping the inside of oriented boundaries and the direction of
+        oriented paths; predicates are evaluated again on the refined mesh.
+        ``skip_boundaries``, ``skip_subdomains`` and ``skip_paths`` drop
+        those tags instead, as in scikit-fem.
 
         Quadratic meshes are refined through their linear mesh, as in
         scikit-fem: the new nodes lie on straight edges. With ``curved=True``
         they are placed by the quadratic map instead, so that curved
         boundaries stay curved."""
-        if not isinstance(times_or_ix, (int, np.integer)) or isinstance(times_or_ix, (bool, np.bool_)):
-            raise NotImplementedError("adaptive refinement is not supported")
-        if times_or_ix == 0:
-            return self
         curved = bool(curved) and self._quadratic
         skip = (bool(skip_boundaries), bool(skip_subdomains), bool(skip_paths))
+        if not isinstance(times_or_ix, (int, np.integer)) or isinstance(times_or_ix, (bool, np.bool_)):
+            if self._kind not in ("line", "tri", "tet"):
+                raise NotImplementedError(f"adaptive refinement is not supported for {type(self).__name__}")
+            ix = np.asarray(times_or_ix)
+            if ix.dtype == bool:
+                ix = np.nonzero(ix)[0]
+            if ix.size and not np.issubdtype(ix.dtype, np.integer):
+                raise TypeError("refined() takes a number of refinements or an array of element indices")
+            ix = ix.astype(np.int64).ravel()
+            if ix.size and ix.min() < 0:
+                raise ValueError("element indices must be nonnegative")
+            m = type(self)(_parent=self, _marked=ix, _curved=curved)
+        elif times_or_ix == 0:
+            return self
+        else:
+            m = None
+        if m is not None:
+            m._skip = skip
+            for dst, src, dropped in [(m._boundaries, self._boundaries, skip[0]),
+                                      (m._subdomains, self._subdomains, skip[1]), (m._paths, self._paths, skip[2])]:
+                if not dropped:
+                    dst.update({k: v for k, v in src.items() if v[0] == "pred"})
+            return m
         own_ix = any(v[0] == "ix" for v in (*self._boundaries.values(), *self._subdomains.values(),
                                             *self._paths.values()))
-        if (self._parent is not None and self._rs is None and not own_ix and self._curved == curved
-                and self._skip == skip):
+        if (self._parent is not None and self._marked is None and self._rs is None and not own_ix
+                and self._curved == curved and self._skip == skip):
             m = type(self)(_parent=self._parent, _nref=self._nref + int(times_or_ix), _curved=curved)
         else:
             m = type(self)(_parent=self, _nref=int(times_or_ix), _curved=curved)
@@ -639,7 +666,9 @@ class Mesh:
 
     def __repr__(self):
         if self._rs is None:
-            src = f"refined {self._nref}x, " if self._parent is not None else ""
+            src = ""
+            if self._parent is not None:
+                src = "refined adaptively, " if self._marked is not None else f"refined {self._nref}x, "
             return f"<{type(self).__name__} ({src}not materialized)>"
         return f"<{type(self).__name__} with {self.nvertices} vertices and {self.nelements} elements>"
 

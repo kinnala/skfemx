@@ -23,6 +23,7 @@ from .helpers import (
 )
 from .iterative import IterativeSolver, build_pc_diag, solver_iter_pcg
 from .lazy import bmat, concatenate, condense, enforce, evaluate, solve
+from .utils import adaptive_theta
 from .mesh import (
     Mesh, MeshHex, MeshHex1, MeshHex2, MeshLine, MeshLine1, MeshQuad, MeshQuad1, MeshQuad2, MeshTet, MeshTet1,
     MeshTet2, MeshTri, MeshTri1, MeshTri2,
@@ -40,7 +41,7 @@ __all__ = [
     "Basis", "CellBasis", "FacetBasis", "InteriorFacetBasis", "EdgeBasis", "DofsView", "Field", "QuadratureField",
     "BilinearForm", "LinearForm", "Functional", "NonlinearForm",
     "bmat", "concatenate", "condense", "enforce", "evaluate", "solve", "helpers",
-    "solver_iter_pcg", "build_pc_diag", "IterativeSolver",
+    "solver_iter_pcg", "build_pc_diag", "IterativeSolver", "adaptive_theta",
     "grad", "div", "curl", "sym_grad", "dot", "ddot", "dddot", "ddddot", "mul", "prod", "trace", "transpose", "eye",
     "identity", "det", "inv", "cross", "mag", "dd", "hessian", "laplacian", "inner",
 ]
