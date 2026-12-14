@@ -58,6 +58,14 @@ class Mesh:
                     raise ValueError(f"p must have shape (d, N) with {self._dim} <= d <= 3")
                 if self._quadratic and t.shape[0] == _NVC[self._kind]:
                     # doflocs numbered like the P2/Q2 DOFs: vertices first
+                    if t.size and p.shape[1] <= int(t.max()):
+                        raise ValueError(f"t refers to vertex {int(t.max())} but p has {p.shape[1]} columns")
+                    if t.size and p.shape[1] == int(t.max()) + 1:
+                        name = type(self).__name__
+                        raise ValueError(
+                            f"{name}(p, t) with t of the vertices needs the coordinates of all P2/Q2 nodes in "
+                            f"p (doflocs), but p has the vertices only; use {name}.from_mesh("
+                            f"{self._linear_type().__name__}(p, t)) for a mesh with straight sides")
                     self._doflocs0 = np.ascontiguousarray(p)
                     p = p[:, : int(t.max()) + 1 if t.size else 0]
                 self._p0 = np.ascontiguousarray(p, dtype=np.float64)
@@ -1013,6 +1021,14 @@ class _QuadraticMesh:
         """Quadratic mesh with straight sides: the extra nodes at the edge,
         facet and cell midpoints of ``mesh`` (lazy)."""
         return cls(_source=lambda: mesh._core.to_quadratic(), _gdim=mesh._gdim)
+
+    @classmethod
+    def init_tensor(cls, *xs):
+        """The tensor-product mesh of the linear class, with straight sides
+        (``from_mesh``). Also serves ``MeshTri2.init_sqsymmetric``.
+        scikit-fem's quadratic ``init_tensor`` has no edge nodes and fails
+        when a basis is built on it."""
+        return cls.from_mesh(cls._linear_type().init_tensor(*xs))
 
     def to_linear(self):
         """The linear mesh of the vertices (same topology)."""

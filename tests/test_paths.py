@@ -26,8 +26,6 @@ def mid_line(x):
 
 def _tensor(cls, n=3):
     x = np.linspace(0, 1, n)
-    if cls._quadratic:
-        return cls.from_mesh(cls._linear_type().init_tensor(x, x, x))
     return cls.init_tensor(x, x, x)
 
 
