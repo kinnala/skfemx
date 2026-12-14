@@ -118,9 +118,6 @@ def test_composite_and_vector_interpolate():
     assert np.allclose(bu.interpolate(xu).value, u.value, atol=1e-14)
 
 
-skfem = None
-
-
 def _skfem():
     pytest.importorskip("scipy.spatial")
     return pytest.importorskip("skfem")

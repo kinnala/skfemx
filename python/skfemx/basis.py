@@ -259,7 +259,6 @@ class AbstractBasis:
     def _twin(self, sig):
         """This element on the quadrature of ``sig`` (for right-hand sides
         given on another basis of the mesh)."""
-        from .fields import QuadratureSignature
         b = type(self)._like(self, self.elem)
         b._intorder = sig.intorder
         if b._qsig != sig:

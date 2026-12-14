@@ -615,7 +615,6 @@ class Collector:
                     f"quadrature data '{name}' was created on a different quadrature ({val._sig!r}) "
                     f"than the basis being assembled ({vb._qsig!r}); materialize it on the right "
                     "basis or project it (basis.project)")
-            gidx = None
             if val._grad is not None or (val._source is not None and val._source.is_dof_field):
                 g = val._grad if val._grad is not None else val._source
                 if isinstance(g, Field):
