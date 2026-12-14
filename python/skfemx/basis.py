@@ -20,6 +20,10 @@ class AbstractBasis:
         self._is_facet = _facet
         self._side = int(side)
         self._rs = None
+        self._facets = None
+        self._geom = None
+        self._sig = None
+        self._projectors = {}
 
     # -- laziness -----------------------------------------------------------
     @property
@@ -29,6 +33,7 @@ class AbstractBasis:
             facets = None
             if self._is_facet:
                 facets = [int(f) for f in self.mesh._resolve_facets(self._facets_spec)]
+                self._facets = np.asarray(facets, dtype=np.int64)
             self._rs = _core.Basis(self.mesh._core, self.elem.spec, self._intorder, facets, self._side)
         return self._rs
 
@@ -52,6 +57,37 @@ class AbstractBasis:
     @property
     def intorder(self):
         return self._core.intorder
+
+    @property
+    def X(self):
+        """Reference quadrature points, ``(dim, nqp)`` (facet bases: in the
+        facet reference coordinates), as scikit-fem."""
+        return self._core.reference_quadrature()[0]
+
+    @property
+    def W(self):
+        """Reference quadrature weights, ``(nqp,)``."""
+        return self._core.reference_quadrature()[1]
+
+    @property
+    def quadrature(self):
+        return self.X, self.W
+
+    @property
+    def nqp(self):
+        """Number of quadrature points per element (facet)."""
+        return self._core.nqp
+
+    def _facet_list(self):
+        self._core
+        return self._facets
+
+    @property
+    def _qsig(self):
+        if self._sig is None:
+            from .fields import QuadratureSignature
+            self._sig = QuadratureSignature(self)
+        return self._sig
 
     @property
     def element_dofs(self):
@@ -83,11 +119,175 @@ class AbstractBasis:
         return self._core.dofnames()
 
     # -- fields ---------------------------------------------------------------
-    def interpolate(self, x):
-        """Lazy interpolation of a dof vector, to be passed to ``assemble``."""
-        if isinstance(x, np.ndarray):
-            x = x.copy()
-        return FieldSpec(self, x)
+    def interpolate(self, x, **kwargs):
+        """A lazy :class:`~skfemx.Field` at the quadrature points.
+
+        * ``interpolate(x)`` with a DOF vector (array, list or lazy vector of
+          length ``N``, copied now): as scikit-fem, with ``.grad``; a tuple
+          of fields (one per component) on composite bases.
+        * ``interpolate(f, **w)`` with a callable (an skfemx extension):
+          the form-language expression ``f(w)``, where ``w`` is the object
+          forms get (``w.x``, ``w.h``, ``w.n`` on facet bases and the keyword
+          arguments, classified as in ``assemble``; a 1D array of length
+          ``N`` is interpolated on this basis automatically). Passed to
+          ``assemble`` on a basis with the same quadrature it is compiled
+          into the form; ``.value``/``np.asarray`` evaluate it in Rust.
+        """
+        from .fields import Field, _ExprNode, dof_fields, normalize_args
+        from .lazy import LazyVector
+        if isinstance(x, Field):
+            raise TypeError(f"interpolate() expects a DOF vector or a callable, got {x!r}")
+        if callable(x) and not isinstance(x, (np.ndarray, LazyVector)):
+            return Field(_ExprNode(x, self, normalize_args(kwargs, self)))
+        if kwargs:
+            raise TypeError("keyword arguments are only accepted with a callable: interpolate(f, **w)")
+        if isinstance(x, (np.ndarray, list)):
+            x = np.array(x, dtype=np.float64)
+            if x.ndim != 1 or x.shape[0] != self.N:
+                raise ValueError(f"Input array has wrong size: expected a DOF vector of length N={self.N}, got shape {x.shape}")
+        elif not isinstance(x, LazyVector) and not callable(getattr(x, "evaluate", None)):
+            raise TypeError(
+                f"interpolate() expects a DOF vector (array, list or lazy vector) or a callable "
+                f"f(w), got {type(x).__name__}")
+        return dof_fields(self, x)
+
+    # -- quadrature-point quantities (as scikit-fem) --------------------------
+    def _geometry(self):
+        if self._geom is None:
+            from .fields import QuadratureField, _readonly
+            g = self._core.quadrature_geometry()
+            self._geom = {k: QuadratureField(_readonly(v), signature=self._qsig) for k, v in g.items()}
+        return self._geom
+
+    def global_coordinates(self):
+        """Quadrature points, ``(gdim, nelems, nqp)``."""
+        return self._geometry()["x"]
+
+    def mesh_parameters(self):
+        """``|det J| ** (1 / dim)`` at the quadrature points, ``(nelems, nqp)``."""
+        return self._geometry()["h"]
+
+    @property
+    def dx(self):
+        """Quadrature weights times ``|det J|``, ``(nelems, nqp)``."""
+        return self._geometry()["dx"]
+
+    def zero_w(self, dtype=None):
+        """Zeros of shape ``(nelems, nqp)`` (scikit-fem's ``zero_w``; ``zeros``
+        is the DOF vector)."""
+        from .fields import QuadratureField
+        return QuadratureField(np.zeros((self.nelems, self.nqp)), signature=self._qsig)
+
+    def default_parameters(self):
+        """``{'x': ..., 'h': ...}`` (and ``'n'``, ``'t'`` where defined), as scikit-fem."""
+        g = self._geometry()
+        return {k: g[k] for k in ("x", "h", "n", "t") if k in g}
+
+    # -- L2 projection ----------------------------------------------------------
+    def project(self, interp, elements=None, facets=None, dtype=None):
+        """L2 projection onto this basis (scikit-fem's ``Basis.project``).
+
+        ``interp`` may be a number, a callable of the global coordinates
+        ``x`` (as in scikit-fem; compiled when it is written with operations
+        the form language supports, evaluated on ``global_coordinates()``
+        otherwise), a :class:`~skfemx.Field` (a DOF field of any basis on the
+        mesh, or an expression, which is compiled into the right-hand side),
+        a :class:`~skfemx.QuadratureField` or an array of shape ``(...,
+        nelems, nqp)``, or a tuple of these for composite bases.
+
+        The mass matrix and its Cholesky factorization are computed once
+        per basis (and set of free DOFs) and cached: repeated projections
+        cost one right-hand side assembly and two triangular solves.
+        """
+        from .fields import Field, QuadratureField, normalize_arg
+        from .forms import LinearForm
+        from .helpers import inner
+        if dtype not in (None, float, np.float64):
+            raise NotImplementedError("only real-valued projections are supported")
+        if elements is not None and facets is not None:
+            raise ValueError("give at most one of elements and facets")
+        ncomp = len(self._components())
+        parts = tuple(interp) if isinstance(interp, (tuple, list)) and ncomp > 1 else (interp,)
+        if len(parts) != ncomp:
+            raise ValueError(f"project: {len(parts)} parts given for {ncomp} components")
+        args = {}
+        rhs_basis = self
+        for i, f in enumerate(parts):
+            f = self._as_projectable(f)
+            f = normalize_arg(f"f{i}", f, self, copy=False)
+            sig = None
+            if isinstance(f, Field) and not f.is_dof_field:
+                sig = f.basis._qsig
+            elif isinstance(f, QuadratureField) and f.signature is not None:
+                sig = f.signature
+            if sig is not None and sig != rhs_basis._qsig:
+                rhs_basis = self._twin(sig)
+            args[f"f{i}"] = f
+        names = list(args)
+
+        def rhs(*a):
+            w = a[-1]
+            return sum(inner(w[n], v) for n, v in zip(names, a[:-1]))
+        b = np.asarray(LinearForm(rhs).assemble(rhs_basis, **args))
+        I = None
+        if elements is not None:
+            I = np.asarray(self.get_dofs(elements=elements))
+        elif facets is not None or self._is_facet:
+            I = np.asarray(self.get_dofs(facets=facets if facets is not None else self._facet_list()))
+        x = np.zeros(self.N)
+        chol = self._projector(I)
+        if I is None:
+            return chol.solve(b)
+        x[I] = chol.solve(np.ascontiguousarray(b[I]))
+        return x
+
+    def _as_projectable(self, f):
+        """scikit-fem's convention: callables of the global coordinates."""
+        from .expr import Expr, as_expr
+        from .fields import Field, QuadratureField
+        if not callable(f) or isinstance(f, (Field, QuadratureField, np.ndarray)):
+            return f
+        try:
+            as_expr(f(Expr("x", shape=(self.mesh._gdim,))))
+            compiled = True
+        except Exception:
+            compiled = False
+        if compiled:
+            return self.interpolate(lambda w: f(w.x))
+        return np.asarray(f(self.global_coordinates()), dtype=np.float64)
+
+    def _twin(self, sig):
+        """This element on the quadrature of ``sig`` (for right-hand sides
+        given on another basis of the mesh)."""
+        from .fields import QuadratureSignature
+        b = type(self)._like(self, self.elem)
+        b._intorder = sig.intorder
+        if b._qsig != sig:
+            raise ValueError(
+                f"quadrature data was created on a different quadrature ({sig!r}) than the basis "
+                f"being assembled ({self._qsig!r})")
+        return b
+
+    def _projector(self, I):
+        """Cached Cholesky factorization of the mass matrix (restricted to
+        the DOFs ``I``)."""
+        key = None if I is None else np.asarray(I, dtype=np.int64).tobytes()
+        chol = self._projectors.get(key)
+        if chol is None:
+            # Discontinuous (DG) elements: the mass matrix is block diagonal,
+            # and the projection should invert it element by element instead
+            # (hook: no DG elements yet; P0 has a diagonal mass matrix and
+            # goes through the sparse Cholesky below).
+            from .forms import BilinearForm
+            from .helpers import inner
+            n = len(self._components())
+            mass = BilinearForm(lambda *a: sum(inner(u, v) for u, v in zip(a[:n], a[n:2 * n])))
+            M = mass.assemble(self, cache=True).evaluate()
+            if I is not None:
+                M = M.submatrix([int(i) for i in I], [int(i) for i in I])
+            chol = M.cholesky()
+            self._projectors[key] = chol
+        return chol
 
     def _components(self):
         """[(is_vector, vdim, spec)] without materialising the mesh."""
@@ -183,7 +383,7 @@ class FacetBasis(AbstractBasis):
     @property
     def normals(self):
         """Outward unit normals, ``(gdim, nfacets, nqp)`` as in scikit-fem."""
-        return np.ascontiguousarray(np.transpose(self._core.facet_normals()[0], (2, 0, 1)))
+        return self._geometry()["n"]
 
     def facet_orientation(self):
         """Global orientation sign of each facet at each point, ``(nfacets,
@@ -193,21 +393,6 @@ class FacetBasis(AbstractBasis):
         reference coordinate of the curve)."""
         return self._core.facet_normals()[1]
 
-
-
-class FieldSpec:
-    """A dof vector to be interpolated on a basis at assembly time."""
-
-    def __init__(self, basis, x):
-        self.basis = basis
-        self.x = x
-
-    def values(self):
-        from .lazy import evaluate
-        x = np.ascontiguousarray(evaluate(self.x), dtype=np.float64)
-        if x.ndim != 1:
-            raise ValueError("fields must be 1D dof vectors")
-        return x
 
 
 class DofsView:

@@ -18,6 +18,8 @@ pub enum Term {
     /// of H1 functions are formed from the gradient)
     Arg { role: u8, c: u16, k: u8, d: u8 },
     Field { f: u16, c: u16, k: u8, d: u8 },
+    /// quadrature-point data: array `a`, flattened leading-index component `c`
+    QData { a: u16, c: u32 },
     X(u8),
     /// facet normal, or the cell normal of curves in 2D and surfaces in 3D
     N(u8),
@@ -417,6 +419,10 @@ pub fn scalarize(dag: &mut Dag, nodes: &[TNode], root: usize) -> Result<Vec<u32>
                     })
                     .collect()
             }
+            "qdata" => {
+                let a = n.ints[0] as u16;
+                (0..sz.max(1)).map(|i| dag.term(Term::QData { a, c: i as u32 })).collect()
+            }
             "x" => (0..sz).map(|i| dag.term(Term::X(i as u8))).collect(),
             "n" => (0..sz).map(|i| dag.term(Term::N(i as u8))).collect(),
             "t" => (0..sz).map(|i| dag.term(Term::T(i as u8))).collect(),
@@ -483,6 +489,9 @@ pub enum FormKind {
     Bilinear,
     Linear,
     Functional,
+    /// values at the quadrature points, one output per component of the
+    /// expression (not integrated)
+    Pointwise,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -544,11 +553,27 @@ impl CompiledForm {
             })
             .max()
     }
+    pub fn max_qdata(&self) -> Option<usize> {
+        self.terms
+            .iter()
+            .filter_map(|(_, t)| match t {
+                Term::QData { a, .. } => Some(*a as usize),
+                _ => None,
+            })
+            .max()
+    }
 }
 
 pub fn compile(nodes: &[TNode], root: usize, kind: FormKind) -> Result<CompiledForm, String> {
     let mut dag = Dag::default();
     let s = scalarize(&mut dag, nodes, root)?;
+    if kind == FormKind::Pointwise {
+        if dag.terms(&s).iter().any(|t| t.is_arg()) {
+            return Err("an expression evaluated at quadrature points must not take trial or test functions".into());
+        }
+        let raw = s.into_iter().map(|id| (None, None, id)).collect();
+        return Ok(build_tape(&dag, raw, kind));
+    }
     if s.len() != 1 {
         return Err("form must return a scalar (did you forget dot/ddot?)".into());
     }
@@ -617,6 +642,7 @@ pub fn compile(nodes: &[TNode], root: usize, kind: FormKind) -> Result<CompiledF
             }
             raw.push((None, None, s));
         }
+        FormKind::Pointwise => unreachable!(),
     }
     Ok(build_tape(&dag, raw, kind))
 }

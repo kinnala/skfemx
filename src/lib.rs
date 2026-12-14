@@ -18,12 +18,12 @@ pub mod sample;
 pub mod refcell;
 pub mod sparse;
 
-use assemble::{assemble, Assembled, Basis, Field};
+use assemble::{assemble_with, Assembled, Basis, Field, QArg};
 use element::Element;
 use form::{compile, compile_nonlinear, CompiledForm, FormKind, TNode};
 use mesh::{Dofs, Mesh};
 use numpy::ndarray::Array2;
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
@@ -308,6 +308,66 @@ impl PyBasis {
         let a = numpy::ndarray::Array3::from_shape_vec((ni, nq, gd), n).unwrap();
         Ok((a.into_pyarray(py).into_any(), to2d(py, ni, nq, g.fsign)))
     }
+    /// eval_quadrature(x, what="value"|"grad"|"hess", component=0) ->
+    /// (noutputs, nitems, nq): the DOF vector `x` interpolated at the
+    /// quadrature points (outputs `(vdim,) (gdim,)` row-major), threaded
+    /// over the items like assembly.
+    #[pyo3(signature = (x, what="value", component=0))]
+    fn eval_quadrature<'py>(&self, py: Python<'py>, x: PyReadonlyArray1<'py, f64>, what: &str, component: usize) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        let b = &self.inner;
+        let c = b.elem.comps.get(component).ok_or_else(|| err("component index out of range".into()))?;
+        let w = match what {
+            "value" => 0,
+            "grad" => 1,
+            "hess" => return Err(PyValueError::new_err("second derivatives at quadrature points are not available")),
+            _ => return Err(err(format!("unknown quantity '{what}' (use 'value', 'grad' or 'hess')"))),
+        };
+        let form = assemble::field_tape(component, c.vdim, c.vector, b.mesh.gdim, w);
+        let xv = x.as_slice()?.to_vec();
+        let bb = Arc::clone(b);
+        let v = py
+            .detach(move || assemble::evaluate_pointwise(&form, &bb, &[Field { basis: &bb, x: &xv }], &[]))
+            .map_err(err)?;
+        let (ni, nq) = (b.items.len(), b.nq());
+        let no = v.len() / (ni * nq).max(1);
+        Ok(numpy::ndarray::Array3::from_shape_vec((no, ni, nq), v).unwrap().into_pyarray(py))
+    }
+    /// Reference quadrature (scikit-fem's `basis.X`, `basis.W`): points
+    /// `(tdim, nq)` and weights of the cell rule, or of the facet rule in
+    /// facet reference coordinates `(tdim - 1, nq)` on facet bases.
+    fn reference_quadrature<'py>(&self, py: Python<'py>) -> (Bound<'py, PyArray2<f64>>, Bound<'py, PyArray1<f64>>) {
+        let b = &self.inner;
+        let cell = b.mesh.cell;
+        let r = if b.is_facet() { quadrature::facet_rule(cell.facet_type(), b.order) } else { quadrature::cell_rule(cell, b.order) };
+        let d = if b.is_facet() { cell.dim() - 1 } else { cell.dim() };
+        let nq = r.points.len();
+        let mut x = vec![0.0; d * nq];
+        for (q, p) in r.points.iter().enumerate() {
+            for k in 0..d {
+                x[k * nq + q] = p[k];
+            }
+        }
+        (to2d(py, d, nq, x), r.weights.into_pyarray(py))
+    }
+    /// Geometry at the quadrature points: {"x": (gdim, nitems, nq), "dx",
+    /// "h": (nitems, nq), "n", "t": (gdim, nitems, nq) where available}.
+    fn quadrature_geometry<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let b = Arc::clone(&self.inner);
+        let (ni, nq, gd) = (b.items.len(), b.nq(), b.mesh.gdim);
+        let g = py.detach(move || assemble::quadrature_geometry(&b));
+        let d = PyDict::new(py);
+        let a3 = |v: Vec<f64>| numpy::ndarray::Array3::from_shape_vec((gd, ni, nq), v).unwrap().into_pyarray(py);
+        d.set_item("x", a3(g.x))?;
+        d.set_item("dx", to2d(py, ni, nq, g.dx))?;
+        d.set_item("h", to2d(py, ni, nq, g.h))?;
+        if let Some(n) = g.n {
+            d.set_item("n", a3(n))?;
+        }
+        if let Some(t) = g.t {
+            d.set_item("t", a3(t))?;
+        }
+        Ok(d)
+    }
     #[getter(N)]
     fn n(&self) -> usize {
         self.inner.dofs.n
@@ -502,6 +562,7 @@ fn compile_form(nodes: Vec<(String, Vec<usize>, Vec<i64>, Vec<f64>, Vec<usize>)>
         "bilinear" => FormKind::Bilinear,
         "linear" => FormKind::Linear,
         "functional" => FormKind::Functional,
+        "pointwise" => FormKind::Pointwise,
         _ => return Err(err(format!("unknown form kind '{kind}'"))),
     };
     let nodes: Vec<TNode> = nodes
@@ -605,6 +666,12 @@ impl PySparse {
         }
         to2d(py, c.nrows, c.ncols, d)
     }
+    /// Numeric Cholesky factorization for repeated solves.
+    fn cholesky(&self, py: Python<'_>) -> PyResult<PyCholesky> {
+        let a = Arc::clone(&self.inner);
+        let f = py.detach(move || a.cholesky()).map_err(err)?;
+        Ok(PyCholesky { inner: Arc::new(f), n: self.inner.nrows })
+    }
     #[pyo3(signature = (b, method="auto"))]
     fn solve<'py>(&self, py: Python<'py>, b: PyReadonlyArray1<f64>, method: &str) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let b = b.as_slice()?.to_vec();
@@ -695,6 +762,10 @@ impl PySparse {
 }
 
 type FieldArg<'py> = (PyRef<'py, PyBasis>, PyReadonlyArray1<'py, f64>);
+/// Quadrature-point data: (contiguous values, flattened `(ncomp, nitems, nq)`;
+/// ncomp). Python copies the arrays when `assemble` is called; they are read
+/// in place here.
+type QDataArg<'py> = (PyReadonlyArray1<'py, f64>, usize);
 
 fn run(
     py: Python<'_>,
@@ -702,11 +773,16 @@ fn run(
     ubasis: &PyBasis,
     vbasis: &PyBasis,
     fields: Vec<FieldArg<'_>>,
+    qdata: Vec<QDataArg<'_>>,
     cache: bool,
 ) -> PyResult<Assembled> {
     let fdata: Vec<(Arc<Basis>, Vec<f64>)> = fields
         .iter()
         .map(|(b, x)| Ok((Arc::clone(&b.inner), x.as_slice()?.to_vec())))
+        .collect::<PyResult<_>>()?;
+    let qs: Vec<QArg> = qdata
+        .iter()
+        .map(|(a, n)| Ok(QArg { data: a.as_slice()?, ncomp: *n }))
         .collect::<PyResult<_>>()?;
     let (u, v) = (Arc::clone(&ubasis.inner), Arc::clone(&vbasis.inner));
     let f = &form.inner;
@@ -714,12 +790,49 @@ fn run(
         let fs: Vec<Field> = fdata.iter().map(|(b, x)| Field { basis: b, x }).collect();
         // same object => share physical gradient tables
         if Arc::ptr_eq(&u, &v) {
-            assemble(f, &u, &u, &fs, cache)
+            assemble_with(f, &u, &u, &fs, &qs, cache)
         } else {
-            assemble(f, &u, &v, &fs, cache)
+            assemble_with(f, &u, &v, &fs, &qs, cache)
         }
     })
     .map_err(err)
+}
+
+/// evaluate_pointwise(form, basis, fields, qdata=[]) -> (noutputs, nitems, nq)
+#[pyfunction]
+#[pyo3(signature = (form, basis, fields, qdata=Vec::new()))]
+fn evaluate_pointwise<'py>(py: Python<'py>, form: &PyForm, basis: &PyBasis, fields: Vec<FieldArg<'py>>, qdata: Vec<QDataArg<'py>>) -> PyResult<Bound<'py, PyArray3<f64>>> {
+    if form.inner.kind != FormKind::Pointwise {
+        return Err(err("not a pointwise form".into()));
+    }
+    let (ni, nq) = (basis.inner.items.len(), basis.inner.nq());
+    match run(py, form, basis, basis, fields, qdata, false)? {
+        Assembled::Points(v) => Ok(numpy::ndarray::Array3::from_shape_vec((form.inner.outputs.len(), ni, nq), v).unwrap().into_pyarray(py)),
+        _ => Err(err("not a pointwise form".into())),
+    }
+}
+
+/// A numeric Cholesky factorization kept for repeated solves.
+#[pyclass(name = "Cholesky", module = "skfemx._core", frozen)]
+struct PyCholesky {
+    inner: Arc<direct::CholFactor>,
+    n: usize,
+}
+
+#[pymethods]
+impl PyCholesky {
+    fn solve<'py>(&self, py: Python<'py>, b: PyReadonlyArray1<f64>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let b = b.as_slice()?.to_vec();
+        if b.len() != self.n {
+            return Err(err("solve: right-hand side has wrong length".into()));
+        }
+        let f = Arc::clone(&self.inner);
+        let x = py.detach(move || f.solve(&b));
+        if x.iter().any(|v| !v.is_finite()) {
+            return Err(err("solve: solution contains non-finite values".into()));
+        }
+        Ok(x.into_pyarray(py))
+    }
 }
 
 /// Assembled straight into CSC storage (see `partition`).  With `cache=True`
@@ -728,10 +841,10 @@ fn run(
 /// entry are cached on the trial basis and solves reuse the symbolic
 /// factorisation.
 #[pyfunction]
-#[pyo3(signature = (form, ubasis, vbasis, fields, cache=false))]
-fn assemble_bilinear(py: Python<'_>, form: &PyForm, ubasis: &PyBasis, vbasis: &PyBasis, fields: Vec<FieldArg<'_>>, cache: bool) -> PyResult<PySparse> {
+#[pyo3(signature = (form, ubasis, vbasis, fields, cache=false, qdata=Vec::new()))]
+fn assemble_bilinear(py: Python<'_>, form: &PyForm, ubasis: &PyBasis, vbasis: &PyBasis, fields: Vec<FieldArg<'_>>, cache: bool, qdata: Vec<QDataArg<'_>>) -> PyResult<PySparse> {
     let t = std::time::Instant::now();
-    let assembled = run(py, form, ubasis, vbasis, fields, cache)?;
+    let assembled = run(py, form, ubasis, vbasis, fields, qdata, cache)?;
     if std::env::var("SKFEMX_PROFILE").is_ok() {
         eprintln!("  core assembly: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
     }
@@ -742,16 +855,18 @@ fn assemble_bilinear(py: Python<'_>, form: &PyForm, ubasis: &PyBasis, vbasis: &P
 }
 
 #[pyfunction]
-fn assemble_linear<'py>(py: Python<'py>, form: &PyForm, vbasis: &PyBasis, fields: Vec<FieldArg<'py>>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    match run(py, form, vbasis, vbasis, fields, false)? {
+#[pyo3(signature = (form, vbasis, fields, qdata=Vec::new()))]
+fn assemble_linear<'py>(py: Python<'py>, form: &PyForm, vbasis: &PyBasis, fields: Vec<FieldArg<'py>>, qdata: Vec<QDataArg<'py>>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    match run(py, form, vbasis, vbasis, fields, qdata, false)? {
         Assembled::Vector(b) => Ok(b.into_pyarray(py)),
         _ => Err(err("not a linear form".into())),
     }
 }
 
 #[pyfunction]
-fn assemble_functional(py: Python<'_>, form: &PyForm, basis: &PyBasis, fields: Vec<FieldArg<'_>>) -> PyResult<f64> {
-    match run(py, form, basis, basis, fields, false)? {
+#[pyo3(signature = (form, basis, fields, qdata=Vec::new()))]
+fn assemble_functional(py: Python<'_>, form: &PyForm, basis: &PyBasis, fields: Vec<FieldArg<'_>>, qdata: Vec<QDataArg<'_>>) -> PyResult<f64> {
+    match run(py, form, basis, basis, fields, qdata, false)? {
         Assembled::Scalar(s) => Ok(s),
         _ => Err(err("not a functional".into())),
     }
@@ -940,6 +1055,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(assemble_bilinear, m)?)?;
     m.add_function(wrap_pyfunction!(assemble_linear, m)?)?;
     m.add_function(wrap_pyfunction!(assemble_functional, m)?)?;
+    m.add_function(wrap_pyfunction!(evaluate_pointwise, m)?)?;
+    m.add_class::<PyCholesky>()?;
     m.add_function(wrap_pyfunction!(func_names, m)?)?;
     m.add_function(wrap_pyfunction!(read_mesh, m)?)?;
     m.add_function(wrap_pyfunction!(weld, m)?)?;
