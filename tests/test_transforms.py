@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from skfemx import (Basis, BilinearForm, ElementTriP2, MeshHex, MeshLine, MeshQuad, MeshQuad2, MeshTet,
-                    MeshTet2, MeshTri, MeshTri2, asm)
+                    MeshTet2, MeshTri, MeshTri2)
 from skfemx.helpers import dot, grad
 
 LINEAR = [MeshLine, MeshTri, MeshQuad, MeshTet, MeshHex]
@@ -94,8 +94,8 @@ def test_quadratic_meshes_stay_curved(cls):
     one = BilinearForm(lambda u, v, w: u * v)
     from skfemx import ElementQuad0, ElementTetP0, ElementTriP0
     e = {MeshTri2: ElementTriP0, MeshQuad2: ElementQuad0, MeshTet2: ElementTetP0}[cls]()
-    a0 = asm(one, Basis(m, e)).toarray().sum()
-    a1 = asm(one, Basis(s, e)).toarray().sum()
+    a0 = one.assemble(Basis(m, e)).toarray().sum()
+    a1 = one.assemble(Basis(s, e)).toarray().sum()
     assert np.isclose(a1, a0 * 2 ** m.dim(), rtol=1e-12)
     with pytest.raises(NotImplementedError):
         m.smoothed()
@@ -154,7 +154,7 @@ def test_vs_skfem_quadratic():
         return {tuple(c) for c in np.round(x, 12).T}
     assert key(a.doflocs) == key(b.doflocs)
     lap = lambda u, v, w: dot(grad(u), grad(v))  # noqa: E731
-    A = asm(BilinearForm(lap), Basis(a, ElementTriP2())).toarray()
+    A = BilinearForm(lap).assemble(Basis(a, ElementTriP2())).toarray()
     from skfem.helpers import dot as sdot, grad as sgrad
     slap = lambda u, v, w: sdot(sgrad(u), sgrad(v))  # noqa: E731
     B = sk.asm(sk.BilinearForm(slap), sk.Basis(b, sk.ElementTriP2())).toarray()

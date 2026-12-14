@@ -26,6 +26,21 @@ use crate::mesh::{det3, Mesh, NONE};
 use crate::refcell::CellType;
 use std::sync::OnceLock;
 
+/// What the points of a quadrature table integrate over.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TabKind {
+    /// the cell
+    Cell,
+    /// local facet `lf` of the cell; with `flip` the normal (and the global
+    /// orientation sign) is negated: the traces of the second side of an
+    /// interior facet carry the normal of the first side, as in scikit-fem
+    Facet { lf: usize, flip: bool },
+    /// an edge of a 3D cell: the points run along the reference direction
+    /// `tref` (the reference edge vector, for a parameter in [0, 1]); the
+    /// tangent is `tsign * J tref / |J tref|`
+    Edge { tref: [f64; 3], tsign: f64 },
+}
+
 /// Quadrature (or sampling) points in reference cell coordinates.
 #[derive(Clone, Debug)]
 pub struct QTable {
@@ -34,6 +49,14 @@ pub struct QTable {
     pub weights: Vec<f64>,
     /// reference outward normal (facets only)
     pub nref: [f64; 3],
+    pub kind: TabKind,
+}
+
+impl QTable {
+    /// A table of cell points.
+    pub fn cell(points: Vec<[f64; 3]>, weights: Vec<f64>) -> QTable {
+        QTable { points, weights, nref: [0.0; 3], kind: TabKind::Cell }
+    }
 }
 
 fn quadratic_element(cell: CellType) -> &'static ScalarElement {
@@ -221,9 +244,9 @@ fn facet_sign(mesh: &Mesh, e: usize, lf: usize, detj: f64) -> f64 {
 }
 
 /// Fill `g` (buffers reused between calls) for the items `item(r)` =
-/// (element, local facet or `NONE`), `r < nitems`. The table of an item is
-/// `tables[lf]` for facets and `tables[0]` for cells, with the geometry
-/// element tabulated at its points in `gtabs`.
+/// (element, table index, `NONE` meaning table 0), `r < nitems`. The kind of
+/// the table (cell, facet or edge) says what the points integrate over; the
+/// geometry element is tabulated at its points in `gtabs`.
 pub fn compute(
     mesh: &Mesh,
     nitems: usize,
@@ -272,8 +295,8 @@ fn square_linear(
     let nq = tables[0].points.len();
     let nvc = mesh.nvc();
     for r in 0..nitems {
-        let (e, lf) = item(r);
-        let ti = if lf == NONE { 0 } else { lf };
+        let (e, ti) = item(r);
+        let ti = if ti == NONE { 0 } else { ti };
         let tab = &tables[ti];
         let (gv, gg) = (&gtabs[ti].vals, &gtabs[ti].grads);
         let verts = mesh.cell_vertices(e);
@@ -322,30 +345,41 @@ fn square_linear(
                 g.jac[idx] = jac(q);
                 g.detj[idx] = det;
             }
-            if lf == NONE {
-                g.w[idx] = tab.weights[q] * det.abs();
-                g.h[idx] = hcell;
-            } else {
-                // n = J^{-T} n_ref
-                let mut n = [0.0; 3];
-                for d in 0..dim {
-                    for e2 in 0..dim {
-                        n[d] += inv[e2][d] * tab.nref[e2];
+            match tab.kind {
+                TabKind::Cell => {
+                    g.w[idx] = tab.weights[q] * det.abs();
+                    g.h[idx] = hcell;
+                }
+                TabKind::Facet { lf, flip } => {
+                    // n = J^{-T} n_ref
+                    let mut n = [0.0; 3];
+                    for d in 0..dim {
+                        for e2 in 0..dim {
+                            n[d] += inv[e2][d] * tab.nref[e2];
+                        }
+                    }
+                    let nn = norm(&n);
+                    for d in 0..dim {
+                        n[d] /= nn;
+                    }
+                    let ds = det.abs() * nn;
+                    g.w[idx] = tab.weights[q] * ds;
+                    if flip {
+                        n = n.map(|c| -c);
+                    }
+                    g.n[idx] = n;
+                    // facet measure per unit reference facet (scikit-fem's
+                    // |det DG|: the reference triangle has measure 1/2)
+                    let fscale = tab.weights.iter().sum::<f64>() * ds / ref_facet_measure(mesh.cell);
+                    g.h[idx] = fscale.powf(1.0 / (dim as f64 - 1.0));
+                    if needs.facet_sign {
+                        let s = facet_sign(mesh, e, lf, det);
+                        g.fsign[idx] = if flip { -s } else { s };
                     }
                 }
-                let nn = norm(&n);
-                for d in 0..dim {
-                    n[d] /= nn;
-                }
-                let ds = det.abs() * nn;
-                g.w[idx] = tab.weights[q] * ds;
-                g.n[idx] = n;
-                // facet measure per unit reference facet (scikit-fem's
-                // |det DG|: the reference triangle has measure 1/2)
-                let fscale = tab.weights.iter().sum::<f64>() * ds / ref_facet_measure(mesh.cell);
-                g.h[idx] = fscale.powf(1.0 / (dim as f64 - 1.0));
-                if needs.facet_sign {
-                    g.fsign[idx] = facet_sign(mesh, e, lf, det);
+                TabKind::Edge { tref, tsign } => {
+                    let j = jac(q);
+                    edge_point(&j, dim, &tref, tsign, tab.weights[q], idx, needs, g);
                 }
             }
         }
@@ -446,8 +480,8 @@ fn general(
     let affine = mesh.affine();
     let mut pv = vec![[0.0f64; 3]; nn];
     for r in 0..nitems {
-        let (e, lf) = item(r);
-        let ti = if lf == NONE { 0 } else { lf };
+        let (e, ti) = item(r);
+        let ti = if ti == NONE { 0 } else { ti };
         let tab = &tables[ti];
         let (gv, gg) = (&gtabs[ti].vals, &gtabs[ti].grads);
         for (i, &v) in geo.element_nodes(e).iter().enumerate() {
@@ -493,13 +527,22 @@ fn general(
                     g.t[idx][a] = j[a][0] / l;
                 }
             }
-            if lf == NONE {
-                g.w[idx] = tab.weights[q] * det.abs();
-                g.h[idx] = det.abs().powf(1.0 / tdim as f64);
-                if needs.cell_normal {
-                    g.n[idx] = cell_normal(&j, gdim, tdim);
+            let (lf, flip) = match tab.kind {
+                TabKind::Cell => {
+                    g.w[idx] = tab.weights[q] * det.abs();
+                    g.h[idx] = det.abs().powf(1.0 / tdim as f64);
+                    if needs.cell_normal {
+                        g.n[idx] = cell_normal(&j, gdim, tdim);
+                    }
+                    continue;
                 }
-            } else {
+                TabKind::Edge { tref, tsign } => {
+                    edge_point(&j, gdim, &tref, tsign, tab.weights[q], idx, needs, g);
+                    continue;
+                }
+                TabKind::Facet { lf, flip } => (lf, flip),
+            };
+            {
                 // n = J^{-T} n_ref (J^{+T} n_ref on manifolds: the conormal)
                 let mut n = [0.0; 3];
                 for d in 0..gdim {
@@ -511,7 +554,7 @@ fn general(
                 for d in 0..gdim {
                     n[d] /= nn_;
                 }
-                g.n[idx] = n;
+                g.n[idx] = if flip { n.map(|c| -c) } else { n };
                 if tdim == 1 {
                     // a point: measure 1
                     g.w[idx] = tab.weights[q];
@@ -525,10 +568,31 @@ fn general(
                     g.h[idx] = fscale.powf(1.0 / (tdim as f64 - 1.0));
                 }
                 if needs.facet_sign {
-                    g.fsign[idx] = facet_sign(mesh, e, lf, det);
+                    let s = facet_sign(mesh, e, lf, det);
+                    g.fsign[idx] = if flip { -s } else { s };
                 }
             }
         }
+    }
+}
+
+/// An edge point: the weight `w |J tref|`, the mesh parameter `|J tref|`
+/// (the edge length on straight edges, scikit-fem's `detDH`) and, if asked
+/// for, the unit tangent.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn edge_point(j: &[[f64; 3]; 3], gdim: usize, tref: &[f64; 3], tsign: f64, w: f64, idx: usize, needs: Needs, g: &mut Geom) {
+    let mut t = [0.0; 3];
+    for a in 0..gdim {
+        for b in 0..3 {
+            t[a] += j[a][b] * tref[b];
+        }
+    }
+    let l = norm(&t);
+    g.w[idx] = w * l;
+    g.h[idx] = l;
+    if needs.tangent {
+        g.t[idx] = t.map(|c| tsign * c / l);
     }
 }
 
@@ -539,8 +603,8 @@ fn hessians(mesh: &Mesh, nitems: usize, item: &impl Fn(usize) -> (usize, usize),
     let nn = geo.nn;
     let nq = if nitems == 0 { 0 } else { g.x.len() / nitems };
     for r in 0..nitems {
-        let (e, lf) = item(r);
-        let gt = &gtabs[if lf == NONE { 0 } else { lf }];
+        let (e, ti) = item(r);
+        let gt = &gtabs[if ti == NONE { 0 } else { ti }];
         assert!(!gt.hess.is_empty(), "second derivatives of the geometry were not tabulated");
         let nodes = geo.element_nodes(e);
         for q in 0..nq {
@@ -798,7 +862,7 @@ mod tests {
                 }
                 m = if quadratic { lin.with_quadratic(dl).unwrap() } else { lin.clone() };
                 let xi = [0.23, 0.31, 0.17];
-                let qt = |pts: Vec<[f64; 3]>| QTable { weights: vec![1.0; pts.len()], points: pts, nref: [0.0; 3] };
+                let qt = |pts: Vec<[f64; 3]>| QTable::cell(pts.clone(), vec![1.0; pts.len()]);
                 let eps = 1e-6;
                 let mut pts = vec![xi];
                 for b in 0..tdim {

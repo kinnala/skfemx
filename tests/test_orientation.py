@@ -95,8 +95,9 @@ def _entity_normal(p, verts):
 
 @pytest.mark.parametrize("m", MESHES + [_shuffled(F.MeshLine1(np.linspace(0, 1, 7)), 4)])
 def test_global_facet_orientation(m):
-    """sign * n is the same from both sides of an interior facet, and equals
-    the normal of the facet's vertices in increasing global order."""
+    """Both sides of an interior facet have the same points, normal (outward
+    from f2t[0], as in scikit-fem) and sign; sign * n equals the normal of
+    the facet's vertices in increasing global order."""
     interior = np.nonzero(m.f2t[1] >= 0)[0]
     E = {"line": F.ElementLineP1, "tri": F.ElementTriP1, "quad": F.ElementQuad1, "tet": F.ElementTetP1,
          "hex": F.ElementHex1}[m._kind]
@@ -104,8 +105,10 @@ def test_global_facet_orientation(m):
     fb1 = F.FacetBasis(m, E(), facets=interior, side=1)
     n0, n1 = fb0.normals, fb1.normals
     s0, s1 = fb0.facet_orientation(), fb1.facet_orientation()
-    assert np.allclose(n0, -n1)
-    assert np.array_equal(s0, -s1)
+    assert np.allclose(np.asarray(fb0.global_coordinates()), np.asarray(fb1.global_coordinates()), rtol=0,
+                       atol=1e-14)
+    assert np.allclose(n0, n1, rtol=0, atol=1e-14)
+    assert np.array_equal(s0, s1)
     g0 = n0 * s0[None]
     assert np.allclose(g0, n1 * s1[None])
     if m.dim() > 1:

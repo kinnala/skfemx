@@ -41,17 +41,18 @@ STATS = {"materialized": 0}
 # ------------------------------------------------------------- signature --
 
 class QuadratureSignature:
-    """The quadrature points of a basis: kind (cell or facet), mesh object,
-    items (all elements, or the facets and their side) and integration
+    """The quadrature points of a basis: kind (cell, facet or edge), mesh
+    object, items (all elements, or the facets or edges) and integration
     order. Data created on one basis can be used with another basis only if
-    their signatures are equal."""
+    their signatures are equal. Both sides of the same facets have the same
+    points (``side`` is informative only)."""
 
-    __slots__ = ("kind", "mesh", "facets", "side", "intorder", "nitems", "nqp")
+    __slots__ = ("kind", "mesh", "entities", "side", "intorder", "nitems", "nqp")
 
     def __init__(self, basis):
-        self.kind = "facet" if basis._is_facet else "cell"
+        self.kind = basis._kind
         self.mesh = basis.mesh
-        self.facets = basis._facet_list() if basis._is_facet else None
+        self.entities = None if basis._kind == "cell" else np.asarray(basis._entity_list())
         self.side = basis._side
         self.intorder = basis.intorder
         self.nitems = basis.nelems
@@ -62,20 +63,20 @@ class QuadratureSignature:
             return NotImplemented
         if self is other:
             return True
-        if (self.kind, self.side, self.intorder, self.nitems, self.nqp) != (
-                other.kind, other.side, other.intorder, other.nitems, other.nqp):
+        if (self.kind, self.intorder, self.nitems, self.nqp) != (
+                other.kind, other.intorder, other.nitems, other.nqp):
             return False
         if self.mesh is not other.mesh:
             return False
-        if self.facets is not None and not np.array_equal(self.facets, other.facets):
+        if self.entities is not None and not np.array_equal(self.entities, other.entities):
             return False
         return True
 
     def __hash__(self):
-        return hash((self.kind, id(self.mesh), self.side, self.intorder, self.nitems, self.nqp))
+        return hash((self.kind, id(self.mesh), self.intorder, self.nitems, self.nqp))
 
     def __repr__(self):
-        items = "elements" if self.kind == "cell" else "facets" + (", side 1" if self.side else "")
+        items = {"cell": "elements", "facet": "facets" + (", side 1" if self.side else ""), "edge": "edges"}[self.kind]
         return (f"{self.kind} quadrature on {type(self.mesh).__name__} (id {id(self.mesh):#x}), "
                 f"{self.nitems} {items}, intorder {self.intorder}, {self.nqp} points")
 
@@ -223,7 +224,7 @@ class _ExprNode:
             b = self.basis
             col = Collector(b)
             key, build = col.bind(self.args)
-            ckey = (b._is_facet, b.mesh._dim, b.mesh._gdim, key)
+            ckey = (b._kind, b.mesh._dim, b.mesh._gdim, key)
             hit = self._compiled.get(ckey)
             if hit is None:
                 expr = col.trace(self, build)
@@ -556,7 +557,7 @@ class Collector:
     def trace(self, node, build):
         from .forms import FormExtraParams
         vb = self.vbasis
-        w = FormExtraParams(vb.mesh._gdim, vb._is_facet, build(), vb.mesh._dim)
+        w = FormExtraParams(vb.mesh._gdim, vb._kind, build(), vb.mesh._dim)
         out = node.fn(w)
         if isinstance(out, (tuple, list)) and out and all(isinstance(o, Expr) for o in out):
             out = as_expr(list(out))

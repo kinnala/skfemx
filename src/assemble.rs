@@ -2,8 +2,9 @@
 
 use crate::element::{Element, MapKind, Sparsity};
 use crate::form::{CompiledForm, FormKind, Term};
-pub use crate::geometry::QTable;
+pub use crate::geometry::{QTable, TabKind};
 use crate::geometry::{push_forward, GeoTab, Geom, Needs};
+use crate::refcell::CellType;
 use crate::mesh::{Dofs, Mesh, NONE};
 use crate::quadrature::{cell_rule, facet_rule};
 use crate::partition::{Partition, Plan, SyncPtr};
@@ -14,15 +15,28 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 const CHUNK: usize = 128;
 
+/// What a basis integrates over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemKind {
+    Cell,
+    Facet,
+    /// edges of 3D cells (scikit-fem's `EdgeBasis`)
+    Edge,
+}
+
 #[derive(Debug)]
 pub struct Basis {
     pub mesh: Arc<Mesh>,
     pub elem: Arc<Element>,
     pub dofs: Arc<Dofs>,
     pub order: usize,
-    /// integration items: (cell, local facet or NONE)
+    pub kind: ItemKind,
+    /// integration items: (cell, quadrature table; `NONE` on cell bases,
+    /// meaning table 0). The table of a facet or edge item says which local
+    /// entity of the cell it is (see `geometry::TabKind`).
     pub items: Vec<(usize, usize)>,
-    pub facets: Option<Vec<usize>>,
+    /// facet and edge bases: the global facet (edge) of each item
+    pub entities: Option<Vec<usize>>,
     /// facet bases: the side of the facets (0: `f2t[0]`, 1: `f2t[1]`)
     pub side: usize,
     pub tables: Vec<QTable>,
@@ -33,14 +47,28 @@ pub struct Basis {
     pub partition: OnceLock<Partition>,
 }
 
+/// Facet parametrisation scale `sqrt(det(A^T A))` of local facet `lf`.
+fn facet_scale(cell: CellType, lf: usize) -> f64 {
+    let (_, cols) = cell.facet_param(lf);
+    if cols.is_empty() {
+        1.0
+    } else if cols.len() == 1 {
+        norm(&cols[0])
+    } else {
+        let g11 = dot(&cols[0], &cols[0]);
+        let g22 = dot(&cols[1], &cols[1]);
+        let g12 = dot(&cols[0], &cols[1]);
+        (g11 * g22 - g12 * g12).sqrt()
+    }
+}
+
 impl Basis {
     pub fn new(mesh: Arc<Mesh>, elem: Arc<Element>, order: Option<usize>, facets: Option<Vec<usize>>) -> Result<Basis, String> {
         Basis::with_side(mesh, elem, order, facets, 0)
     }
 
-    /// A facet basis integrating on side `side` of the facets (1: the
-    /// element `f2t[1]`, which interior facets only have).
-    pub fn with_side(mesh: Arc<Mesh>, elem: Arc<Element>, order: Option<usize>, facets: Option<Vec<usize>>, side: usize) -> Result<Basis, String> {
+    /// The default integration order and the DOFs, after checking the cell.
+    fn setup(mesh: &Mesh, elem: &Element, order: Option<usize>) -> Result<(usize, Arc<Dofs>), String> {
         if elem.cell != mesh.cell {
             return Err(format!(
                 "element cell type '{}' does not match mesh cell type '{}'",
@@ -53,83 +81,193 @@ impl Basis {
             if c.scalar.cell.is_simplex() { c.scalar.degree } else { c.scalar.degree * c.scalar.cell.dim() }
         };
         let maxdeg = elem.comps.iter().map(tdeg).max().unwrap();
-        let order = order.unwrap_or(2 * maxdeg);
-        let dofs = Arc::new(Dofs::new(&mesh, &elem));
+        Ok((order.unwrap_or(2 * maxdeg), Arc::new(Dofs::new(mesh, elem))))
+    }
+
+    /// A basis of `kind` with the given items and tables (no cached
+    /// patterns or partition yet).
+    fn from_items(base: (Arc<Mesh>, Arc<Element>, Arc<Dofs>, usize), kind: ItemKind, items: Vec<(usize, usize)>, entities: Option<Vec<usize>>, side: usize, tables: Vec<QTable>) -> Basis {
+        let (mesh, elem, dofs, order) = base;
+        Basis { mesh, elem, dofs, order, kind, items, entities, side, tables, patterns: Mutex::new(HashMap::new()), partition: OnceLock::new() }
+    }
+
+    /// A facet basis integrating on side `side` of the facets (1: the
+    /// element `f2t[1]`, which interior facets only have). The points of
+    /// side 1 are those of side 0 in the same order, and the normal is that
+    /// of side 0 (the outward normal of `f2t[0]`), as in scikit-fem, so that
+    /// bases of both sides can be combined in one form.
+    pub fn with_side(mesh: Arc<Mesh>, elem: Arc<Element>, order: Option<usize>, facets: Option<Vec<usize>>, side: usize) -> Result<Basis, String> {
+        let (order, dofs) = Basis::setup(&mesh, &elem, order)?;
         let cell = mesh.cell;
-        let (items, tables) = match &facets {
-            None => {
-                let r = cell_rule(cell, order);
-                (
-                    (0..mesh.nelems()).map(|e| (e, NONE)).collect(),
-                    vec![QTable { points: r.points, weights: r.weights, nref: [0.0; 3] }],
-                )
-            }
-            Some(fs) => {
-                let topo = mesh.topo();
-                let mut items = Vec::with_capacity(fs.len());
-                for &f in fs {
-                    if f >= topo.nfacets() {
-                        return Err(format!("facet index {f} out of range"));
-                    }
-                    if side > 1 || topo.f2t[f][side] == NONE {
-                        return Err(format!("facet {f} has no side {side}"));
-                    }
-                    items.push((topo.f2t[f][side], topo.f2t_local[f][side]));
-                }
-                let r = facet_rule(cell.facet_type(), order);
-                let mut tables = vec![];
-                for lf in 0..cell.nfacets() {
-                    let (a, cols) = cell.facet_param(lf);
-                    // sqrt(det(A^T A))
-                    let scale = if cols.is_empty() {
-                        1.0
-                    } else if cols.len() == 1 {
-                        norm(&cols[0])
-                    } else {
-                        let g11 = dot(&cols[0], &cols[0]);
-                        let g22 = dot(&cols[1], &cols[1]);
-                        let g12 = dot(&cols[0], &cols[1]);
-                        (g11 * g22 - g12 * g12).sqrt()
-                    };
-                    let points = r
-                        .points
-                        .iter()
-                        .map(|s| {
-                            let mut x = a;
-                            for (i, c) in cols.iter().enumerate() {
-                                for d in 0..3 {
-                                    x[d] += s[i] * c[d];
-                                }
-                            }
-                            x
-                        })
-                        .collect();
-                    let weights = r.weights.iter().map(|w| w * scale).collect();
-                    tables.push(QTable { points, weights, nref: cell.facet_normal(lf) });
-                }
-                (items, tables)
-            }
+        let Some(fs) = facets else {
+            let r = cell_rule(cell, order);
+            let items = (0..mesh.nelems()).map(|e| (e, NONE)).collect();
+            let tables = vec![QTable::cell(r.points, r.weights)];
+            return Ok(Basis::from_items((mesh, elem, dofs, order), ItemKind::Cell, items, None, 0, tables));
         };
-        Ok(Basis { mesh, elem, dofs, order, items, facets, side, tables, patterns: Mutex::new(HashMap::new()), partition: OnceLock::new() })
+        let topo = mesh.topo();
+        for &f in &fs {
+            if f >= topo.nfacets() {
+                return Err(format!("facet index {f} out of range"));
+            }
+            if side > 1 || topo.f2t[f][side] == NONE {
+                return Err(format!("facet {f} has no side {side}"));
+            }
+        }
+        let r = facet_rule(cell.facet_type(), order);
+        // side 0: one table per local facet
+        let mut tables = vec![];
+        for lf in 0..cell.nfacets() {
+            let (a, cols) = cell.facet_param(lf);
+            let scale = facet_scale(cell, lf);
+            let points = r
+                .points
+                .iter()
+                .map(|s| {
+                    let mut x = a;
+                    for (i, c) in cols.iter().enumerate() {
+                        for d in 0..3 {
+                            x[d] += s[i] * c[d];
+                        }
+                    }
+                    x
+                })
+                .collect();
+            let weights = r.weights.iter().map(|w| w * scale).collect();
+            tables.push(QTable { points, weights, nref: cell.facet_normal(lf), kind: TabKind::Facet { lf, flip: false } });
+        }
+        if side == 0 {
+            let items = fs.iter().map(|&f| (topo.f2t[f][0], topo.f2t_local[f][0])).collect();
+            return Ok(Basis::from_items((mesh, elem, dofs, order), ItemKind::Facet, items, Some(fs), 0, tables));
+        }
+        // side 1: the points of side 0 mapped through the shared facet
+        // vertices into the second element (exact: the reference facets
+        // correspond affinely, or bilinearly for squares, through their
+        // vertices), one table per local facet of side 0 and vertex map
+        let side0 = tables;
+        let nvc = cell.nverts();
+        let mut keys: HashMap<(usize, [usize; 4]), usize> = HashMap::new();
+        let mut tables: Vec<QTable> = vec![];
+        let mut items = Vec::with_capacity(fs.len());
+        let (mut vals, mut grads) = (vec![0.0; nvc], vec![[0.0; 3]; nvc]);
+        let rv = cell.vertices();
+        for &f in &fs {
+            let (e0, lf0, e1, lf1) = (topo.f2t[f][0], topo.f2t_local[f][0], topo.f2t[f][1], topo.f2t_local[f][1]);
+            let (t0, t1) = (mesh.cell_vertices(e0), mesh.cell_vertices(e1));
+            // local vertex in e1 of each local vertex of e0 on the facet
+            let mut map = [NONE; 4];
+            for (k, &i) in cell.facets()[lf0].iter().enumerate() {
+                map[k] = t1.iter().position(|&v| v == t0[i]).expect("conforming facet");
+            }
+            let ti = *keys.entry((lf0, map)).or_insert_with(|| {
+                let fv0 = cell.facets()[lf0];
+                let points = side0[lf0]
+                    .points
+                    .iter()
+                    .map(|x0| {
+                        cell.geom_basis(x0, &mut vals, &mut grads);
+                        let mut x1 = [0.0; 3];
+                        for (k, &i) in fv0.iter().enumerate() {
+                            for d in 0..3 {
+                                x1[d] += vals[i] * rv[map[k]][d];
+                            }
+                        }
+                        x1
+                    })
+                    .collect();
+                let scale = facet_scale(cell, lf1);
+                let weights = r.weights.iter().map(|w| w * scale).collect();
+                tables.push(QTable { points, weights, nref: cell.facet_normal(lf1), kind: TabKind::Facet { lf: lf1, flip: true } });
+                tables.len() - 1
+            });
+            items.push((e1, ti));
+        }
+        Ok(Basis::from_items((mesh, elem, dofs, order), ItemKind::Facet, items, Some(fs), 1, tables))
+    }
+
+    /// An edge basis (3D meshes): the given edges, each integrated in one
+    /// of its elements (the last in scikit-fem's order: of the elements with
+    /// the edge as their highest local edge, the highest), from vertex
+    /// `edges[e][0]` to `edges[e][1]`; `ori[i] == 1` reverses the tangent.
+    pub fn on_edges(mesh: Arc<Mesh>, elem: Arc<Element>, order: Option<usize>, edges: Vec<usize>, ori: Option<Vec<u8>>) -> Result<Basis, String> {
+        let (order, dofs) = Basis::setup(&mesh, &elem, order)?;
+        let cell = mesh.cell;
+        if cell.dim() != 3 {
+            return Err("EdgeBasis requires a mesh with three-dimensional elements; use FacetBasis for the edges of a \
+                        two-dimensional mesh."
+                .into());
+        }
+        if ori.as_ref().is_some_and(|o| o.len() != edges.len()) {
+            return Err("edge orientations have the wrong length".into());
+        }
+        let topo = mesh.topo();
+        let nec = cell.nedges();
+        if edges.iter().any(|&e| e >= topo.edges.len()) {
+            return Err("edge index out of range".into());
+        }
+        let mut parent = vec![(NONE, NONE); topo.edges.len()];
+        for le in 0..nec {
+            for e in 0..mesh.nelems() {
+                parent[topo.t2e[e * nec + le]] = (e, le);
+            }
+        }
+        let r = facet_rule(crate::refcell::FacetType::Line, order);
+        let rv = cell.vertices();
+        let mut keys: HashMap<(usize, bool, bool), usize> = HashMap::new();
+        let mut tables: Vec<QTable> = vec![];
+        let mut items = Vec::with_capacity(edges.len());
+        for (i, &ed) in edges.iter().enumerate() {
+            let (e, le) = parent[ed];
+            let ev = cell.edges()[le];
+            let swap = mesh.cell_vertices(e)[ev[0]] != topo.edges[ed][0];
+            let rev = ori.as_ref().is_some_and(|o| o[i] == 1);
+            let ti = *keys.entry((le, swap, rev)).or_insert_with(|| {
+                let (a, b) = if swap { (rv[ev[1]], rv[ev[0]]) } else { (rv[ev[0]], rv[ev[1]]) };
+                let tref = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                let points = r.points.iter().map(|s| [a[0] + s[0] * tref[0], a[1] + s[0] * tref[1], a[2] + s[0] * tref[2]]).collect();
+                let tsign = if rev { -1.0 } else { 1.0 };
+                tables.push(QTable { points, weights: r.weights.clone(), nref: [0.0; 3], kind: TabKind::Edge { tref, tsign } });
+                tables.len() - 1
+            });
+            items.push((e, ti));
+        }
+        if tables.is_empty() {
+            // no edges: a table for the number of points
+            let pts = r.points.iter().map(|s| [s[0], 0.0, 0.0]).collect();
+            tables.push(QTable { points: pts, weights: r.weights.clone(), nref: [0.0; 3], kind: TabKind::Edge { tref: [1.0, 0.0, 0.0], tsign: 1.0 } });
+        }
+        Ok(Basis::from_items((mesh, elem, dofs, order), ItemKind::Edge, items, Some(edges), 0, tables))
     }
 
     pub fn nq(&self) -> usize {
         self.tables[0].points.len()
     }
     pub fn table(&self, item: usize) -> usize {
-        let lf = self.items[item].1;
-        if lf == NONE {
+        let ti = self.items[item].1;
+        if ti == NONE {
             0
         } else {
-            lf
+            ti
         }
     }
     pub fn is_facet(&self) -> bool {
-        self.facets.is_some()
+        self.kind == ItemKind::Facet
     }
-    /// Check that two bases integrate over the same points.
+    /// Two bases integrate over the same points (in the same order): the
+    /// same mesh, order, kind and integration entities, whichever side of
+    /// the facets each takes its traces from.
     pub fn compatible(&self, other: &Basis) -> bool {
-        Arc::ptr_eq(&self.mesh, &other.mesh) && self.order == other.order && self.items == other.items
+        Arc::ptr_eq(&self.mesh, &other.mesh)
+            && self.order == other.order
+            && self.kind == other.kind
+            && match self.kind {
+                ItemKind::Cell => self.items == other.items,
+                _ => self.entities == other.entities,
+            }
+    }
+    /// The same cells and tables item by item (not only the same points).
+    pub fn same_items(&self, other: &Basis) -> bool {
+        std::ptr::eq(self, other) || (self.items == other.items && self.side == other.side && self.kind == other.kind)
     }
 }
 
@@ -185,6 +323,8 @@ fn geometry(basis: &Basis, items: &[usize], gtabs: &[GeoTab], needs: Needs, g: &
 #[derive(Default)]
 struct Scratch {
     geom: Geom,
+    /// geometry of the other item sets (see `other_items`)
+    ogeom: Vec<Geom>,
     ug: Vec<Vec<[f64; 3]>>,
     vg: Vec<Vec<[f64; 3]>>,
     fg: Vec<Vec<Vec<[f64; 3]>>>,
@@ -411,14 +551,28 @@ fn build_groups(form: &CompiledForm, uelem: &Element, velem: &Element, ul: &Layo
 /// What the geometry has to provide for a form on a basis.
 fn needs_of(form: &CompiledForm, bases: &[&Basis]) -> Needs {
     let full = bases.iter().any(|b| b.elem.comps.iter().any(|c| c.map() != MapKind::Identity));
-    let facet = bases[0].is_facet();
+    let cell = bases[0].kind == ItemKind::Cell;
     Needs {
         full,
         tangent: form.uses(|t| matches!(t, Term::T(_))),
-        cell_normal: !facet && form.uses(|t| matches!(t, Term::N(_))),
+        cell_normal: cell && form.uses(|t| matches!(t, Term::N(_))),
         facet_sign: false,
         hess: false,
     }
+}
+
+/// The index in `others` of the geometry of the items of `b` (added if new),
+/// or `NONE` if `b` has the items of the test basis `v`.
+fn other_items<'a>(others: &mut Vec<Prepared<'a>>, b: &'a Basis, v: &Basis, needs: Needs) -> usize {
+    if b.same_items(v) {
+        return NONE;
+    }
+    if let Some(i) = others.iter().position(|p| p.basis.same_items(b)) {
+        return i;
+    }
+    // gradients only (and the Jacobian for non-identity maps)
+    others.push(Prepared { basis: b, gtabs: geom_tables(b, false), needs: Needs { full: needs.full, ..Default::default() } });
+    others.len() - 1
 }
 
 pub fn assemble(
@@ -453,7 +607,9 @@ pub fn assemble_with(
     cache: bool,
 ) -> Result<Assembled, String> {
     if !ubasis.compatible(vbasis) {
-        return Err("trial and test bases must share the mesh, integration order and facets".into());
+        return Err("trial and test bases must share the mesh, the integration order and the integration items \
+                    (cells, facets or edges)"
+            .into());
     }
     for f in fields {
         if !Arc::ptr_eq(&f.basis.mesh, &vbasis.mesh) {
@@ -493,11 +649,12 @@ pub fn assemble_with(
     }
     let mesh = &vbasis.mesh;
     let (gdim, tdim) = (mesh.gdim, mesh.tdim());
-    if form.uses(|t| matches!(t, Term::N(_))) && !vbasis.is_facet() && gdim != tdim + 1 {
+    let kind = vbasis.kind;
+    if form.uses(|t| matches!(t, Term::N(_))) && kind != ItemKind::Facet && !(kind == ItemKind::Cell && gdim == tdim + 1) {
         return Err("w.n is only available on a FacetBasis, or on curves in 2D and surfaces in 3D".into());
     }
-    if form.uses(|t| matches!(t, Term::T(_))) && (vbasis.is_facet() || tdim != 1 || gdim == 1) {
-        return Err("w.t is only available on cell bases of curves in 2D and 3D".into());
+    if form.uses(|t| matches!(t, Term::T(_))) && kind != ItemKind::Edge && !(kind == ItemKind::Cell && tdim == 1 && gdim > 1) {
+        return Err("w.t is only available on an EdgeBasis and on cell bases of curves in 2D and 3D".into());
     }
     for (role, b) in [(0u8, ubasis), (1u8, vbasis)] {
         for o in &form.outputs {
@@ -530,12 +687,25 @@ pub fn assemble_with(
     // reference tables per quadrature table
     let urt: Vec<RefTab> = ubasis.tables.iter().map(|t| ref_tables(&ubasis.elem, t)).collect();
     let vrt: Vec<RefTab> = vbasis.tables.iter().map(|t| ref_tables(&vbasis.elem, t)).collect();
+    // A field is evaluated on its own basis' items if that basis has the
+    // same points as the test basis (e.g. the other side of the facets),
+    // otherwise on the items of the test basis (traces of cell fields).
+    let fbases: Vec<&Basis> = fields
+        .iter()
+        .map(|f| if f.basis.compatible(vbasis) { f.basis } else { vbasis })
+        .collect();
     let frt: Vec<Vec<RefTab>> = fields
         .iter()
-        .map(|f| vbasis.tables.iter().map(|t| ref_tables(&f.basis.elem, t)).collect())
+        .zip(&fbases)
+        .map(|(f, eb)| eb.tables.iter().map(|t| ref_tables(&f.basis.elem, t)).collect())
         .collect();
     let needs = needs_of(form, &[vbasis, ubasis]);
     let prep = Prepared { basis: vbasis, gtabs: geom_tables(vbasis, needs.hess), needs };
+    // the other item sets (of the trial basis and of fields): their geometry
+    // is computed separately; `other_of[b]` indexes `others`
+    let mut others: Vec<Prepared> = vec![];
+    let uother = other_items(&mut others, ubasis, vbasis, needs);
+    let fother: Vec<usize> = fbases.iter().map(|&b| other_items(&mut others, b, vbasis, needs)).collect();
 
     let (ulay, vlay) = (Layout::new(&ubasis.elem), Layout::new(&vbasis.elem));
     let groups = build_groups(form, &ubasis.elem, &vbasis.elem, &ulay, &vlay)?;
@@ -559,11 +729,17 @@ pub fn assemble_with(
             }
             return 0.0;
         }
-        let Scratch { geom, ug, vg, fg, regs, tv, tu, k, h, kg, cv } = sc;
+        let Scratch { geom, ogeom, ug, vg, fg, regs, tv, tu, k, h, kg, cv } = sc;
         geometry(prep.basis, items, &prep.gtabs, prep.needs, geom);
         let geom = &*geom;
+        ogeom.resize_with(others.len(), Geom::default);
+        for (o, g) in others.iter().zip(ogeom.iter_mut()) {
+            geometry(o.basis, items, &o.gtabs, o.needs, g);
+        }
+        let ogeom = &*ogeom;
+        let geom_of = |i: usize| if i == NONE { geom } else { &ogeom[i] };
         // the maps were checked above: push_forward cannot fail here
-        phys_grads(&ubasis.elem, &urt, ubasis, items, geom, ug).unwrap();
+        phys_grads(&ubasis.elem, &urt, ubasis, items, geom_of(uother), ug).unwrap();
         let ug = &*ug;
         let vg = if std::ptr::eq(ubasis, vbasis) {
             ug
@@ -572,8 +748,8 @@ pub fn assemble_with(
             &*vg
         };
         fg.resize(fields.len(), vec![]);
-        for ((f, rt), g) in fields.iter().zip(&frt).zip(fg.iter_mut()) {
-            phys_grads(&f.basis.elem, rt, vbasis, items, geom, g).unwrap();
+        for (i, ((f, rt), g)) in fields.iter().zip(&frt).zip(fg.iter_mut()).enumerate() {
+            phys_grads(&f.basis.elem, rt, fbases[i], items, geom_of(fother[i]), g).unwrap();
         }
         let fg = &*fg;
         let len = items.len() * nq;
@@ -609,10 +785,11 @@ pub fn assemble_with(
                 let ns = elem.comps[c as usize].scalar.nbfun();
                 let nb = fb.dofs.nbfun;
                 out.fill(0.0);
+                let eb = fbases[f as usize];
                 for (r, &it) in items.iter().enumerate() {
-                    let cell = vbasis.items[it].0;
+                    let cell = eb.items[it].0;
                     let edofs = &fb.dofs.element_dofs[cell * nb..(cell + 1) * nb];
-                    let rv = &frt[f as usize][vbasis.table(it)].vals[c as usize];
+                    let rv = &frt[f as usize][eb.table(it)].vals[c as usize];
                     for (j, ld) in elem.local.iter().enumerate() {
                         if ld.comp != c as usize || ld.k != k as usize {
                             continue;
@@ -682,7 +859,7 @@ pub fn assemble_with(
         };
         let tab_trial = |elem: &Element, lay: &Layout, rt: &[RefTab], gr: &Vec<Vec<[f64; 3]>>, it: usize, r: usize, t: usize, out: &mut Vec<f64>| {
             let (c, ns, nrows, _) = entry(elem, lay, it, t);
-            let rv = &rt[vbasis.table(it)].vals[c][..nq * ns];
+            let rv = &rt[ubasis.table(it)].vals[c][..nq * ns];
             let g = &gr[c][r * nq * ns..(r + 1) * nq * ns];
             out.resize(nd_all * nq * nrows, 0.0);
             if lay.tabs[t].1.is_none() {
@@ -836,7 +1013,7 @@ pub fn assemble_with(
         &vbasis.dofs.element_dofs[e * nv..(e + 1) * nv]
     };
     let udofs = |it: usize| {
-        let e = vbasis.items[it].0;
+        let e = ubasis.items[it].0;
         &ubasis.dofs.element_dofs[e * nu..(e + 1) * nu]
     };
     let run_items = |items: &[usize], sink: &mut dyn FnMut(usize, &[f64])| {
@@ -982,19 +1159,19 @@ pub struct QGeometry {
     pub h: Vec<f64>,
     /// facet normals (facet bases) or cell normals (curves in 2D, surfaces in 3D)
     pub n: Option<Vec<f64>>,
-    /// unit tangents of curves (cell bases)
+    /// unit tangents of curves (cell bases) and of edges (edge bases)
     pub t: Option<Vec<f64>>,
 }
 
 pub fn quadrature_geometry(basis: &Basis) -> QGeometry {
     let (gdim, tdim) = (basis.mesh.gdim, basis.mesh.tdim());
-    let facet = basis.is_facet();
+    let cell = basis.kind == ItemKind::Cell;
     let needs = Needs {
-        cell_normal: !facet && gdim == tdim + 1,
-        tangent: !facet && tdim == 1 && gdim > 1,
+        cell_normal: cell && gdim == tdim + 1,
+        tangent: basis.kind == ItemKind::Edge || (cell && tdim == 1 && gdim > 1),
         ..Default::default()
     };
-    let has_n = facet || needs.cell_normal;
+    let has_n = basis.is_facet() || needs.cell_normal;
     let gtabs = geom_tables(basis, false);
     let (ni, nq) = (basis.items.len(), basis.nq());
     let par = ni > CHUNK && crate::parallel_threads() > 1;

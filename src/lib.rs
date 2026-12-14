@@ -11,6 +11,7 @@ pub mod mesh;
 pub mod model_kernels;
 pub mod numbering;
 pub mod partition;
+pub mod probe;
 pub mod quadrature;
 pub mod sample;
 pub mod refcell;
@@ -347,12 +348,31 @@ struct PyBasis {
 
 #[pymethods]
 impl PyBasis {
+    /// Basis(mesh, element, intorder=None, facets=None, side=0, edges=None,
+    /// edge_ori=None): a cell basis, a facet basis on `facets` (side 1: the
+    /// traces of the second element, at the points and with the normals of
+    /// side 0) or an edge basis on `edges` (3D; `edge_ori` reverses tangents).
     #[new]
-    #[pyo3(signature = (mesh, element, intorder=None, facets=None, side=0))]
-    fn new(py: Python<'_>, mesh: &PyMesh, element: &str, intorder: Option<usize>, facets: Option<Vec<usize>>, side: usize) -> PyResult<Self> {
+    #[pyo3(signature = (mesh, element, intorder=None, facets=None, side=0, edges=None, edge_ori=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        py: Python<'_>,
+        mesh: &PyMesh,
+        element: &str,
+        intorder: Option<usize>,
+        facets: Option<Vec<usize>>,
+        side: usize,
+        edges: Option<Vec<usize>>,
+        edge_ori: Option<Vec<u8>>,
+    ) -> PyResult<Self> {
         let elem = Arc::new(Element::parse(element).map_err(err)?);
         let m = Arc::clone(&mesh.inner);
-        let b = py.detach(|| Basis::with_side(m, elem, intorder, facets, side)).map_err(err)?;
+        let b = py
+            .detach(|| match edges {
+                Some(e) => Basis::on_edges(m, elem, intorder, e, edge_ori),
+                None => Basis::with_side(m, elem, intorder, facets, side),
+            })
+            .map_err(err)?;
         Ok(PyBasis { inner: Arc::new(b) })
     }
     /// Facet bases: (outward normals (nitems, nq, gdim), global orientation
@@ -397,13 +417,22 @@ impl PyBasis {
         Ok(numpy::ndarray::Array3::from_shape_vec((no, ni, nq), v).unwrap().into_pyarray(py))
     }
     /// Reference quadrature (scikit-fem's `basis.X`, `basis.W`): points
-    /// `(tdim, nq)` and weights of the cell rule, or of the facet rule in
-    /// facet reference coordinates `(tdim - 1, nq)` on facet bases.
+    /// `(tdim, nq)` and weights of the cell rule, of the facet rule in
+    /// facet reference coordinates `(tdim - 1, nq)` on facet bases, of the
+    /// rule on [0, 1] `(1, nq)` on edge bases.
     fn reference_quadrature<'py>(&self, py: Python<'py>) -> (Bound<'py, PyArray2<f64>>, Bound<'py, PyArray1<f64>>) {
         let b = &self.inner;
         let cell = b.mesh.cell;
-        let r = if b.is_facet() { quadrature::facet_rule(cell.facet_type(), b.order) } else { quadrature::cell_rule(cell, b.order) };
-        let d = if b.is_facet() { cell.dim() - 1 } else { cell.dim() };
+        let r = match b.kind {
+            assemble::ItemKind::Cell => quadrature::cell_rule(cell, b.order),
+            assemble::ItemKind::Facet => quadrature::facet_rule(cell.facet_type(), b.order),
+            assemble::ItemKind::Edge => quadrature::facet_rule(refcell::FacetType::Line, b.order),
+        };
+        let d = match b.kind {
+            assemble::ItemKind::Cell => cell.dim(),
+            assemble::ItemKind::Facet => cell.dim() - 1,
+            assemble::ItemKind::Edge => 1,
+        };
         let nq = r.points.len();
         let mut x = vec![0.0; d * nq];
         for (q, p) in r.points.iter().enumerate() {
@@ -473,6 +502,31 @@ impl PyBasis {
         let g: Vec<i64> = fd.iter().map(|x| x.0 as i64).collect();
         let l: Vec<i64> = fd.iter().map(|x| x.1 as i64).collect();
         Ok((g.into_pyarray(py), l.into_pyarray(py)))
+    }
+    /// probes(points (gdim, npts)) -> SparseMatrix (ncomp * npts, N): the
+    /// values of the basis functions at the points (scikit-fem's
+    /// `CellBasis.probes`), rows `c * npts + p` for scalar component `c`.
+    fn probes(&self, py: Python<'_>, points: PyReadonlyArray2<f64>) -> PyResult<PySparse> {
+        let a = points.as_array();
+        let g = self.inner.mesh.gdim;
+        if a.shape()[0] != g {
+            return Err(err(format!("points must have shape ({g}, npts)")));
+        }
+        let pts: Vec<[f64; 3]> = (0..a.shape()[1])
+            .map(|j| {
+                let mut x = [0.0; 3];
+                for d in 0..g {
+                    x[d] = a[[d, j]];
+                }
+                x
+            })
+            .collect();
+        let b = Arc::clone(&self.inner);
+        let ncols = b.dofs.n;
+        let csr = py
+            .detach(move || probe::probes(&b, &pts).map(|(n, r, c, v)| Csr::from_triplets(n, ncols, &r, &c, &v)))
+            .map_err(err)?;
+        Ok(PySparse::wrap(csr))
     }
     /// Dofs of the given vertices, edges (3D), facets and elements (each
     /// entity alone, not its closure): (global dofs, local dof index of each).

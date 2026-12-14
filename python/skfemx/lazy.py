@@ -1,4 +1,4 @@
-"""Lazy matrices, vectors and dof sets, plus asm/condense/solve/bmat.
+"""Lazy matrices, vectors and dof sets, plus condense/solve/bmat.
 
 Nothing is assembled when these objects are built. ``solve`` (or an explicit
 ``.evaluate()`` / conversion to numpy or scipy) walks the graph, assembles in
@@ -394,11 +394,6 @@ def as_lazy_dofs(D):
 
 
 # ----------------------------------------------------- assembly & solving --
-
-def asm(form, *bases, **kwargs):
-    """Lazy assembly, as ``skfem.asm``."""
-    return form.assemble(*bases, **kwargs)
-
 
 def condense(A, b=None, x=None, I=None, D=None, expand=True):
     """Eliminate dofs lazily. Returns ``(A_II, b_I, x, I)`` (as scikit-fem with

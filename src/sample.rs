@@ -36,7 +36,7 @@ pub fn sample(basis: &Basis, x: Option<&[f64]>, xi: &[[f64; 3]], elems: &[usize]
     if let Some(c) = elem.comps.iter().find(|c| c.map() != crate::element::MapKind::Identity) {
         return Err(format!("the {:?} map is not implemented yet", c.map()));
     }
-    let tab = QTable { points: xi.to_vec(), weights: vec![0.0; nloc], nref: [0.0; 3] };
+    let tab = QTable::cell(xi.to_vec(), vec![0.0; nloc]);
     let gtab = GeoTab::new(mesh, xi, false);
     let mut geom = Geom::default();
     let need_geom = !mesh.affine() || (grads && x.is_some());

@@ -87,6 +87,18 @@ out["qdata elemental"] = h(fx.Functional(lambda w: trace(w.s) ** 2).elemental(bq
 out["qdata geometry"] = h(bq.global_coordinates(), bq.dx, bq.mesh_parameters())
 bs = fx.Basis(bq.mesh, fx.ElementTetP2())
 out["qdata project"] = h(bs.project(bq.interpolate(lambda w: w.s[0, 1], s=S)))
+# interior facets: cross-side assembly (b0 @ b1), fields from the other side, edges
+mt = fx.MeshTet.init_tensor(xg, xg, xg)
+ib = [fx.InteriorFacetBasis(mt, fx.ElementTetP2(), side=i) for i in (0, 1)]
+dg = fx.BilinearForm(lambda u1, u2, v1, v2, w: (u1 - u2) * (v1 - v2) / w.h
+                     - 0.5 * dot(grad(u1) + grad(u2), w.n) * (v1 - v2))
+out["interior facets b0 @ b1"] = mat(dg.assemble(ib[0] @ ib[1]).evaluate())
+xs = np.sin(np.arange(ib[0].N) * 0.41)
+jmp = fx.Functional(lambda w: w.h * dot(grad(w.u1) - grad(w.u2), w.n) ** 2)
+out["interior facets jump elemental"] = h(jmp.elemental(ib[0], u1=ib[0].interpolate(xs), u2=ib[1].interpolate(xs)))
+mp = mt.with_paths({"diag": lambda x: np.isclose(x[0], x[1])})
+eb = fx.EdgeBasis(mp, fx.ElementTetP2(), edges="diag")
+out["edge basis matrix"] = mat(fx.BilinearForm(lambda u, v, w: dot(grad(u), w.t) * dot(grad(v), w.t) + u * v).assemble(eb).evaluate())
 print("RESULT " + json.dumps(out))
 '''
 

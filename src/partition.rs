@@ -327,7 +327,7 @@ impl Plan {
         let nitems = vbasis.items.len();
         let par = nitems * nu * nv >= 1 << 16 && crate::parallel_threads() > 1;
         let ud = |it: usize| {
-            let e = vbasis.items[it].0;
+            let e = ubasis.items[it].0;
             &ubasis.dofs.element_dofs[e * nu..(e + 1) * nu]
         };
         let vd = |it: usize| {
