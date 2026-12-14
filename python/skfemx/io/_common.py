@@ -94,6 +94,11 @@ def _to_mesh(d):
                                for k, v in d["boundaries"].items()})
     if d.get("subdomains"):
         m = m.with_subdomains({k: np.asarray(v) for k, v in d["subdomains"].items()})
+    if d.get("paths"):
+        oris = d.get("path_orientations") or {}
+        from ..mesh import _Oriented
+        m = m.with_paths({k: (_Oriented(v, oris[k]) if k in oris else np.asarray(v))
+                          for k, v in d["paths"].items()})
     return m
 
 

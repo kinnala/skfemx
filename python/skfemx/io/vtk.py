@@ -2,8 +2,9 @@
 base64 binary, appended raw/base64, zlib-compressed), read and written by the
 Rust core.
 
-Named boundaries and subdomains are written as scikit-fem's integer cell
-data (``skfem:b:<name>``, ``skfem:s:<name>``) so that scikit-fem reads them;
+Named boundaries, subdomains and paths are written as scikit-fem's integer
+cell data (``skfem:b:<name>``, ``skfem:s:<name>``, ``skfem:p:<name>``; the
+direction of oriented paths is not stored) so that scikit-fem reads them;
 ``gmsh:physical`` / ``CellEntityIds`` and the scikit-fem encoding are
 recognized when reading.
 """

@@ -107,11 +107,28 @@ impl PyMesh {
     }
 
     /// Uniformly refined `n` times; quadratic meshes through their linear
-    /// mesh (straight new nodes) unless `curved`.
-    #[pyo3(signature = (n, curved=false))]
-    fn refined(&self, py: Python<'_>, n: usize, curved: bool) -> PyMesh {
+    /// mesh (straight new nodes) unless `curved`. Tags are carried over,
+    /// except the kinds skipped.
+    #[pyo3(signature = (n, curved=false, skip_boundaries=false, skip_subdomains=false, skip_paths=false))]
+    fn refined(&self, py: Python<'_>, n: usize, curved: bool, skip_boundaries: bool, skip_subdomains: bool, skip_paths: bool) -> PyMesh {
         let inner = py.detach(|| {
             let mut m = Arc::clone(&self.inner);
+            if skip_boundaries || skip_subdomains || skip_paths {
+                let mut stripped = (*m).clone();
+                let t = &mut stripped.tags;
+                if skip_boundaries {
+                    t.boundaries.clear();
+                    t.orientations.clear();
+                }
+                if skip_subdomains {
+                    t.subdomains.clear();
+                }
+                if skip_paths {
+                    t.paths.clear();
+                    t.path_orientations.clear();
+                }
+                m = Arc::new(stripped);
+            }
             for _ in 0..n {
                 m = Arc::new(m.refined_with(curved));
             }
@@ -126,17 +143,18 @@ impl PyMesh {
         PyMesh { inner: Arc::new(py.detach(move || m.to_quadratic())) }
     }
 
-    /// The same mesh with other P2/Q2 node coordinates (gdim, nnodes).
-    fn with_doflocs(&self, doflocs: PyReadonlyArray2<f64>) -> PyResult<PyMesh> {
-        let d = doflocs.as_array();
+    /// The same mesh (topology, orientations and tags shared) with other
+    /// coordinates, (gdim, nnodes): the vertices of linear meshes, all P2/Q2
+    /// nodes of quadratic ones (numbered as `doflocs()`).
+    fn with_coordinates(&self, py: Python<'_>, coords: PyReadonlyArray2<f64>) -> PyResult<PyMesh> {
+        let d = coords.as_array();
         let g = self.inner.gdim;
         if d.shape()[0] != g {
-            return Err(err(format!("doflocs must have shape ({g}, N)")));
+            return Err(err(format!("coordinates must have shape ({g}, N)")));
         }
         let dv: Vec<f64> = (0..d.shape()[1]).flat_map(|v| (0..g).map(move |k| (v, k))).map(|(v, k)| d[[k, v]]).collect();
-        let mut m = self.inner.with_quadratic(dv).map_err(err)?;
-        m.tags = self.inner.tags.clone();
-        Ok(PyMesh { inner: Arc::new(m) })
+        let m = Arc::clone(&self.inner);
+        Ok(PyMesh { inner: Arc::new(py.detach(move || m.with_coordinates(dv)).map_err(err)?) })
     }
 
     /// The linear mesh (vertices and topology, without the curved geometry).
@@ -168,18 +186,23 @@ impl PyMesh {
         to2d_t(py, self.inner.nelems(), self.inner.cell.nfacets(), &o.t2f)
     }
 
-    /// Copy with tags added or replaced: dicts of index lists.
-    #[pyo3(signature = (boundaries=None, subdomains=None, orientations=None))]
+    /// Copy with tags added or replaced: dicts of index lists (paths: edge
+    /// indices of 3D meshes, with optional 0/1 directions).
+    #[pyo3(signature = (boundaries=None, subdomains=None, orientations=None, paths=None, path_orientations=None))]
     fn with_tags(
         &self,
         boundaries: Option<BTreeMap<String, Vec<usize>>>,
         subdomains: Option<BTreeMap<String, Vec<usize>>>,
         orientations: Option<BTreeMap<String, Vec<u8>>>,
+        paths: Option<BTreeMap<String, Vec<usize>>>,
+        path_orientations: Option<BTreeMap<String, Vec<u8>>>,
     ) -> PyResult<PyMesh> {
         let tags = mesh::Tags {
             boundaries: boundaries.unwrap_or_default(),
             subdomains: subdomains.unwrap_or_default(),
             orientations: orientations.unwrap_or_default(),
+            paths: paths.unwrap_or_default(),
+            path_orientations: path_orientations.unwrap_or_default(),
         };
         Ok(PyMesh { inner: Arc::new(self.inner.with_tags(tags).map_err(err)?) })
     }
@@ -191,6 +214,29 @@ impl PyMesh {
     }
     fn orientations<'py>(&self, py: Python<'py>) -> BTreeMap<String, Bound<'py, PyArray1<u8>>> {
         self.inner.tags.orientations.iter().map(|(k, v)| (k.clone(), v.clone().into_pyarray(py))).collect()
+    }
+    fn paths<'py>(&self, py: Python<'py>) -> BTreeMap<String, Bound<'py, PyArray1<i64>>> {
+        tag_dict(py, &self.inner.tags.paths)
+    }
+    fn path_orientations<'py>(&self, py: Python<'py>) -> BTreeMap<String, Bound<'py, PyArray1<u8>>> {
+        self.inner.tags.path_orientations.iter().map(|(k, v)| (k.clone(), v.clone().into_pyarray(py))).collect()
+    }
+    /// Edge index of each column of vertex indices (shape (2, n), any
+    /// order), -1 if none (3D meshes).
+    fn find_edges<'py>(&self, py: Python<'py>, verts: PyReadonlyArray2<i64>) -> Bound<'py, PyArray1<i64>> {
+        let v = verts.as_array();
+        let map = self.inner.edge_map();
+        let out: Vec<i64> = (0..v.shape()[1])
+            .map(|j| {
+                let (a, b) = (v[[0, j]], v[[1, j]]);
+                if a < 0 || b < 0 {
+                    return -1;
+                }
+                let (a, b) = (a.min(b) as usize, a.max(b) as usize);
+                map.get(&[a, b]).map_or(-1, |&e| e as i64)
+            })
+            .collect();
+        out.into_pyarray(py)
     }
     /// Facet index of each column of vertex indices (shape (nvf, n)), -1 if none.
     fn find_facets<'py>(&self, py: Python<'py>, verts: PyReadonlyArray2<i64>) -> Bound<'py, PyArray1<i64>> {
@@ -263,6 +309,26 @@ impl PyMesh {
         let topo = self.inner.topo();
         let f: Vec<i64> = topo.f2t.iter().flat_map(|x| x.iter().map(|&y| if y == mesh::NONE { -1 } else { y as i64 })).collect();
         to2d_t(py, topo.nfacets(), 2, &f)
+    }
+    /// Edges of 3D meshes as (2, nedges) vertex pairs (lower index first).
+    fn edges<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<i64>> {
+        let topo = self.inner.topo();
+        let e: Vec<i64> = topo.edges.iter().flat_map(|x| [x[0] as i64, x[1] as i64]).collect();
+        to2d_t(py, topo.edges.len(), 2, &e)
+    }
+    /// Edges of each element (3D), (nedges per cell, nelems).
+    fn t2e<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<i64>> {
+        let topo = self.inner.topo();
+        let e: Vec<i64> = topo.t2e.iter().map(|&x| x as i64).collect();
+        to2d_t(py, self.inner.nelems(), self.inner.cell.nedges(), &e)
+    }
+    fn edge_midpoints<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        let m = self.inner.edge_midpoints();
+        to2d_t(py, self.inner.topo().edges.len(), self.inner.gdim, &m)
+    }
+    fn boundary_edges<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
+        let b: Vec<i64> = self.inner.boundary_edges().into_iter().map(|x| x as i64).collect();
+        b.into_pyarray(py)
     }
     fn boundary_facets<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
         let b: Vec<i64> = self.inner.boundary_facets().into_iter().map(|x| x as i64).collect();
@@ -404,6 +470,37 @@ impl PyBasis {
             return Err(err("facet index out of range".into()));
         }
         let fd = self.inner.dofs.facet_dofs(&self.inner.mesh, &self.inner.elem, &facets);
+        let g: Vec<i64> = fd.iter().map(|x| x.0 as i64).collect();
+        let l: Vec<i64> = fd.iter().map(|x| x.1 as i64).collect();
+        Ok((g.into_pyarray(py), l.into_pyarray(py)))
+    }
+    /// Dofs of the given vertices, edges (3D), facets and elements (each
+    /// entity alone, not its closure): (global dofs, local dof index of each).
+    fn entity_dofs<'py>(
+        &self,
+        py: Python<'py>,
+        vertices: Vec<usize>,
+        edges: Vec<usize>,
+        facets: Vec<usize>,
+        elements: Vec<usize>,
+    ) -> PyResult<(Bound<'py, PyArray1<i64>>, Bound<'py, PyArray1<i64>>)> {
+        let m = &self.inner.mesh;
+        let mut marked: [Vec<bool>; 4] = Default::default();
+        for (kind, ix) in [vertices, edges, facets, elements].into_iter().enumerate() {
+            if ix.is_empty() {
+                continue;
+            }
+            let n = m.nentities(kind);
+            if ix.iter().any(|&i| i >= n) {
+                let what = ["vertex", "edge", "facet", "element"][kind];
+                return Err(err(format!("{what} index out of range")));
+            }
+            marked[kind] = vec![false; n];
+            for i in ix {
+                marked[kind][i] = true;
+            }
+        }
+        let fd = self.inner.dofs.entity_dofs(m, &self.inner.elem, &marked);
         let g: Vec<i64> = fd.iter().map(|x| x.0 as i64).collect();
         let l: Vec<i64> = fd.iter().map(|x| x.1 as i64).collect();
         Ok((g.into_pyarray(py), l.into_pyarray(py)))
@@ -932,6 +1029,8 @@ fn read_mesh<'py>(py: Python<'py>, format: &str, data: &[u8], cell_type: Option<
     d.set_item("boundaries", pm.boundaries(py))?;
     d.set_item("subdomains", pm.subdomains(py))?;
     d.set_item("orientations", pm.orientations(py))?;
+    d.set_item("paths", pm.paths(py))?;
+    d.set_item("path_orientations", pm.path_orientations(py))?;
     d.set_item("point_data", fields_to_py(py, &out.point_data)?)?;
     d.set_item("cell_data", fields_to_py(py, &out.cell_data)?)?;
     d.set_item("warnings", out.warnings)?;

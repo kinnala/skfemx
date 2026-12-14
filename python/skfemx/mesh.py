@@ -27,8 +27,9 @@ class Mesh:
     #: Point and cell data read from a mesh file by ``Mesh.load(...,
     #: read_data=True)``: ``{'point_data': {name: array}, 'cell_data': {name:
     #: array}}``, rows aligned with ``p`` and ``t``. ``None`` otherwise. Kept by
-    #: ``with_boundaries``/``with_subdomains``/``with_defaults`` (same ``p``,
-    #: ``t``), dropped by ``refined`` and conversions.
+    #: ``with_boundaries``/``with_subdomains``/``with_paths``/``with_defaults``
+    #: and by ``scaled``/``translated``/``morphed``/``smoothed`` (the rows
+    #: stay aligned), dropped by ``refined`` and conversions.
     data = None
 
     def __init__(self, p=None, t=None, _boundaries=None, _subdomains=None, *, _parent=None, _nref=0,
@@ -74,6 +75,9 @@ class Mesh:
         # refined mesh through the Rust refinement
         self._boundaries = {}
         self._subdomains = {}
+        self._paths = {}
+        # tags of the parent dropped by refined(skip_...=True)
+        self._skip = (False, False, False)
         self._rs_base = None
         self._rs = None
         if _boundaries:
@@ -89,7 +93,7 @@ class Mesh:
             base = self._rs_base
             if base is None:
                 if self._parent is not None:
-                    base = self._parent._core.refined(self._nref, self._curved)
+                    base = self._parent._core.refined(self._nref, self._curved, *self._skip)
                 elif self._source is not None:
                     base = self._source()
                 elif self._doflocs0 is not None:
@@ -101,9 +105,9 @@ class Mesh:
         return self._rs
 
     def _resolve_tags(self, rs):
-        if not self._boundaries and not self._subdomains:
+        if not self._boundaries and not self._subdomains and not self._paths:
             return rs
-        b, s, o = {}, {}, {}
+        b, s, o, pa, po = {}, {}, {}, {}, {}
         bfacets = None
         for name, spec in self._boundaries.items():
             if spec[0] == "pred":
@@ -124,11 +128,24 @@ class Mesh:
                 s[name] = np.nonzero(np.broadcast_to(np.asarray(spec[1](mid)), mid.shape[1:]))[0]
             else:
                 s[name] = spec[1]
-        return rs.with_tags(
-            {k: [int(i) for i in v] for k, v in b.items()},
-            {k: [int(i) for i in v] for k, v in s.items()},
-            {k: [int(i) for i in v] for k, v in o.items()},
-        )
+        bedges = None
+        for name, spec in self._paths.items():
+            if spec[0] == "pred":
+                mid = rs.edge_midpoints()
+                ix = np.nonzero(np.broadcast_to(np.asarray(spec[1](mid)), mid.shape[1:]))[0]
+                if spec[2]:
+                    if bedges is None:
+                        bedges = rs.boundary_edges()
+                    ix = np.intersect1d(ix, bedges)
+                pa[name] = ix
+            else:
+                pa[name] = spec[1]
+                if spec[2] is not None:
+                    po[name] = spec[2]
+
+        def lists(d):
+            return {k: [int(i) for i in v] for k, v in d.items()}
+        return rs.with_tags(lists(b), lists(s), lists(o), lists(pa), lists(po))
 
     @staticmethod
     def _specs(tags, boundaries_only):
@@ -162,6 +179,7 @@ class Mesh:
         m.__dict__.update(self.__dict__)
         m._boundaries = dict(self._boundaries)
         m._subdomains = dict(self._subdomains)
+        m._paths = dict(self._paths)
         if self.data is not None:
             m.data = {k: dict(v) for k, v in self.data.items()}
         m._rs = None  # tags are resolved again; the geometry is kept
@@ -181,26 +199,38 @@ class Mesh:
         """Straight-sided simplices (constant Jacobian per element)."""
         return self._kind in ("line", "tri", "tet") and not self._quadratic
 
-    def refined(self, times_or_ix=1, curved=False):
-        """Uniformly refined mesh (lazy). Index-set tags are refined with the
-        mesh; predicates are evaluated again on the refined mesh.
+    def refined(self, times_or_ix=1, curved=False, skip_boundaries=False, skip_subdomains=False,
+                skip_paths=False):
+        """Uniformly refined mesh (lazy). Index-set tags (boundaries,
+        subdomains, paths) are refined with the mesh, keeping the inside of
+        oriented boundaries and the direction of oriented paths; predicates
+        are evaluated again on the refined mesh. ``skip_boundaries``,
+        ``skip_subdomains`` and ``skip_paths`` drop those tags instead, as in
+        scikit-fem.
 
         Quadratic meshes are refined through their linear mesh, as in
         scikit-fem: the new nodes lie on straight edges. With ``curved=True``
         they are placed by the quadratic map instead, so that curved
         boundaries stay curved."""
-        if not isinstance(times_or_ix, (int, np.integer)):
+        if not isinstance(times_or_ix, (int, np.integer)) or isinstance(times_or_ix, (bool, np.bool_)):
             raise NotImplementedError("adaptive refinement is not supported")
         if times_or_ix == 0:
             return self
         curved = bool(curved) and self._quadratic
-        own_ix = any(v[0] == "ix" for v in (*self._boundaries.values(), *self._subdomains.values()))
-        if self._parent is not None and self._rs is None and not own_ix and self._curved == curved:
+        skip = (bool(skip_boundaries), bool(skip_subdomains), bool(skip_paths))
+        own_ix = any(v[0] == "ix" for v in (*self._boundaries.values(), *self._subdomains.values(),
+                                            *self._paths.values()))
+        if (self._parent is not None and self._rs is None and not own_ix and self._curved == curved
+                and self._skip == skip):
             m = type(self)(_parent=self._parent, _nref=self._nref + int(times_or_ix), _curved=curved)
         else:
             m = type(self)(_parent=self, _nref=int(times_or_ix), _curved=curved)
-        m._boundaries = {k: v for k, v in self._boundaries.items() if v[0] == "pred"}
-        m._subdomains = {k: v for k, v in self._subdomains.items() if v[0] == "pred"}
+        m._skip = skip
+        keep = [(m._boundaries, self._boundaries, skip[0]), (m._subdomains, self._subdomains, skip[1]),
+                (m._paths, self._paths, skip[2])]
+        for dst, src, dropped in keep:
+            if not dropped:
+                dst.update({k: v for k, v in src.items() if v[0] == "pred"})
         return m
 
     def with_defaults(self):
@@ -229,6 +259,99 @@ class Mesh:
         m = self._copy()
         m._subdomains.update(self._specs(subdomains, None))
         return m
+
+    def with_paths(self, paths, boundaries_only=False):
+        """Name paths, sets of edges of a 3D mesh (as scikit-fem): values are
+        predicates of the edge midpoints ``x``, arrays of edge indices, or
+        oriented edge sets from ``edges_satisfying(..., tangent=...)``.
+        ``boundaries_only`` keeps the edges on the boundary only."""
+        self._check_paths_supported()
+        m = self._copy()
+        m._paths.update(self._specs(paths, boundaries_only))
+        return m
+
+    def _check_paths_supported(self):
+        if self._dim != 3:
+            raise ValueError("Paths are supported only for meshes with three-dimensional elements; use "
+                             "boundaries for the edges of a two-dimensional mesh.")
+
+    # -- coordinate transforms (lazy; topology and tags are shared) ----------
+    def _transformed(self, f):
+        """A lazy copy with the coordinates ``f(doflocs)``: of the vertices
+        of linear meshes, of all P2/Q2 nodes of quadratic ones. Tags are those
+        of this mesh, as index sets."""
+        def build():
+            rs = self._core
+            d = np.asarray(f(np.array(rs.doflocs())), dtype=np.float64)
+            return rs.with_coordinates(np.ascontiguousarray(d))
+        m = type(self)(_source=build, _gdim=self._gdim)
+        if self.data is not None:
+            m.data = {k: dict(v) for k, v in self.data.items()}
+        return m
+
+    def _check_dim(self, arr, name):
+        if len(arr) != self._gdim:
+            raise ValueError("The length of '{}' ({}) must match the mesh dimension ({})."
+                             .format(name, len(arr), self._gdim))
+
+    def scaled(self, factors):
+        """Scale each coordinate by a factor (a scalar scales all of them).
+        Curved meshes stay curved: all nodes of quadratic meshes are scaled."""
+        if np.ndim(factors) == 0:
+            factors = self._gdim * [factors]
+        self._check_dim(factors, "factors")
+        return self._transformed(lambda d: np.array([d[i] * factors[i] for i in range(len(factors))]))
+
+    def translated(self, diffs):
+        """Translate by a vector, or by an array of shape ``(gdim, nnodes)``
+        (one row per coordinate, e.g. a displacement of the nodes), or by
+        ``diffs(doflocs)`` if callable."""
+        if not callable(diffs):
+            self._check_dim(diffs, "diffs")
+
+        def f(d):
+            v = diffs(d) if callable(diffs) else diffs
+            self._check_dim(v, "diffs")
+            return np.array([d[i] + v[i] for i in range(len(v))])
+        return self._transformed(f)
+
+    def morphed(self, *funcs):
+        """Map the coordinates: ``funcs[i](p)`` is the new coordinate ``i``
+        (``None`` keeps it), where ``p`` holds all nodes (``doflocs``) of
+        quadratic meshes, so that they stay curved."""
+        def f(d):
+            p = d.copy()
+            for i, fn in enumerate(funcs):
+                if fn is not None:
+                    p[i] = fn(d)
+            return p
+        return self._transformed(f)
+
+    def smoothed(self, fixed_nodes=None):
+        """Laplacian smoothing, as in scikit-fem: every vertex but the fixed
+        ones (by default the boundary vertices) moves to the mean of its
+        neighbours along the edges. Linear meshes only."""
+        if self._quadratic:
+            raise NotImplementedError("smoothed() is not supported for quadratic meshes")
+
+        def f(d):
+            rs = self._core
+            nv = d.shape[1]
+            if self._dim == 3:
+                edges = rs.edges()
+            elif self._dim == 2:
+                edges = rs.facets()
+            else:
+                edges = rs.t()
+            fixed = _boundary_vertices(rs) if fixed_nodes is None else np.asarray(fixed_nodes)
+            nneighbors = np.bincount(edges.reshape(-1), minlength=nv)
+            p = np.zeros(d.shape)
+            p += np.array([np.bincount(edges[0], pi, minlength=nv) for pi in d[:, edges[1]]])
+            p += np.array([np.bincount(edges[1], pi, minlength=nv) for pi in d[:, edges[0]]])
+            p /= nneighbors
+            p[:, fixed] = d[:, fixed]
+            return p
+        return self._transformed(f)
 
     # -- data (forces materialisation) --------------------------------------
     @property
@@ -265,6 +388,16 @@ class Mesh:
     @property
     def facets(self):
         return self._core.facets()
+
+    @property
+    def edges(self):
+        """Edges of 3D meshes, ``(2, nedges)``, the lower vertex index first."""
+        return self._core.edges()
+
+    @property
+    def t2e(self):
+        """Edges of each element of 3D meshes, ``(nedges per cell, nelements)``."""
+        return self._core.t2e()
 
     @property
     def t2f(self):
@@ -308,6 +441,34 @@ class Mesh:
     def boundary_nodes(self):
         return np.unique(self.facets[:, self.boundary_facets()])
 
+    def interior_nodes(self):
+        return np.setdiff1d(np.arange(self.nvertices), self.boundary_nodes())
+
+    def boundary_edges(self):
+        """Edges (3D) of the boundary facets, sorted."""
+        return self._core.boundary_edges()
+
+    def edges_satisfying(self, test, boundaries_only=False, tangent=None):
+        """Edges (3D) whose midpoints satisfy ``test``. With ``tangent`` (a
+        vector, or a function of the midpoints of the edges found returning
+        one per edge), the edges are oriented along it: ``ori == 1`` means
+        that the edge is traversed from ``edges[1]`` to ``edges[0]``."""
+        self._check_paths_supported()
+        mid = self._core.edge_midpoints()
+        ix = np.nonzero(np.broadcast_to(np.asarray(test(mid)), mid.shape[1:]))[0]
+        if boundaries_only:
+            ix = np.intersect1d(ix, self.boundary_edges())
+        if tangent is None:
+            return ix
+        if callable(tangent):
+            tangent = tangent(mid[:, ix])
+        tangent = np.asarray(tangent, dtype=np.float64)
+        if tangent.ndim == 1:
+            tangent = tangent[:, None]
+        p, e = self.p, self.edges[:, ix]
+        ori = (np.sum(tangent * (p[:, e[1]] - p[:, e[0]]), axis=0) < 0).astype(np.int64)
+        return _Oriented(ix, ori)
+
     def facets_satisfying(self, test, boundaries_only=False):
         mid = self._core.facet_midpoints()
         ix = np.nonzero(np.broadcast_to(np.asarray(test(mid)), mid.shape[1:]))[0]
@@ -334,6 +495,20 @@ class Mesh:
     def subdomains(self):
         """Named subdomains as sorted arrays of element indices."""
         return self._core.subdomains()
+
+    @property
+    def paths(self):
+        """Named paths (3D) as sorted arrays of edge indices; oriented paths
+        have an ``ori`` attribute (0/1 per edge), like scikit-fem's
+        ``OrientedBoundary``."""
+        oris = self._core.path_orientations()
+        return {k: _Oriented(v, oris[k]) if k in oris else v for k, v in self._core.paths().items()}
+
+    @property
+    def path_orientations(self):
+        """For oriented paths: 0/1 per edge of ``paths[name]``, 1 if the path
+        runs from ``edges[1, e]`` to ``edges[0, e]``."""
+        return self._core.path_orientations()
 
     @property
     def boundary_orientations(self):
@@ -405,6 +580,48 @@ class Mesh:
         return e.astype(np.int64)
 
     normalize_elements = _resolve_elements
+    normalize_facets = _resolve_facets
+
+    def normalize_nodes(self, nodes):
+        """Vertex indices from an index, indices, a predicate of the vertices,
+        a point (a tuple of coordinates) or a list or set of these."""
+        if isinstance(nodes, (int, np.integer)) and not isinstance(nodes, (bool, np.bool_)):
+            return np.array([nodes])
+        if isinstance(nodes, tuple):
+            x = np.array(nodes, dtype=float)[:, None]
+            return self.nodes_satisfying(lambda p: np.linalg.norm(p - x, axis=0) < 1e-12)
+        if isinstance(nodes, np.ndarray):
+            return np.nonzero(nodes)[0] if nodes.dtype == bool else nodes
+        if isinstance(nodes, (list, set)):
+            return np.unique(np.concatenate([np.atleast_1d(self.normalize_nodes(n)) for n in nodes]))
+        if callable(nodes):
+            return self.nodes_satisfying(nodes)
+        raise NotImplementedError(f"cannot find nodes from {nodes!r}")
+
+    def normalize_edges(self, edges):
+        """Edge indices (3D) from an index, indices, a path name, a
+        predicate of the edge midpoints or a list or set of these; ``None``:
+        the edges of all paths."""
+        self._check_paths_supported()
+        if isinstance(edges, (int, np.integer)) and not isinstance(edges, (bool, np.bool_)):
+            return np.array([edges], dtype=np.int64)
+        if isinstance(edges, np.ndarray):
+            return np.nonzero(edges)[0] if edges.dtype == bool else edges
+        if edges is None:
+            names = list(self.paths)
+            if not names:
+                raise ValueError("No paths defined; use Mesh.with_paths or give the edges explicitly.")
+            return self.normalize_edges(names)
+        if isinstance(edges, (tuple, list, set)):
+            return np.unique(np.concatenate([np.asarray(self.normalize_edges(e)).ravel() for e in edges]))
+        if callable(edges):
+            return self.edges_satisfying(edges)
+        if isinstance(edges, str):
+            p = self.paths
+            if edges not in p:
+                raise KeyError(f"unknown path '{edges}'; use Mesh.with_paths")
+            return p[edges]
+        raise NotImplementedError(f"cannot find edges from {edges!r}")
 
     def __repr__(self):
         if self._rs is None:
@@ -449,6 +666,23 @@ class Mesh:
         ss = getattr(sm, "subdomains", None) or {}
         if ss:
             out = out.with_subdomains({k: np.asarray(v, dtype=np.int64) for k, v in ss.items()})
+        sp = getattr(sm, "paths", None) or {}
+        if sp:
+            rs = out._core
+            pa = {}
+            for name, ix in sp.items():
+                pairs = np.ascontiguousarray(np.asarray(sm.edges)[:, np.asarray(ix, dtype=np.int64)], dtype=np.int64)
+                e = rs.find_edges(pairs)
+                if np.any(e < 0):
+                    raise ValueError(f"path '{name}' has edges that are not in the mesh")
+                ori = getattr(ix, "ori", None)
+                if ori is not None:
+                    # same traversal, expressed in skfemx's edges
+                    start = np.where(np.asarray(ori) == 1, pairs[1], pairs[0])
+                    pa[name] = _Oriented(e, (rs.edges()[0, e] != start).astype(np.int64))
+                else:
+                    pa[name] = e
+            out = out.with_paths(pa)
         return out
 
     def to_skfem(self):
@@ -475,6 +709,19 @@ class Mesh:
         s = self.subdomains
         if s:
             sm = sm.with_subdomains({k: v for k, v in s.items()})
+        pa = self.paths
+        if pa:
+            from skfem.generic_utils import OrientedBoundary
+            sp = {}
+            for name, ix in pa.items():
+                pairs = self.edges[:, ix]
+                se = _skfem_find_edges(sm, pairs)
+                ori = getattr(ix, "ori", None)
+                if ori is not None:
+                    start = np.where(ori == 1, pairs[1], pairs[0])
+                    se = OrientedBoundary(se, (np.asarray(sm.edges)[0, se] != start).astype(np.int64))
+                sp[name] = se
+            sm = sm.with_paths(sp)
         return sm
 
     def draw(self, visuals=None, **kwargs):
@@ -515,6 +762,12 @@ class _Oriented(np.ndarray):
         obj = np.asarray(ix, dtype=np.int64).view(cls)
         obj.ori = np.asarray(ori, dtype=np.int64)
         return obj
+
+
+def _skfem_find_edges(sm, verts):
+    """Indices of scikit-fem edges with the given vertex columns."""
+    key = {tuple(c): i for i, c in enumerate(np.sort(np.asarray(sm.edges), axis=0).T)}
+    return np.array([key[tuple(c)] for c in np.sort(verts, axis=0).T], dtype=np.int64)
 
 
 def _skfem_find_facets(sm, verts):
@@ -676,9 +929,7 @@ def _project_boundary(rs, nodes_of):
     d = np.array(rs.doflocs())
     ix = nodes_of(rs)
     d[:, ix] /= np.linalg.norm(d[:, ix], axis=0)
-    if rs.is_quadratic:
-        return rs.with_doflocs(np.ascontiguousarray(d))
-    return _core.Mesh(rs.kind, np.ascontiguousarray(d), np.ascontiguousarray(rs.t()))
+    return rs.with_coordinates(np.ascontiguousarray(d))
 
 
 def _boundary_vertices(rs):

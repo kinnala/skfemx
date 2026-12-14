@@ -36,10 +36,10 @@ same numbers (see `tests/test_vs_skfem.py`).
 
 | Feature | Status |
 |---|---|
-| Meshes | `MeshLine` (`MeshLine1`), `MeshTri`, `MeshQuad`, `MeshTet`, `MeshHex` (`*1` aliases): default unit interval/square/cube, `(p, t)` constructor, `init_tensor`, `refined(n)`, `boundary_facets`, `facets_satisfying`, `elements_satisfying`, `nodes_satisfying`; `MeshTri.init_circle`, `MeshTri.init_sphere`, `MeshTet.init_ball` |
+| Meshes | `MeshLine` (`MeshLine1`), `MeshTri`, `MeshQuad`, `MeshTet`, `MeshHex` (`*1` aliases): default unit interval/square/cube, `(p, t)` constructor, `init_tensor`, `refined(n)` (`skip_boundaries`/`skip_subdomains`/`skip_paths`), `boundary_facets`, `boundary_nodes`, `interior_nodes`, `facets_satisfying`, `elements_satisfying`, `nodes_satisfying`; `edges`, `t2e`, `boundary_edges`, `edges_satisfying` (3D); `scaled`, `translated`, `morphed`, `smoothed` (lazy, sharing the topology and tags; curved meshes stay curved); `MeshTri.init_circle`, `MeshTri.init_sphere`, `MeshTet.init_ball` |
 | Curved meshes | `MeshTri2`, `MeshQuad2`, `MeshTet2`, `MeshHex2`: quadratic (isoparametric) geometry, `from_mesh`, `MeshTri2.init_circle`/`init_sphere`, `MeshTet2.init_ball`, `refined(n)` through the linear mesh or `refined(n, curved=True)`; see [Line, curved and embedded meshes](#line-curved-and-embedded-meshes) |
 | Embedded meshes | curves in 2D/3D (`MeshLine1` with 2 or 3 coordinates) and surfaces in 3D (`MeshTri`/`MeshQuad`/`MeshTri2`/`MeshQuad2` with 3 coordinates): tangential gradients, `w.t`, cell normals `w.n`, conormals on facets (scikit-fem's `MappingManifold`) |
-| Tags | `with_defaults`, `with_boundaries`, `with_subdomains` (predicates, index arrays, boolean masks, oriented facets); `m.boundaries`, `m.subdomains`, `boundary_tags()`, `subdomain_tags()`; tags survive `refined()` |
+| Tags | `with_defaults`, `with_boundaries`, `with_subdomains` (predicates, index arrays, boolean masks, oriented facets), `with_paths` (named sets of edges of 3D meshes; predicates, index arrays, oriented with `edges_satisfying(..., tangent=...)`); `m.boundaries`, `m.subdomains`, `m.paths`, `boundary_tags()`, `subdomain_tags()`; tags survive `refined()` (index sets through the child-to-parent maps of the refinement, keeping orientations) |
 | Mesh files | `Mesh.load` / `Mesh.save`, `skfemx.io`: Gmsh `.msh` 2.2 and 4.1, legacy `.vtk`, `.vtu` (read and write, in Rust); see [Mesh files](#mesh-files-gmsh-vtk) |
 | Plotting | `skfemx.visuals.web`: `plot`, `plot3`, `draw`, `m.draw()`, `basis.plot(x)`; see [Plotting](#plotting) |
 | Elements | `ElementLineP0/P1/P2`, `ElementTriP0/P1/P2`, `ElementQuad0/1/2`, `ElementTetP0/P1/P2`, `ElementHex0/1/2` |
@@ -52,7 +52,7 @@ same numbers (see `tests/test_vs_skfem.py`).
 | Models | `skfemx.models` (`laplace`, `mass`, `unit_load`, `vector_laplace`, `linear_elasticity`, `divergence`, ...), as `skfem.models`; `laplace`, `mass`, `vector_laplace` and `linear_elasticity` have handwritten kernels on straight-sided simplices (see [Predefined forms](#predefined-forms-skfemxmodels)) |
 | Helpers | `grad, d, div, curl, sym_grad, dot, ddot, mul, prod, trace, transpose, eye, identity, det, inv, cross, mag, dd`, in `skfemx.helpers` (as in scikit-fem) and at the top level (`from skfemx import *` includes them, except the alias `d`); numpy ufuncs (`np.sin`, `np.exp`, `np.sqrt`, …) inside forms |
 | Linear algebra | lazy `A + B`, `c * A`, `A.T`, `A @ x`, `bmat`, `concatenate`, `condense`, `enforce`, `solve(..., solver="lu" \| "cholesky" \| "cg" \| solver_iter_pcg(...) \| callable)`, `.to_scipy()`, `.toarray()` |
-| Dofs | `get_dofs()`, `get_dofs(name \| {names} \| predicate \| facet indices)`, `.all(["u^1^1", ...])` (skfem dof names), `basis.split(x)`, `doflocs`, `element_dofs` |
+| Dofs | `get_dofs()`, `get_dofs(name \| {names} \| predicate \| facet indices)`, `get_dofs(elements=...)`, `get_dofs(nodes=...)`, `get_dofs(edges=...)` (3D: a path name, predicate or edge indices; the DOFs of the edges and their vertices), `skip=`, `.all(["u^1^1", ...])` (skfem dof names), `basis.split(x)`, `doflocs`, `element_dofs` |
 
 Reference cells (vertex, edge and facet orderings) follow scikit-fem, so `p`/`t`
 arrays can be passed between the two libraries and nodal dof numbering agrees.
@@ -87,11 +87,17 @@ r.data["point_data"]["u"]                # one row per vertex
 Tags:
 
 * Gmsh physical groups become named subdomains (groups of cells) and
-  boundaries (groups of facets). Unnamed groups are named by their number.
+  boundaries (groups of facets), and in 3D meshes paths (groups of line
+  elements that are mesh edges). Unnamed groups are named by their number.
+  Paths are written as physical groups of line elements; they are read
+  back unoriented. scikit-fem has no Gmsh encoding of paths (through
+  meshio it reads only the `skfem:p:` cell data), so this is an skfemx
+  extension.
 * The `gmsh:physical` and `CellEntityIds` cell data of VTK files are read.
-* scikit-fem's `skfem:s:`/`skfem:b:` cell data encoding is read and written,
-  so files are interchangeable with `skfem.Mesh.load`/`save`, including
-  oriented boundaries.
+* scikit-fem's `skfem:s:`/`skfem:b:`/`skfem:p:` cell data encoding is read
+  and written, so files are interchangeable with `skfem.Mesh.load`/`save`,
+  including oriented boundaries (the direction of oriented paths is not
+  stored, as in scikit-fem).
 
 Data:
 
@@ -103,9 +109,10 @@ Data:
 data into `m.data = {'point_data': {...}, 'cell_data': {...}}`, with one row
 per vertex of `m.p` and per element of `m.t`. Without the flag (the default),
 the data is skipped while parsing and `m.data` is `None`. Fields that encode
-tags are always read, into `m.boundaries`/`m.subdomains`, and are not part of
-`m.data`. `with_boundaries` and `with_subdomains` keep `m.data`; `refined()`
-drops it. scikit-fem's `out=` argument is not supported.
+tags are always read, into `m.boundaries`/`m.subdomains`/`m.paths`, and are
+not part of `m.data`. `with_boundaries`, `with_subdomains`, `with_paths` and
+the coordinate transforms (`scaled`, ...) keep `m.data`; `refined()` drops
+it. scikit-fem's `out=` argument is not supported.
 
 `skfemx.io.gmsh.read` and `skfemx.io.vtk.read` return everything as a plain
 dict, and the two modules have per-format options.
@@ -334,7 +341,8 @@ items is integrated on that quadrature.
 
 The mass matrix is assembled with `cache=True` and its Cholesky
 factorization is kept on the basis (per set of free DOFs: `FacetBasis`
-projects onto the facet DOFs, `elements=` is not supported yet): repeated
+projects onto the facet DOFs, `elements=` onto the DOFs of those elements):
+repeated
 projections cost one right-hand-side assembly and two triangular solves.
 scikit-fem's deprecated `skfem.projection` is not provided.
 
@@ -697,9 +705,12 @@ included in the wheels.
   quality). Pass scikit-fem's `p, t` to get identical meshes.
 * Hex/quad meshes must follow scikit-fem's vertex ordering; `init_tensor`
   produces it.
-* No `.grad` of expression fields and no `.hess` at quadrature points;
-  `Basis.project(elements=...)` and DG block-diagonal projection are not
-  implemented.
+* No `.grad` of expression fields and no `.hess` at quadrature points; DG
+  block-diagonal projection is not implemented.
+* `Mesh.smoothed()` works on linear meshes only (on quadratic meshes
+  scikit-fem's version divides by zero at the non-vertex nodes). Tags given
+  as predicates are evaluated before `scaled`/`translated`/`morphed`/
+  `smoothed`, as in scikit-fem, and carried over as index sets.
 * Interior-facet terms (`jump`/`average`) are not implemented; a `FacetBasis`
   on interior facets integrates from one side only.
 * Mesh files:

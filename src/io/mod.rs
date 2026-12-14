@@ -208,8 +208,9 @@ fn add_unique(w: &mut Vec<String>, s: String) {
 ///   dimension: z = 0 gives a planar 2D mesh, nonzero z a surface in 3D;
 ///   lines give 1D meshes, or curves in 2D/3D;
 /// * hexahedra are permuted from the VTK/Gmsh to the scikit-fem order;
-/// * physical tags of cells become subdomains, those of facets boundaries;
-///   scikit-fem's `skfem:s:` / `skfem:b:` cell data are decoded.
+/// * physical tags of cells become subdomains, those of facets boundaries
+///   and, in 3D meshes, those of line cells paths (unoriented);
+///   scikit-fem's `skfem:s:` / `skfem:b:` / `skfem:p:` cell data are decoded.
 pub fn build(raw: Raw, force: Option<Kind>) -> Result<Out, String> {
     let mut warnings = raw.warnings;
     let maxdim = raw.blocks.iter().filter(|b| b.n > 0).map(|b| b.kind.dim()).max().unwrap_or(0);
@@ -444,6 +445,51 @@ pub fn build(raw: Raw, force: Option<Kind>) -> Result<Out, String> {
             }
         }
     }
+    // tagged line cells of 3D meshes: paths (physical curves of Gmsh files)
+    let mut missing_edges = 0usize;
+    if dim == 3 {
+        let emap = mesh.edge_map();
+        let edge_of = |b: &Block, e: usize| {
+            let (a, c) = (newid[b.conn[2 * e]], newid[b.conn[2 * e + 1]]);
+            if a == NONE || c == NONE {
+                None
+            } else {
+                emap.get(&[a.min(c), a.max(c)]).copied()
+            }
+        };
+        let phys = raw.cell_data.iter().find(|f| f.ncomp == 1 && (f.name == "gmsh:physical" || f.name == "CellEntityIds"));
+        let mut off = 0;
+        for b in raw.blocks.iter() {
+            if b.kind == Kind::Line {
+                for e in 0..b.n {
+                    let mut tags_e: Vec<i64> = vec![];
+                    each_tag(b, e, &mut |tag| tags_e.push(tag));
+                    tags_e.extend(b.extra.iter().filter(|x| x.0 == e).map(|x| x.1));
+                    if let Some(f) = phys {
+                        let v = f.data.get(off + e).copied().unwrap_or(0.0);
+                        if v != 0.0 {
+                            tags_e.push(v as i64);
+                        }
+                    }
+                    if tags_e.is_empty() {
+                        continue;
+                    }
+                    match edge_of(b, e) {
+                        Some(ed) => {
+                            for tag in tags_e {
+                                tags.paths.entry(name_of(1, tag)).or_default().push(ed);
+                            }
+                        }
+                        None => missing_edges += 1,
+                    }
+                }
+            }
+            off += b.n;
+        }
+    }
+    if missing_edges > 0 {
+        warnings.push(format!("{missing_edges} tagged line cell(s) are not edges of the mesh and were skipped"));
+    }
     for b in raw.blocks.iter().filter(|b| b.kind == fk) {
         let nc = fk.ncorners();
         for &(e, tag) in &b.extra {
@@ -506,7 +552,22 @@ pub fn build(raw: Raw, force: Option<Kind>) -> Result<Out, String> {
                     tags.boundaries.insert(parts[2].to_string(), pairs.iter().map(|x| x.0).collect());
                     tags.orientations.insert(parts[2].to_string(), pairs.iter().map(|x| x.1).collect());
                 }
-                _ => {} // paths ("p") are not supported
+                "p" if dim == 3 => {
+                    // bit k: local edge k (scikit-fem's reference edges); no orientation
+                    let topo = mesh.topo();
+                    let nec = cell.nedges();
+                    let mut v = vec![];
+                    for e in 0..ne {
+                        let bits = f.data[e] as i64;
+                        for k in 0..nec {
+                            if bits & (1 << k) != 0 {
+                                v.push(topo.t2e[e * nec + k]);
+                            }
+                        }
+                    }
+                    tags.paths.insert(parts[2].to_string(), v);
+                }
+                _ => {}
             }
             continue;
         }
@@ -533,6 +594,7 @@ pub fn build(raw: Raw, force: Option<Kind>) -> Result<Out, String> {
     }
     final_tags.boundaries = bnd;
     final_tags.orientations = tags.orientations;
+    final_tags.paths = tags.paths;
     let mesh = mesh.with_tags(final_tags)?;
     Ok(Out { mesh, point_data, cell_data: rest, warnings })
 }
@@ -612,7 +674,8 @@ pub fn skfem_local_facets(mesh: &Mesh, e: usize) -> Vec<Vec<usize>> {
 }
 
 /// scikit-fem's encoding of tags as integer cell data (`skfem:s:<name>`,
-/// `skfem:b:<name>`), see `Mesh._encode_cell_data` in scikit-fem.
+/// `skfem:b:<name>`, `skfem:p:<name>`), see `Mesh._encode_cell_data` in
+/// scikit-fem.
 pub fn encode_tags(mesh: &Mesh) -> Vec<Field> {
     let ne = mesh.nelems();
     let mut out = vec![];
@@ -647,6 +710,22 @@ pub fn encode_tags(mesh: &Mesh) -> Vec<Field> {
                 d[e] |= 1 << lf;
             }
             out.push(Field { name: format!("skfem:b:{k}"), ncomp: 1, data: d.iter().map(|&x| x as f64).collect(), int: true });
+        }
+    }
+    if !mesh.tags.paths.is_empty() {
+        // bit k: local edge k is on the path, in every cell sharing the edge
+        // (the direction of oriented paths is not stored, as in scikit-fem)
+        let topo = mesh.topo();
+        let nec = mesh.cell.nedges();
+        for (k, v) in &mesh.tags.paths {
+            let mut on = vec![false; topo.edges.len()];
+            for &e in v {
+                on[e] = true;
+            }
+            let d: Vec<f64> = (0..ne)
+                .map(|e| (0..nec).filter(|&le| on[topo.t2e[e * nec + le]]).map(|le| (1i64 << le) as f64).sum())
+                .collect();
+            out.push(Field { name: format!("skfem:p:{k}"), ncomp: 1, data: d, int: true });
         }
     }
     out

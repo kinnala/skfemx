@@ -2,8 +2,10 @@
 written by the Rust core.
 
 ``read`` returns a plain dict with ``p``, ``t``, ``cell_type``,
-``boundaries``, ``subdomains``, ``orientations``, ``point_data`` and
-``cell_data``; ``write`` accepts a skfemx mesh or such a dict.
+``boundaries``, ``subdomains``, ``orientations``, ``paths``,
+``path_orientations``, ``point_data`` and ``cell_data``; ``write`` accepts a
+skfemx mesh or such a dict. In 3D meshes, physical groups of line elements
+are read as paths (unoriented).
 """
 
 from . import _common
@@ -22,8 +24,9 @@ def load(source, cell_type=None, read_data=False):
 def write(filename, mesh, point_data=None, cell_data=None, version="4.1", binary=False):
     """Write a mesh (skfemx ``Mesh`` or dict) as MSH 4.1 (default) or 2.2.
 
-    Subdomains become physical groups of cells and boundaries physical groups
-    of facet elements, with ``$PhysicalNames``. Fields are written as
+    Subdomains become physical groups of cells, boundaries physical groups
+    of facet elements and paths (3D) physical groups of line elements, with
+    ``$PhysicalNames``. Fields are written as
     ``$NodeData`` / ``$ElementData``. With ``filename=None`` the bytes are
     returned.
     """

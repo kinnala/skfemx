@@ -104,12 +104,31 @@ class AbstractBasis:
         return self._core.dofnames()
 
     # -- dofs -----------------------------------------------------------------
-    def get_dofs(self, facets=None, elements=None, *, skip=None):
-        """Dofs on facets: ``None`` = whole boundary, a boundary name (see
-        ``Mesh.with_boundaries``), a predicate of facet midpoints or indices."""
+    def get_dofs(self, facets=None, elements=None, nodes=None, skip=None, edges=None):
+        """Global DOFs, as a lazy :class:`DofsView` (scikit-fem's ``get_dofs``).
+
+        * ``facets``: the DOFs on facets (their vertices, edges and the
+          facets): ``None`` = whole boundary, a boundary name (see
+          ``Mesh.with_boundaries``) or names, a predicate of the facet
+          midpoints or facet indices;
+        * ``elements``: the DOFs of elements (their vertices, edges, facets
+          and interiors): a subdomain name or names, a predicate of the element
+          midpoints, indices or a boolean mask;
+        * ``nodes``: the DOFs of vertices: indices, a predicate of the
+          vertices, or a point as a tuple;
+        * ``edges`` (3D): the DOFs of edges and of their vertices: a path name
+          (see ``Mesh.with_paths``) or names, a predicate of the edge midpoints
+          or edge indices.
+
+        ``skip``: DOF names to leave out."""
         if elements is not None:
-            raise NotImplementedError("get_dofs(elements=...) is not supported")
-        view = DofsView(self, facets)
+            view = DofsView(self, elements, kind="elements")
+        elif nodes is not None:
+            view = DofsView(self, nodes, kind="nodes")
+        elif edges is not None:
+            view = DofsView(self, edges, kind="edges")
+        else:
+            view = DofsView(self, facets)
         if skip is not None:
             skip = [skip] if isinstance(skip, str) else list(skip)
             return view.all([n for n in set(self._local_names()) if n not in skip])
@@ -411,29 +430,55 @@ class FacetBasis(AbstractBasis):
 
 
 class DofsView:
-    """Lazy set of dofs on a set of facets (like skfem's DofsView)."""
+    """Lazy set of dofs of a set of facets, elements, nodes or (3D) edges
+    (like scikit-fem's DofsView); ``kind`` is ``"facets"``, ``"elements"``,
+    ``"nodes"`` or ``"edges"`` and ``spec`` anything ``Basis.get_dofs``
+    accepts for it."""
 
-    def __init__(self, basis, facets, names=None):
+    def __init__(self, basis, spec, names=None, kind="facets"):
         self.basis = basis
-        self.facets = facets
+        self.spec = spec
+        self.kind = kind
         self.names = names
         self._value = None
 
+    @property
+    def facets(self):
+        return self.spec if self.kind == "facets" else None
+
     def all(self, names=None):
         if names is None:
-            return DofsView(self.basis, self.facets, self.names)
+            return DofsView(self.basis, self.spec, self.names, self.kind)
         if isinstance(names, str):
             names = [names]
-        return DofsView(self.basis, self.facets, list(names))
+        return DofsView(self.basis, self.spec, list(names), self.kind)
 
     def flatten(self):
         return self.all()
 
+    def _lookup(self):
+        b = self.basis
+        m = b.mesh
+        if self.kind == "facets":
+            return b._core.facet_dofs([int(f) for f in m._resolve_facets(self.spec)])
+        empty = []
+        if self.kind == "nodes":
+            ix = np.asarray(m.normalize_nodes(self.spec), dtype=np.int64).ravel()
+            return b._core.entity_dofs([int(v) for v in ix], empty, empty, empty)
+        if self.kind == "edges":
+            e = np.asarray(m.normalize_edges(self.spec), dtype=np.int64).ravel()
+            v = np.unique(m.edges[:, e])
+            return b._core.entity_dofs([int(i) for i in v], [int(i) for i in e], empty, empty)
+        e = np.asarray(m._resolve_elements(self.spec), dtype=np.int64).ravel()
+        v = np.unique(m.t[:, e])
+        ed = np.unique(m.t2e[:, e]) if m.dim() == 3 else []
+        f = np.unique(m.t2f[:, e])
+        return b._core.entity_dofs(*([int(i) for i in a] for a in (v, ed, f, e)))
+
     def evaluate(self):
         if self._value is None:
             b = self.basis
-            facets = [int(f) for f in b.mesh._resolve_facets(self.facets)]
-            g, loc = b._core.facet_dofs(facets)
+            g, loc = self._lookup()
             if self.names is not None:
                 names = np.array(b._core.dofnames())
                 keep = np.isin(names[loc], self.names) if len(loc) else np.zeros(0, bool)
@@ -454,4 +499,4 @@ class DofsView:
 
     def __repr__(self):
         state = "not evaluated" if self._value is None else f"{len(self._value)} dofs"
-        return f"<DofsView on {self.facets!r} ({state})>"
+        return f"<DofsView on {self.kind} {self.spec!r} ({state})>"
