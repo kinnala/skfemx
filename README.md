@@ -48,7 +48,7 @@ same numbers (see `tests/test_vs_skfem.py`).
 | Nonlinear | `NonlinearForm`, imported from `skfemx` and used with the ordinary helpers (scikit-fem master has it in `skfem.autodiff`): residual `form(u, v, w)` or energy `form(u, w)` with `hessian=True`; `assemble(basis, x=..., cache=True)` returns the lazy pair `(J, -F)` |
 | Forms | `BilinearForm`, `LinearForm`, `Functional`; composite signatures `a(u, p, v, q, w)`; two-basis assembly `asm(form, ubasis, vbasis)` |
 | `w` | `w.x`, `w.n`, `w.h`, `w.t` (curves), constants, dof vectors / `basis.interpolate(x)` as fields (`w['u']`, `w.u`, `grad(w['u'])`), arrays of shape `(..., nelems, nqp)` and `QuadratureField`s, expression fields `basis.interpolate(f, **w)`; see [Working with quadrature-point data](#working-with-quadrature-point-data) |
-| Quadrature points | `Field` (lazy, `.value`, `.grad`), `QuadratureField`, `basis.global_coordinates()`, `mesh_parameters()`, `dx`, `normals`, `zero_w()`, `default_parameters()`, `X`, `W`, `Functional.elemental`, `basis.project`, `projection`; see [Projection](#projection) |
+| Quadrature points | `Field` (lazy, `.value`, `.grad`), `QuadratureField`, `basis.global_coordinates()`, `mesh_parameters()`, `dx`, `normals`, `zero_w()`, `default_parameters()`, `X`, `W`, `Functional.elemental`, `basis.project`; see [Projection](#projection) |
 | Models | `skfemx.models` (`laplace`, `mass`, `unit_load`, `vector_laplace`, `linear_elasticity`, `divergence`, ...), as `skfem.models`; `laplace`, `mass`, `vector_laplace` and `linear_elasticity` have handwritten kernels on straight-sided simplices (see [Predefined forms](#predefined-forms-skfemxmodels)) |
 | Helpers | `grad, d, div, curl, sym_grad, dot, ddot, mul, prod, trace, transpose, eye, identity, det, inv, cross, mag, dd`, in `skfemx.helpers` (as in scikit-fem) and at the top level (`from skfemx import *` includes them, except the alias `d`); numpy ufuncs (`np.sin`, `np.exp`, `np.sqrt`, …) inside forms |
 | Linear algebra | lazy `A + B`, `c * A`, `A.T`, `A @ x`, `bmat`, `concatenate`, `condense`, `solve(..., solver="lu" \| "cholesky" \| "cg" \| solver_iter_pcg(...) \| callable)`, `.to_scipy()`, `.toarray()` |
@@ -249,7 +249,7 @@ on a `FacetBasis`):
     coordinates is `lambda w: np.sin(np.pi * w.x[0])`.
 * **`QuadratureField`**: materialized values. It is an `ndarray` subclass
   tied to the quadrature of its basis (kind, mesh, items, integration
-  order), with `.value` and, when known, `.grad`. NumPy operations on it
+  order), with `.grad` when known. NumPy operations on it
   return plain arrays.
 
 Both, and plain arrays of shape `(nelems, nqp)` (scalar), `(d, nelems, nqp)`
@@ -336,8 +336,7 @@ The mass matrix is assembled with `cache=True` and its Cholesky
 factorization is kept on the basis (per set of free DOFs: `FacetBasis`
 projects onto the facet DOFs, `elements=` is not supported yet): repeated
 projections cost one right-hand-side assembly and two triangular solves.
-`skfemx.projection` (`skfemx.utils.projection`) has scikit-fem's
-deprecated signature.
+scikit-fem's deprecated `skfem.projection` is not provided.
 
 ### Differences from scikit-fem
 
@@ -348,7 +347,8 @@ deprecated signature.
 * `basis.interpolate` also accepts a callable `f(w)` (expression fields).
 * Same-basis DOF vectors passed to `interpolate(f, **w)` are interpolated
   automatically, as `assemble` does.
-* `.value` of a `QuadratureField` is not deprecated, and materialized
+* `QuadratureField` has no `.value` (deprecated for `DiscreteField` in
+  scikit-fem master); `Field.value` materializes a lazy field. Materialized
   arrays are read-only.
 
 ## Workbench
@@ -388,7 +388,7 @@ end-to-end test are described in
 | `pip install skfemx[gmsh]` | `gmsh`, for regenerating the test fixtures and the Workbench meshes |
 
 The tests use `pytest.importorskip` for the optional packages. With only NumPy
-and pytest installed, 275 tests pass and 107 are skipped.
+and pytest installed, 274 tests pass and 107 are skipped.
 
 ## Laziness
 
@@ -444,8 +444,8 @@ also be forced explicitly with `.evaluate()`, `np.asarray(...)`, `float(...)`
 
 ## Verification
 
-`pytest tests` (434 tests natively with SciPy, scikit-fem master and meshio;
-347 in Pyodide with SciPy and scikit-fem; 261 in Pyodide with NumPy only):
+`pytest tests` (433 tests natively with SciPy, scikit-fem master and meshio;
+346 in Pyodide with SciPy and scikit-fem; 260 in Pyodide with NumPy only):
 
 * agreement with scikit-fem to ~1e-12 on identical meshes for all 8 elements,
   with and without facet terms;

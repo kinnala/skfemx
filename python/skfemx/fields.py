@@ -94,8 +94,9 @@ class QuadratureField(np.ndarray):
 
     ``QuadratureField(values, basis)`` ties an array to the quadrature of
     ``basis`` (checked when it is passed to a form or to ``project``);
-    ``grad=`` and ``hess=`` attach derivatives. ``.value`` is the plain
-    array; ``.grad``/``.hess`` raise ``AttributeError`` when unknown.
+    ``grad=`` and ``hess=`` attach derivatives; ``.grad``/``.hess`` raise
+    ``AttributeError`` when unknown. It is an array itself: there is no
+    ``.value`` (deprecated for ``DiscreteField`` in scikit-fem master).
     NumPy operations and indexing return plain ``ndarray`` objects, which
     can be passed back to forms (they are checked by shape only).
 
@@ -140,10 +141,6 @@ class QuadratureField(np.ndarray):
         """The :class:`QuadratureSignature`, or ``None`` for data that are
         checked by shape only."""
         return self._sig
-
-    @property
-    def value(self):
-        return self.view(np.ndarray)
 
     @property
     def grad(self):

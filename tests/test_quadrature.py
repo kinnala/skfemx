@@ -170,6 +170,8 @@ def test_basis_quantities(basis):
     for q in (basis.global_coordinates(), basis.mesh_parameters(), basis.dx, basis.zero_w()):
         assert isinstance(q, fx.QuadratureField) and q.shape[-2:] == (basis.nelems, basis.nqp)
     assert np.all(basis.zero_w() == 0)
+    assert not hasattr(basis.dx, "value")      # deprecated for DiscreteField in scikit-fem
+    assert not hasattr(fx, "projection") and not hasattr(basis, "complement_dofs")
     fb = fx.FacetBasis(basis.mesh, fx.ElementTriP2())
     assert fb.normals.shape == (2, fb.nelems, fb.nqp)
     assert np.isclose(fb.dx.sum(), 4.0)
@@ -384,19 +386,6 @@ def test_project_facet_basis():
     assert np.allclose(y[D], fb.doflocs[0][D] + fb.doflocs[1][D])
     I = np.setdiff1d(np.arange(fb.N), D)
     assert np.all(y[I] == 0)
-
-
-def test_projection_function():
-    b = fx.Basis(fx.MeshTri().refined(3), fx.ElementTriP1())
-    with pytest.warns(DeprecationWarning):
-        y = fx.projection(lambda x: x[0], b)
-    assert np.abs(y - b.doflocs[0]).max() < 1e-12
-    from skfemx.utils import projection
-    b2 = fx.Basis(b.mesh, fx.ElementTriP2())
-    b = fx.Basis(b.mesh, fx.ElementTriP1(), intorder=b2.intorder)
-    with pytest.warns(DeprecationWarning):
-        y2 = projection(y, b2, b)
-    assert np.abs(y2 - b2.doflocs[0]).max() < 1e-12
 
 
 def test_elastoplasticity_example():

@@ -330,9 +330,6 @@ class AbstractBasis:
         b._intorder = self.intorder
         return b
 
-    def complement_dofs(self, *D):
-        return np.setdiff1d(np.arange(self.N), np.concatenate([np.asarray(d).ravel() for d in D]))
-
     # -- visualization --------------------------------------------------------
     def refinterp(self, y, nrefs=1):
         """Refine and interpolate (for plotting): a discontinuous linear mesh

@@ -23,7 +23,6 @@ from .helpers import (
 )
 from .iterative import IterativeSolver, build_pc_diag, solver_iter_pcg
 from .lazy import asm, bmat, concatenate, condense, enforce, evaluate, solve
-from .utils import projection
 from .mesh import (
     Mesh, MeshHex, MeshHex1, MeshHex2, MeshLine, MeshLine1, MeshQuad, MeshQuad1, MeshQuad2, MeshTet, MeshTet1,
     MeshTet2, MeshTri, MeshTri1, MeshTri2,
@@ -38,7 +37,7 @@ __all__ = [
     "ElementTetP2", "ElementHex1", "ElementHex2", "ElementVector", "ElementComposite",
     "ElementLineP0", "ElementLineP1", "ElementLineP2", "ElementTriP0", "ElementQuad0", "ElementTetP0",
     "ElementHex0",
-    "Basis", "CellBasis", "FacetBasis", "DofsView", "Field", "QuadratureField", "projection",
+    "Basis", "CellBasis", "FacetBasis", "DofsView", "Field", "QuadratureField",
     "BilinearForm", "LinearForm", "Functional", "NonlinearForm",
     "asm", "bmat", "concatenate", "condense", "enforce", "evaluate", "solve", "helpers",
     "solver_iter_pcg", "build_pc_diag", "IterativeSolver",
