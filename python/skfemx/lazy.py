@@ -396,8 +396,18 @@ def as_lazy_dofs(D):
 # ----------------------------------------------------- assembly & solving --
 
 def asm(form, *bases, **kwargs):
-    """Lazy assembly, as ``skfem.asm``."""
-    return form.assemble(*bases, **kwargs)
+    """Lazy assembly, as ``skfem.asm``. Lists of bases assemble every
+    combination and sum the results, with ``w.idx`` the positions of the
+    bases of each combination (see ``helpers.jump``)."""
+    if not any(isinstance(b, list) for b in bases):
+        return form.assemble(*bases, **kwargs)
+    import itertools
+    lists = [b if isinstance(b, list) else [b] for b in bases]
+    out = None
+    for idx in itertools.product(*(range(len(x)) for x in lists)):
+        part = form._indexed(idx).assemble(*(x[i] for x, i in zip(lists, idx)), **kwargs)
+        out = part if out is None else out + part
+    return out
 
 
 def condense(A, b=None, x=None, I=None, D=None, expand=True):

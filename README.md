@@ -36,7 +36,7 @@ same numbers (see `tests/test_vs_skfem.py`).
 
 | Feature | Status |
 |---|---|
-| Meshes | `MeshLine` (`MeshLine1`), `MeshTri`, `MeshQuad`, `MeshTet`, `MeshHex` (`*1` aliases): default unit interval/square/cube, `(p, t)` constructor, `init_tensor`, `refined(n)` (`skip_boundaries`/`skip_subdomains`/`skip_paths`), `boundary_facets`, `boundary_nodes`, `interior_nodes`, `facets_satisfying`, `elements_satisfying`, `nodes_satisfying`; `edges`, `t2e`, `boundary_edges`, `edges_satisfying` (3D); `scaled`, `translated`, `morphed`, `smoothed` (lazy, sharing the topology and tags; curved meshes stay curved); `MeshTri.init_circle`, `MeshTri.init_sphere`, `MeshTet.init_ball` |
+| Meshes | `MeshLine` (`MeshLine1`), `MeshTri`, `MeshQuad`, `MeshTet`, `MeshHex` (`*1` aliases): default unit interval/square/cube, `(p, t)` constructor, `init_tensor`, `refined(n)` (`skip_boundaries`/`skip_subdomains`/`skip_paths`), `boundary_facets`, `boundary_nodes`, `interior_nodes`, `facets_satisfying`, `elements_satisfying`, `nodes_satisfying`; `edges`, `t2e`, `boundary_edges`, `edges_satisfying` (3D); `scaled`, `translated`, `morphed`, `smoothed` (lazy, sharing the topology and tags; curved meshes stay curved); `MeshTri.init_symmetric`, `MeshTri.init_lshaped`, `MeshTri.init_circle`, `MeshTri.init_sphere`, `MeshTet.init_ball` |
 | Curved meshes | `MeshTri2`, `MeshQuad2`, `MeshTet2`, `MeshHex2`: quadratic (isoparametric) geometry, `from_mesh`, `init_tensor` (straight sides; scikit-fem's has no edge nodes), `MeshTri2.init_circle`/`init_sphere`, `MeshTet2.init_ball`, `refined(n)` through the linear mesh or `refined(n, curved=True)`; see [Line, curved and embedded meshes](#line-curved-and-embedded-meshes) |
 | Embedded meshes | curves in 2D/3D (`MeshLine1` with 2 or 3 coordinates) and surfaces in 3D (`MeshTri`/`MeshQuad`/`MeshTri2`/`MeshQuad2` with 3 coordinates): tangential gradients, `w.t`, cell normals `w.n`, conormals on facets (scikit-fem's `MappingManifold`) |
 | Tags | `with_defaults`, `with_boundaries`, `with_subdomains` (predicates, index arrays, boolean masks, oriented facets), `with_paths` (named sets of edges of 3D meshes; predicates, index arrays, oriented with `edges_satisfying(..., tangent=...)`); `m.boundaries`, `m.subdomains`, `m.paths`, `boundary_tags()`, `subdomain_tags()`; tags survive `refined()` (index sets through the child-to-parent maps of the refinement, keeping orientations) |
@@ -44,13 +44,13 @@ same numbers (see `tests/test_vs_skfem.py`).
 | Plotting | `skfemx.visuals.web`: `plot`, `plot3`, `draw`, `m.draw()`, `basis.plot(x)`; see [Plotting](#plotting) |
 | Elements | `ElementLineP0/P1/P2`, `ElementTriP0/P1/P2`, `ElementQuad0/1/2`, `ElementTetP0/P1/P2`, `ElementHex0/1/2` |
 | Vector/mixed | `ElementVector(e)`, `ElementVector(e, dim)` (e.g. 3 components on curves and surfaces in 3D), `ElementComposite(e1, e2, ...)` and `e1 * e2` |
-| Bases | `Basis`/`CellBasis`, `FacetBasis` (boundary or any facet set, either side of interior facets with `side=1`; `w.n`; end points of 1D meshes and curves), `intorder=` |
+| Bases | `Basis`/`CellBasis` (`basis.boundary(facets)`, `probes(x)`, `interpolator(y)`), `FacetBasis` (boundary or any facet set; `w.n`; end points of 1D meshes and curves; `find`), `InteriorFacetBasis` (all interior facets by default; `side=0`/`side=1` take the traces of `f2t[0]`/`f2t[1]` at the same points, with the normal of `f2t[0]`, as in scikit-fem), `EdgeBasis` (edges of 3D meshes, e.g. along a path: `w.t`, `w.h` = edge length), `intorder=`; `b0 @ b1` (same DOFs, forms `(u1, u2, v1, v2, w)`, e.g. both sides of the interior facets) and `b0 * b1` (stacked DOFs) |
 | Nonlinear | `NonlinearForm`, imported from `skfemx` and used with the ordinary helpers (scikit-fem master has it in `skfem.autodiff`): residual `form(u, v, w)` or energy `form(u, w)` with `hessian=True`; `assemble(basis, x=..., cache=True)` returns the lazy pair `(J, -F)` |
 | Forms | `BilinearForm`, `LinearForm`, `Functional`; composite signatures `a(u, p, v, q, w)`; two-basis assembly `asm(form, ubasis, vbasis)` |
-| `w` | `w.x`, `w.n`, `w.h`, `w.t` (curves), constants, dof vectors / `basis.interpolate(x)` as fields (`w['u']`, `w.u`, `grad(w['u'])`), arrays of shape `(..., nelems, nqp)` and `QuadratureField`s, expression fields `basis.interpolate(f, **w)`; see [Working with quadrature-point data](#working-with-quadrature-point-data) |
+| `w` | `w.x`, `w.n`, `w.h`, `w.t` (curves and edge bases), `w.idx` (`asm(form, [b0, b1], [b0, b1])`, for `jump`), constants, dof vectors / `basis.interpolate(x)` as fields (`w['u']`, `w.u`, `grad(w['u'])`), arrays of shape `(..., nelems, nqp)` and `QuadratureField`s, expression fields `basis.interpolate(f, **w)`; see [Working with quadrature-point data](#working-with-quadrature-point-data) |
 | Quadrature points | `Field` (lazy, `.value`, `.grad`), `QuadratureField`, `basis.global_coordinates()`, `mesh_parameters()`, `dx`, `normals`, `zero_w()`, `default_parameters()`, `X`, `W`, `Functional.elemental`, `basis.project`; see [Projection](#projection) |
 | Models | `skfemx.models` (`laplace`, `mass`, `unit_load`, `vector_laplace`, `linear_elasticity`, `divergence`, ...), as `skfem.models`; `laplace`, `mass`, `vector_laplace` and `linear_elasticity` have handwritten kernels on straight-sided simplices (see [Predefined forms](#predefined-forms-skfemxmodels)) |
-| Helpers | `grad, d, div, curl, sym_grad, dot, ddot, mul, prod, trace, transpose, eye, identity, det, inv, cross, mag, dd`, in `skfemx.helpers` (as in scikit-fem) and at the top level (`from skfemx import *` includes them, except the alias `d`); numpy ufuncs (`np.sin`, `np.exp`, `np.sqrt`, …) inside forms |
+| Helpers | `grad, d, div, curl, sym_grad, dot, ddot, mul, prod, trace, transpose, eye, identity, det, inv, cross, mag, dd, jump`, in `skfemx.helpers` (as in scikit-fem) and at the top level (`from skfemx import *` includes them, except the alias `d`); numpy ufuncs (`np.sin`, `np.exp`, `np.sqrt`, …) inside forms; on arrays of values at quadrature points (fields, `QuadratureField`) the helpers compute with NumPy, as scikit-fem's |
 | Linear algebra | lazy `A + B`, `c * A`, `A.T`, `A @ x`, `bmat`, `concatenate`, `condense`, `enforce`, `solve(..., solver="lu" \| "cholesky" \| "cg" \| solver_iter_pcg(...) \| callable)`, `.to_scipy()`, `.toarray()` |
 | Dofs | `get_dofs()`, `get_dofs(name \| {names} \| predicate \| facet indices)`, `get_dofs(elements=...)`, `get_dofs(nodes=...)`, `get_dofs(edges=...)` (3D: a path name, predicate or edge indices; the DOFs of the edges and their vertices), `skip=`, `.all(["u^1^1", ...])` (skfem dof names), `basis.split(x)`, `doflocs`, `element_dofs` |
 
@@ -693,10 +693,13 @@ included in the wheels.
   adaptive refinement. Geometry is P1/Q1 or P2/Q2 (no cubic meshes).
 * No `ElementLineHermite`, `ElementLinePp` or `ElementLineMini`, and no
   `MeshLine` of quadratic order (scikit-fem has none either).
-* `InteriorFacetBasis` is not implemented; `FacetBasis(..., side=1)`
-  integrates interior facets from the second side, and both sides carry a
-  global facet orientation for consistent normals (see
-  `FacetBasis.facet_orientation`).
+* `b0 @ b1` and `asm(form, [b0, b1], [b0, b1])` assemble each pair of
+  bases separately and add the results (four passes over the facets for two
+  sides). `b0 * b1` needs bases on the same mesh (no mortar coupling of two
+  meshes).
+* `Basis.probes` locates points through a grid of element bounding boxes
+  and Newton's method on the geometry map; meshes of curves and surfaces
+  embedded in a higher dimension are not supported.
 * Simplices use tabulated rules up to degree 5 (triangles) and 4 (tets),
   then collapsed Gauss rules, which need more points than optimal tabulated
   rules of the same degree.
@@ -711,8 +714,6 @@ included in the wheels.
   scikit-fem's version divides by zero at the non-vertex nodes). Tags given
   as predicates are evaluated before `scaled`/`translated`/`morphed`/
   `smoothed`, as in scikit-fem, and carried over as index sets.
-* Interior-facet terms (`jump`/`average`) are not implemented; a `FacetBasis`
-  on interior facets integrates from one side only.
 * Mesh files:
   * Serendipity and higher than second order Gmsh/VTK cells are read as
     linear cells.
@@ -728,8 +729,7 @@ included in the wheels.
 
 ## Roadmap
 
-* `Basis(mesh, elem, elements=...)` and `InteriorFacetBasis` (jumps and
-  averages) on the global facet orientation that facet bases already carry.
+* `Basis(mesh, elem, elements=...)`.
 * H(div), H(curl) and C¹ element families (Raviart–Thomas, BDM, Nédélec,
   HHJ, Hermite, Morley, Argyris) on the prepared pipeline: `MapKind` and
   `push_forward` (`src/geometry.rs`), dense component tables, div/curl

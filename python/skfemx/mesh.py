@@ -446,6 +446,10 @@ class Mesh:
     def boundary_facets(self):
         return self._core.boundary_facets()
 
+    def _interior_facets(self):
+        """Facets shared by two elements, sorted."""
+        return np.nonzero(self.f2t[1] >= 0)[0]
+
     def boundary_nodes(self):
         return np.unique(self.facets[:, self.boundary_facets()])
 
@@ -558,6 +562,8 @@ class Mesh:
         """Facet indices from None (boundary), a name, names, a predicate or indices."""
         if facets is None:
             return self.boundary_facets()
+        if facets is INTERIOR_FACETS:
+            return self._interior_facets()
         if isinstance(facets, str):
             b = self.boundaries
             if facets not in b:
@@ -763,6 +769,16 @@ class Mesh:
         raise NotImplementedError
 
 
+class _InteriorFacets:
+    """The default facets of InteriorFacetBasis (resolved when needed)."""
+
+    def __repr__(self):
+        return "interior facets"
+
+
+INTERIOR_FACETS = _InteriorFacets()
+
+
 class _Oriented(np.ndarray):
     """Facet indices with an ``ori`` attribute (like scikit-fem's OrientedBoundary)."""
 
@@ -807,6 +823,29 @@ class MeshTri1(Mesh):
     @classmethod
     def init_sqsymmetric(cls):
         return cls.init_tensor([0.0, 0.5, 1.0], [0.0, 0.5, 1.0])
+
+    @classmethod
+    def init_symmetric(cls):
+        """The unit square split into four triangles at its centre (scikit-fem's
+        mesh, connectivity sorted as scikit-fem's ``MeshTri1`` sorts it)."""
+        p = [[0.0, 1.0, 1.0, 0.0, 0.5], [0.0, 0.0, 1.0, 1.0, 0.5]]
+        t = np.sort(np.array([[0, 1, 4], [1, 2, 4], [2, 3, 4], [0, 3, 4]]).T, axis=0)
+        return _tri_mesh(cls, p, t)
+
+    @classmethod
+    def init_lshaped(cls):
+        """The L-shaped domain ``[-1, 1]^2 \\ (0, 1]^2`` in six triangles
+        (scikit-fem's mesh, connectivity sorted as scikit-fem's ``MeshTri1``)."""
+        p = [[0.0, 1.0, 0.0, -1.0, 0.0, -1.0, -1.0, 1.0], [0.0, 0.0, 1.0, 0.0, -1.0, -1.0, 1.0, -1.0]]
+        t = np.sort(np.array([[0, 1, 7], [0, 2, 6], [0, 6, 3], [0, 7, 4], [0, 4, 5], [0, 3, 5]]).T, axis=0)
+        return _tri_mesh(cls, p, t)
+
+
+def _tri_mesh(cls, p, t):
+    """``cls(p, t)``, through the linear mesh for ``MeshTri2``."""
+    if cls._quadratic:
+        return cls.from_mesh(MeshTri1(p, t))
+    return cls(p, t)
 
 
 class MeshQuad1(Mesh):

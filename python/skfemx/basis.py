@@ -8,7 +8,7 @@ from .expr import FunctionExpr
 
 
 class AbstractBasis:
-    def __init__(self, mesh, elem, intorder=None, facets=None, _facet=False, side=0):
+    def __init__(self, mesh, elem, intorder=None, facets=None, _facet=False, side=0, _edges=None, _edge=False):
         if not isinstance(elem, Element):
             raise TypeError("elem must be an skfemx element")
         if elem.cell != mesh._kind:
@@ -17,10 +17,14 @@ class AbstractBasis:
         self.elem = elem
         self._intorder = intorder
         self._facets_spec = facets
+        self._edges_spec = _edges
+        # what the basis integrates over: "cell", "facet" or "edge"
+        self._kind = "edge" if _edge else ("facet" if _facet else "cell")
         self._is_facet = _facet
         self._side = int(side)
         self._rs = None
         self._facets = None
+        self._eind = None
         self._geom = None
         self._sig = None
         self._projectors = {}
@@ -31,6 +35,14 @@ class AbstractBasis:
         """The Rust basis (dof numbering + quadrature); built on first use."""
         if self._rs is None:
             facets = None
+            if self._kind == "edge":
+                e = self.mesh.normalize_edges(self._edges_spec)
+                ori = getattr(e, "ori", None)
+                self._eind = e if ori is not None else np.asarray(e, dtype=np.int64)
+                edges = [int(i) for i in np.asarray(e).ravel()]
+                ori = None if ori is None else [int(o) for o in np.asarray(ori).ravel()]
+                self._rs = _core.Basis(self.mesh._core, self.elem.spec, self._intorder, edges=edges, edge_ori=ori)
+                return self._rs
             if self._is_facet:
                 facets = [int(f) for f in self.mesh._resolve_facets(self._facets_spec)]
                 self._facets = np.asarray(facets, dtype=np.int64)
@@ -81,6 +93,22 @@ class AbstractBasis:
     def _facet_list(self):
         self._core
         return self._facets
+
+    def _entity_list(self):
+        """The facets (facet bases) or edges (edge bases) integrated over."""
+        self._core
+        return self._facets if self._kind == "facet" else self._eind
+
+    def __matmul__(self, other):
+        """The traces of both bases at the same points, with the same DOF
+        numbering (scikit-fem's ``b1 @ b2``, e.g. the two sides of the
+        interior facets): forms take ``(u1, u2, v1, v2, w)``."""
+        return CompositeBasis(self, other, equal_dofnum=True)
+
+    def __mul__(self, other):
+        """Bases at the same points with stacked DOF numberings (scikit-fem's
+        ``b1 * b2``)."""
+        return CompositeBasis(self, other)
 
     @property
     def _qsig(self):
@@ -251,6 +279,8 @@ class AbstractBasis:
         I = None
         if elements is not None:
             I = np.asarray(self.get_dofs(elements=elements))
+        elif self._kind == "edge":
+            I = np.asarray(self.get_dofs(edges=self._entity_list()))
         elif facets is not None or self._is_facet:
             I = np.asarray(self.get_dofs(facets=facets if facets is not None else self._facet_list()))
         x = np.zeros(self.N)
@@ -380,8 +410,7 @@ class AbstractBasis:
         return sample(self, x, nrefs=nrefs, elements=elements)
 
     def __repr__(self):
-        kind = "FacetBasis" if self._is_facet else "CellBasis"
-        return f"<{kind}({type(self.mesh).__name__}, {self.elem!r})>"
+        return f"<{type(self).__name__}({type(self.mesh).__name__}, {self.elem!r})>"
 
 
 class CellBasis(AbstractBasis):
@@ -394,6 +423,38 @@ class CellBasis(AbstractBasis):
     def _like(b, elem):
         return CellBasis(b.mesh, elem, intorder=b._intorder)
 
+    def boundary(self, facets=None, intorder=None, quadrature=None):
+        """The :class:`FacetBasis` of the same mesh and element on ``facets``
+        (the boundary by default), as scikit-fem."""
+        if quadrature is not None:
+            raise NotImplementedError("quadrature arguments are not supported")
+        return FacetBasis(self.mesh, self.elem, facets=facets, intorder=intorder)
+
+    def probes(self, x):
+        """The matrix whose product with a DOF vector gives its values at the
+        points ``x``, ``(gdim, npts)`` (scikit-fem's ``probes``): ``(ncomp *
+        npts, N)``, the rows of the scalar components of vector elements one
+        after the other. Points outside of the mesh raise ``ValueError``."""
+        from .lazy import SparseLiteral
+        x = np.ascontiguousarray(np.atleast_2d(np.asarray(x, dtype=np.float64)))
+        nrows, rows, cols, vals = self._core.probes(x)
+        return SparseLiteral(_core.SparseMatrix.from_triplets(nrows, self.N, rows, cols, vals))
+
+    def interpolator(self, y):
+        """A function of points ``x`` (``(gdim, ...)``) returning the values of
+        the DOF vector ``y`` there (scikit-fem's ``interpolator``)."""
+        from .lazy import evaluate
+        y = np.asarray(evaluate(y), dtype=np.float64)
+        comps = self._components()
+        lead = (comps[0][1],) if len(comps) == 1 and comps[0][0] else ()
+
+        def interpfun(x):
+            x = np.asarray(x, dtype=np.float64)
+            shape = x.shape
+            out = np.asarray(self.probes(x.reshape(shape[0], -1)).evaluate().matvec(y))
+            return out.reshape(lead + shape[1:])
+        return interpfun
+
 
 Basis = CellBasis
 
@@ -401,9 +462,11 @@ Basis = CellBasis
 class FacetBasis(AbstractBasis):
     """Integration over facets: the boundary by default, or the given
     facets. ``side=1`` takes the traces from the second element of interior
-    facets (``f2t[1]``). On curves the facets are the end points (``w.n``
-    is the outward unit tangent), on surfaces in 3D the boundary edges
-    (``w.n`` is the outward conormal, tangent to the surface)."""
+    facets (``f2t[1]``), at the points of side 0 (in the same order) and with
+    the normal of side 0, outward from ``f2t[0]``, as in scikit-fem. On
+    curves the facets are the end points (``w.n`` is the outward unit
+    tangent), on surfaces in 3D the boundary edges (``w.n`` is the outward
+    conormal, tangent to the surface)."""
 
     def __init__(self, mesh, elem, mapping=None, intorder=None, quadrature=None, facets=None, side=0, **kwargs):
         if mapping is not None or quadrature is not None:
@@ -412,11 +475,18 @@ class FacetBasis(AbstractBasis):
 
     @staticmethod
     def _like(b, elem):
-        return FacetBasis(b.mesh, elem, intorder=b._intorder, facets=b._facets_spec, side=b._side)
+        return type(b)(b.mesh, elem, intorder=b._intorder, facets=b._facets_spec, side=b._side)
+
+    @property
+    def find(self):
+        """The facets integrated over (scikit-fem's ``find``)."""
+        return self._facet_list()
 
     @property
     def normals(self):
-        """Outward unit normals, ``(gdim, nfacets, nqp)`` as in scikit-fem."""
+        """Unit normals, ``(gdim, nfacets, nqp)`` as in scikit-fem: outward
+        from the element ``f2t[0]`` of each facet, also on ``side=1`` (whose
+        points are those of side 0, in the same order)."""
         return self._geometry()["n"]
 
     def facet_orientation(self):
@@ -426,6 +496,154 @@ class FacetBasis(AbstractBasis):
         index; on the points of 1D meshes the direction of increasing
         reference coordinate of the curve)."""
         return self._core.facet_normals()[1]
+
+
+class InteriorFacetBasis(FacetBasis):
+    """Integration over interior facets (all of them by default), for error
+    estimators and interior penalty / DG methods. ``side=0`` takes the traces
+    of the element ``f2t[0]``, ``side=1`` of ``f2t[1]``, at the same points
+    with the same normal (outward from ``f2t[0]``): bases of both sides
+    combine in one form, through ``interpolate`` fields or ``b0 @ b1``."""
+
+    def __init__(self, mesh, elem, mapping=None, intorder=None, quadrature=None, facets=None, side=0, **kwargs):
+        if facets is None:
+            from .mesh import INTERIOR_FACETS
+            facets = INTERIOR_FACETS
+        super().__init__(mesh, elem, mapping=mapping, intorder=intorder, quadrature=quadrature, facets=facets,
+                         side=side, **kwargs)
+
+
+class EdgeBasis(AbstractBasis):
+    """Integration over edges of a 3D mesh (scikit-fem's ``EdgeBasis``),
+    e.g. along a path: ``edges`` is anything ``Mesh.normalize_edges``
+    accepts, by default the edges of all paths. ``w.x``, ``w.h`` (the edge
+    lengths) and ``w.t``, the unit tangent from ``edges[0]`` to ``edges[1]``
+    (reversed where an oriented path runs the other way), are available in
+    forms. Each edge is integrated in one of its elements, the one
+    scikit-fem chooses."""
+
+    def __init__(self, mesh, elem, mapping=None, intorder=None, quadrature=None, edges=None, dofs=None, **kwargs):
+        if mapping is not None or quadrature is not None or dofs is not None:
+            raise NotImplementedError("mapping/quadrature/dofs arguments are not supported")
+        if mesh.dim() != 3:
+            raise ValueError("EdgeBasis requires a mesh with three-dimensional elements; use FacetBasis for the "
+                             "edges of a two-dimensional mesh.")
+        super().__init__(mesh, elem, intorder=intorder, _edges=edges, _edge=True)
+
+    @staticmethod
+    def _like(b, elem):
+        return EdgeBasis(b.mesh, elem, intorder=b._intorder, edges=b._edges_spec)
+
+    @property
+    def eind(self):
+        """The edges integrated over (oriented paths keep their ``ori``)."""
+        return self._entity_list()
+
+    @property
+    def tangents(self):
+        """Unit tangents, ``(gdim, nedges, nqp)``."""
+        return self._geometry()["t"]
+
+
+class CompositeBasis:
+    """Bases with the same quadrature points used together in one form
+    (scikit-fem's ``CompositeBasis``): ``b1 @ b2`` shares the DOF numbering
+    (e.g. the two sides of the interior facets, ``InteriorFacetBasis(m, e,
+    side=0) @ InteriorFacetBasis(m, e, side=1)``), ``b1 * b2`` stacks the
+    numberings. Forms take one argument per basis and role, ``(u1, u2, v1,
+    v2, w)``; ``w`` is that of the first basis. Each pair of bases is
+    assembled separately and the results are summed (``@``) or placed in
+    blocks (``*``)."""
+
+    def __init__(self, *bases, equal_dofnum=False):
+        for b in bases:
+            if isinstance(b, CompositeBasis):
+                raise NotImplementedError("nested composite bases are not supported")
+            if isinstance(b.elem, ElementComposite):
+                raise NotImplementedError("ElementComposite not supported.")
+            if b.mesh is not bases[0].mesh:
+                raise NotImplementedError("the bases of a composite basis must be on the same mesh")
+        if equal_dofnum and any(b.elem.spec != bases[0].elem.spec for b in bases):
+            raise ValueError("b1 @ b2 needs the same element on both bases")
+        self.bases = tuple(bases)
+        self.equal_dofnum = equal_dofnum
+
+    @property
+    def mesh(self):
+        return self.bases[0].mesh
+
+    @property
+    def elem(self):
+        return self.bases[0].elem
+
+    @property
+    def _is_facet(self):
+        return self.bases[0]._is_facet
+
+    @property
+    def _kind(self):
+        return self.bases[0]._kind
+
+    @property
+    def _qsig(self):
+        return self.bases[0]._qsig
+
+    @property
+    def N(self):
+        return self.bases[0].N if self.equal_dofnum else sum(b.N for b in self.bases)
+
+    @property
+    def Nbfun(self):
+        return sum(b.Nbfun for b in self.bases)
+
+    @property
+    def nelems(self):
+        return self.bases[0].nelems
+
+    @property
+    def nqp(self):
+        return self.bases[0].nqp
+
+    @property
+    def X(self):
+        return self.bases[0].X
+
+    @property
+    def W(self):
+        return self.bases[0].W
+
+    @property
+    def dx(self):
+        return self.bases[0].dx
+
+    def default_parameters(self):
+        return self.bases[0].default_parameters()
+
+    def zeros(self):
+        return np.zeros(self.N)
+
+    def split_indices(self):
+        if self.equal_dofnum:
+            return [np.arange(self.N) for _ in self.bases]
+        off = np.cumsum([0] + [b.N for b in self.bases])
+        return [np.arange(off[i], off[i + 1]) for i in range(len(self.bases))]
+
+    def split_bases(self):
+        return list(self.bases)
+
+    def split(self, x):
+        x = np.asarray(x)
+        return [(x[ix], b) for ix, b in zip(self.split_indices(), self.bases)]
+
+    def interpolate(self, x):
+        return tuple(b.interpolate(y) for y, b in self.split(x))
+
+    def get_dofs(self, *args, **kwargs):
+        raise NotImplementedError("get_dofs of a composite basis; use the DOFs of its bases")
+
+    def __repr__(self):
+        op = " @ " if self.equal_dofnum else " * "
+        return "<" + op.join(repr(b) for b in self.bases) + ">"
 
 
 
