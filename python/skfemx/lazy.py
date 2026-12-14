@@ -455,8 +455,61 @@ def solve(A, b, x=None, I=None, solver=None, **kwargs):
     return xv
 
 
+class EnforcedMatrix(LazyMatrix):
+    """A with the rows D zeroed and their diagonal entries set to ``diag``."""
+
+    def __init__(self, A, D, diag):
+        self.A, self.D, self.diag = A, D, diag
+
+    def _compute(self):
+        return self.A.evaluate().enforce_rows(self.D.evaluate().tolist(), self.diag)
+
+
+class EnforcedVector(LazyVector):
+    """b with b[D] = diag * x[D]."""
+
+    def __init__(self, b, x, D, diag):
+        self.b, self.x, self.D, self.diag = b, x, D, diag
+
+    def _compute(self):
+        b = np.array(evaluate(self.b), dtype=float, copy=True)
+        D = self.D.evaluate()
+        b[D] = 0.0 if self.x is None else self.diag * np.asarray(evaluate(self.x), dtype=float)[D]
+        return b
+
+
 def enforce(A, b=None, x=None, I=None, D=None, diag=1.0, overwrite=False):
-    raise NotImplementedError("use condense; enforce is not part of this prototype")
+    """Enforce DOFs, as :func:`skfem.utils.enforce`: an alternative to
+    :func:`condense` that keeps the system's size.
+
+    The rows ``D`` of ``A`` are zeroed and their diagonal entries set to
+    ``diag``; ``b[D] = diag * x[D]`` (``x`` defaults to zero). Give either
+    ``D`` or ``I`` (the free DOFs). Returns ``A`` if ``b`` and ``x`` are not
+    given, otherwise ``(A, b)``, so ``solve(*enforce(A, b, D=D))`` works.
+    If ``b`` is a matrix (a mass matrix of an eigenvalue problem), its rows
+    ``D`` are zeroed with ``diag=0``.
+
+    The columns are not zeroed, so the enforced matrix is unsymmetric and
+    ``solve`` uses LU; :func:`condense` keeps a symmetric matrix symmetric.
+    ``overwrite`` is accepted for compatibility: the inputs are never
+    modified.
+    """
+    A = as_lazy_matrix(A)
+    if (I is None) == (D is None):
+        raise ValueError("give exactly one of I and D")
+    if D is not None:
+        D = as_lazy_dofs(D)
+    else:
+        I = as_lazy_dofs(I)
+        D = LazyDofs(lambda Am, i: np.setdiff1d(np.arange(Am.shape[0]), i), A, I)
+    Aout = EnforcedMatrix(A, D, diag)
+    if b is None and x is None:
+        return Aout
+    if b is None:
+        b = Zeros(A)   # as scikit-fem: enforce(A, x=x, D=D) has a zero load
+    if isinstance(b, (LazyMatrix, _core.SparseMatrix)) or hasattr(b, "tocsr"):
+        return Aout, EnforcedMatrix(as_lazy_matrix(b), D, 0.0)
+    return Aout, EnforcedVector(b, x, D, diag)
 
 
 class _NonlinearJacobian(NonlinearPart, LazyMatrix):

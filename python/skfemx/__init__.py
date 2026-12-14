@@ -18,7 +18,7 @@ from .forms import BilinearForm, Functional, LinearForm, NonlinearForm
 # the form helpers, also at the top level (skfemx.helpers stays for
 # scikit-fem style imports); the one-letter alias ``d`` is left out
 from .helpers import (
-    curl, cross, dd, ddot, det, div, dot, eye, grad, hessian, identity, inner, inv, laplacian, mag, mul,
+    curl, cross, dd, ddot, dddot, ddddot, det, div, dot, eye, grad, hessian, identity, inner, inv, laplacian, mag, mul,
     prod, sym_grad, trace, transpose,
 )
 from .iterative import IterativeSolver, build_pc_diag, solver_iter_pcg
@@ -41,6 +41,6 @@ __all__ = [
     "BilinearForm", "LinearForm", "Functional", "NonlinearForm",
     "asm", "bmat", "concatenate", "condense", "enforce", "evaluate", "solve", "helpers",
     "solver_iter_pcg", "build_pc_diag", "IterativeSolver",
-    "grad", "div", "curl", "sym_grad", "dot", "ddot", "mul", "prod", "trace", "transpose", "eye",
+    "grad", "div", "curl", "sym_grad", "dot", "ddot", "dddot", "ddddot", "mul", "prod", "trace", "transpose", "eye",
     "identity", "det", "inv", "cross", "mag", "dd", "hessian", "laplacian", "inner",
 ]

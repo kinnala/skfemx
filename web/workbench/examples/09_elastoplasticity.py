@@ -8,11 +8,12 @@
 # (examples/elastoplasticity.py also has the NumPy version of the return map.)
 import numpy as np
 from skfemx import *
-from skfemx.expr import stack
 
 E, nu, sigma_y, H = 200e3, 0.3, 250.0, 10e3
 mu, kappa = E / (2 * (1 + nu)), E / (3 * (1 - 2 * nu))
 I3 = np.eye(3)
+II = np.einsum("ij,kl->ijkl", I3, I3)
+Isym = 0.5 * (np.einsum("ik,jl->ijkl", I3, I3) + np.einsum("il,jk->ijkl", I3, I3))
 
 def trial(w):
     e = sym_grad(w.u) - w.eps_p
@@ -29,15 +30,11 @@ def tangent(w):
     s, q, dg = trial(w)
     n, theta = s / q, 1 - 2 * mu * dg / q
     tbar = np.sign(dg) * (1 / (1 + H / (3 * mu)) - 1 + theta)
-    return stack([kappa * I3[i, j] * I3[k, l]
-                  + 2 * mu * theta * (0.5 * (I3[i, k] * I3[j, l] + I3[i, l] * I3[j, k]) - I3[i, j] * I3[k, l] / 3)
-                  - 2 * mu * tbar * n[i, j] * n[k, l]
-                  for i in range(3) for j in range(3) for k in range(3) for l in range(3)])
+    return kappa * II + 2 * mu * theta * (Isym - II / 3) - 2 * mu * tbar * prod(n, n)
 
 @BilinearForm
 def jacobian(u, v, w):
-    eu = sym_grad(u)
-    return ddot(stack([stack([(w.C[i, j] * eu).sum() for j in range(3)]) for i in range(3)]), sym_grad(v))
+    return ddddot(w.C, prod(sym_grad(u), sym_grad(v)))
 
 @LinearForm
 def internal_force(v, w):
@@ -63,7 +60,7 @@ for step in range(1, steps + 1):
         r = np.asarray(internal_force.assemble(basis, s=basis.interpolate(sigma, **h)))
         if np.linalg.norm(np.delete(r, D)) < 1e-8 * max(1.0, abs(r[Dx1].sum())):
             break
-        C = np.asarray(basis.interpolate(tangent, **h)).reshape(3, 3, 3, 3, basis.nelems, basis.nqp)
+        C = np.asarray(basis.interpolate(tangent, **h))
         x += solve(*condense(jacobian.assemble(basis, C=C), -r, D=D), solver="cholesky")
     h = dict(u=x, eps_p=eps_p, alpha=alpha)
     eps_p = basis.interpolate(lambda w: w.eps_p + trial(w)[2] * trial(w)[0] / trial(w)[1], **h).value

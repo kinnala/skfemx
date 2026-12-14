@@ -735,9 +735,6 @@ impl<'a> Cursor<'a> {
     pub fn bin_f64(&mut self) -> Result<f64, String> {
         Ok(f64::from_ne_bytes(self.word::<8>()?))
     }
-    pub fn bin_f32(&mut self) -> Result<f32, String> {
-        Ok(f32::from_ne_bytes(self.word::<4>()?))
-    }
     pub fn parse<T: std::str::FromStr>(&mut self) -> Result<T, String> {
         let t = self.token()?;
         t.parse::<T>().map_err(|_| format!("cannot parse '{t}'"))

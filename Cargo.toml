@@ -14,8 +14,6 @@ metis = ["dep:metis-sys"]
 # rayon-based parallel assembly (never used on wasm32-unknown-emscripten / Pyodide,
 # which has no threads; the serial code path is selected automatically there)
 parallel = ["dep:rayon"]
-# material-model benchmark (symbolic tape vs dual numbers vs compiled num-dual)
-bench = ["dep:num-dual", "dep:nalgebra"]
 
 [dependencies]
 metis-sys = { version = "0.3", optional = true }
@@ -23,8 +21,6 @@ pyo3 = { version = "0.30", features = ["extension-module"] }
 numpy = "0.30"
 # zlib for compressed VTK XML files (pure Rust, builds for WebAssembly)
 miniz_oxide = "0.8"
-num-dual = { version = "0.16.0", optional = true }
-nalgebra = { version = "0.35", optional = true }
 
 [target.'cfg(not(target_os = "emscripten"))'.dependencies]
 rayon = { version = "1", optional = true }

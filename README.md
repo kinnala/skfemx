@@ -51,7 +51,7 @@ same numbers (see `tests/test_vs_skfem.py`).
 | Quadrature points | `Field` (lazy, `.value`, `.grad`), `QuadratureField`, `basis.global_coordinates()`, `mesh_parameters()`, `dx`, `normals`, `zero_w()`, `default_parameters()`, `X`, `W`, `Functional.elemental`, `basis.project`; see [Projection](#projection) |
 | Models | `skfemx.models` (`laplace`, `mass`, `unit_load`, `vector_laplace`, `linear_elasticity`, `divergence`, ...), as `skfem.models`; `laplace`, `mass`, `vector_laplace` and `linear_elasticity` have handwritten kernels on straight-sided simplices (see [Predefined forms](#predefined-forms-skfemxmodels)) |
 | Helpers | `grad, d, div, curl, sym_grad, dot, ddot, mul, prod, trace, transpose, eye, identity, det, inv, cross, mag, dd`, in `skfemx.helpers` (as in scikit-fem) and at the top level (`from skfemx import *` includes them, except the alias `d`); numpy ufuncs (`np.sin`, `np.exp`, `np.sqrt`, …) inside forms |
-| Linear algebra | lazy `A + B`, `c * A`, `A.T`, `A @ x`, `bmat`, `concatenate`, `condense`, `solve(..., solver="lu" \| "cholesky" \| "cg" \| solver_iter_pcg(...) \| callable)`, `.to_scipy()`, `.toarray()` |
+| Linear algebra | lazy `A + B`, `c * A`, `A.T`, `A @ x`, `bmat`, `concatenate`, `condense`, `enforce`, `solve(..., solver="lu" \| "cholesky" \| "cg" \| solver_iter_pcg(...) \| callable)`, `.to_scipy()`, `.toarray()` |
 | Dofs | `get_dofs()`, `get_dofs(name \| {names} \| predicate \| facet indices)`, `.all(["u^1^1", ...])` (skfem dof names), `basis.split(x)`, `doflocs`, `element_dofs` |
 
 Reference cells (vertex, edge and facet orderings) follow scikit-fem, so `p`/`t`
@@ -543,6 +543,13 @@ threads; Cholesky one-shot includes the analysis):
 The iteration counts equal those of scipy's `cg` with scikit-fem's
 `build_pc_diag`. For the 206k-dof problem, the Cholesky solve adds 977 MiB
 to the peak memory; CG adds five work vectors (8 MB).
+
+`enforce(A, b, x=x, D=D)` (as scikit-fem's) is the alternative to
+`condense` that keeps the system's size: the rows `D` are zeroed with
+`diag` on the diagonal and `b[D] = diag * x[D]`, so `solve(*enforce(...))`
+returns the full solution directly. The columns are kept, so the matrix is
+unsymmetric and the direct solver uses LU; `condense` keeps a symmetric
+problem symmetric (Cholesky, CG).
 
 ## Sparse direct solvers
 

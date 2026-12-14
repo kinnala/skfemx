@@ -553,15 +553,6 @@ impl CompiledForm {
             })
             .max()
     }
-    pub fn max_qdata(&self) -> Option<usize> {
-        self.terms
-            .iter()
-            .filter_map(|(_, t)| match t {
-                Term::QData { a, .. } => Some(*a as usize),
-                _ => None,
-            })
-            .max()
-    }
 }
 
 pub fn compile(nodes: &[TNode], root: usize, kind: FormKind) -> Result<CompiledForm, String> {

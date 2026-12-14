@@ -26,8 +26,7 @@ import numpy as np
 from skfemx import (
     Basis, BilinearForm, ElementTetP1, ElementVector, LinearForm, MeshTet, condense, solve,
 )
-from skfemx.expr import stack
-from skfemx.helpers import ddot, sym_grad, trace
+from skfemx.helpers import ddddot, ddot, prod, sym_grad, trace
 
 E, nu = 200e3, 0.3                 # MPa
 sigma_y, H = 250.0, 10e3           # yield stress, isotropic hardening modulus
@@ -35,6 +34,8 @@ mu = E / (2 * (1 + nu))
 kappa = E / (3 * (1 - 2 * nu))     # bulk modulus
 
 I3 = np.eye(3)
+II = np.einsum("ij,kl->ijkl", I3, I3)
+Isym = 0.5 * (np.einsum("ik,jl->ijkl", I3, I3) + np.einsum("il,jk->ijkl", I3, I3))
 
 
 # ------------------------------------------------- return map, form language
@@ -70,16 +71,8 @@ def tangent(w):
     n = s / q
     theta = 1 - 2 * mu * dg / q
     theta_bar = np.sign(dg) * (1 / (1 + H / (3 * mu)) - 1 + theta)
-    rows = []
-    for i in range(3):
-        for j in range(3):
-            for k in range(3):
-                for l in range(3):
-                    isym = 0.5 * (I3[i, k] * I3[j, l] + I3[i, l] * I3[j, k])
-                    rows.append(kappa * I3[i, j] * I3[k, l]
-                                + 2 * mu * theta * (isym - I3[i, j] * I3[k, l] / 3)
-                                - 2 * mu * theta_bar * n[i, j] * n[k, l])
-    return stack(rows)          # 81 components, reshaped below
+    return (kappa * II + 2 * mu * theta * (Isym - II / 3)
+            - 2 * mu * theta_bar * prod(n, n))
 
 
 # ------------------------------------------------------- return map, NumPy
@@ -96,9 +89,7 @@ def return_map_numpy(G, eps_p, alpha):
     sig = kappa * np.einsum("ii...", eps) * I3[:, :, None, None] + s - 2 * mu * dg * n
     theta = 1 - 2 * mu * dg / q
     theta_bar = np.sign(dg) * (1 / (1 + H / (3 * mu)) - 1 + theta)
-    II = np.einsum("ij,kl->ijkl", I3, I3)[..., None, None]
-    Isym = 0.5 * (np.einsum("ik,jl->ijkl", I3, I3) + np.einsum("il,jk->ijkl", I3, I3))[..., None, None]
-    C = (kappa * II + 2 * mu * theta * (Isym - II / 3)
+    C = (kappa * II[..., None, None] + 2 * mu * theta * (Isym - II / 3)[..., None, None]
          - 2 * mu * theta_bar * np.einsum("ij...,kl...->ijkl...", n, n))
     return sig, eps_p + dg * n, alpha + np.sqrt(2 / 3) * dg, C
 
@@ -107,9 +98,7 @@ def return_map_numpy(G, eps_p, alpha):
 
 @BilinearForm
 def jacobian(u, v, w):
-    eu, ev = sym_grad(u), sym_grad(v)
-    Ceu = stack([stack([(w.C[i, j] * eu).sum() for j in range(3)]) for i in range(3)])
-    return ddot(Ceu, ev)
+    return ddddot(w.C, prod(sym_grad(u), sym_grad(v)))
 
 
 @LinearForm
@@ -141,7 +130,7 @@ def run(numpy=False, steps=12, umax=4e-3, n=4, verbose=True):
             else:
                 h = dict(u=x, eps_p=eps_p, alpha=alpha)
                 s = basis.interpolate(sigma, **h)                         # inlined below
-                C = np.asarray(basis.interpolate(tangent, **h)).reshape(3, 3, 3, 3, basis.nelems, basis.nqp)
+                C = np.asarray(basis.interpolate(tangent, **h))
             r = np.asarray(internal_force.assemble(basis, s=s))
             res = np.linalg.norm(np.delete(r, D))
             if res < 1e-8 * max(1.0, np.abs(r[Dx1]).sum()):

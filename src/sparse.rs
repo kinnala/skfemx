@@ -185,6 +185,33 @@ impl Csr {
         Csr { nrows: self.ncols, ncols: self.nrows, rowptr, colidx, vals, reuse: self.reuse }
     }
 
+    /// Zero the rows `rows` and set their diagonal entries to `diag`
+    /// (scikit-fem's `enforce`). The columns are kept, so a symmetric matrix
+    /// becomes unsymmetric. Zeroed entries stay as explicit zeros; the
+    /// pattern only changes if a row lacks its diagonal entry.
+    pub fn enforce_rows(&self, rows: &[usize], diag: f64) -> Csr {
+        let mut m = self.clone();
+        let mut missing = vec![];
+        for &i in rows {
+            let (s, e) = (m.rowptr[i], m.rowptr[i + 1]);
+            m.vals[s..e].fill(0.0);
+            match m.colidx[s..e].binary_search(&i) {
+                Ok(k) => m.vals[s + k] = diag,
+                Err(_) => missing.push(i),
+            }
+        }
+        if missing.is_empty() || diag == 0.0 {
+            return m;
+        }
+        let (mut r, mut c, mut v) = m.triplets();
+        for i in missing {
+            r.push(i);
+            c.push(i);
+            v.push(diag);
+        }
+        Csr::from_triplets(m.nrows, m.ncols, &r, &c, &v)
+    }
+
     /// Rows `rows` and columns `cols` (in the given orders).
     pub fn submatrix(&self, rows: &[usize], cols: &[usize]) -> Csr {
         let mut cmap = vec![usize::MAX; self.ncols];

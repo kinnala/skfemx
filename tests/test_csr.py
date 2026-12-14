@@ -135,6 +135,13 @@ def test_solver_results_unchanged_by_csr():
         S = scipy_of(Mx)
         rhs = np.cos(np.arange(S.shape[0]) + 0.5)
         ref = spla.spsolve(S.tocsc(), rhs)
+
+        normS = abs(S).sum(axis=0).max()   # 1-norm
         for meth in methods:
             x = Mx.solve(rhs, meth)
-            assert np.linalg.norm(x - ref) <= 1e-10 * np.linalg.norm(ref), meth
+            # backward error: what a stable solver guarantees for any matrix
+            assert np.linalg.norm(S @ x - rhs, 1) <= 1e-14 * normS * np.linalg.norm(x, 1), meth
+            # forward error against scipy only for the well-conditioned P
+            # (R's condition number is ~3e9, so solvers may differ by ~1e-7)
+            if Mx is P:
+                assert np.linalg.norm(x - ref) <= 1e-10 * np.linalg.norm(ref), meth

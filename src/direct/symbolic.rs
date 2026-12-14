@@ -365,11 +365,6 @@ const METIS_K: f64 = 3.75e4;
 
 /// Nested dissection with BFS level-structure separators on the compressed
 /// graph (vertex weights = merged dofs); small leaves kept in BFS order.
-pub fn nested_dissection(g0: &Graph) -> Vec<usize> {
-    let (g, members) = compress(g0);
-    nd_compressed(g0.n, &g, &members)
-}
-
 fn nd_compressed(n0: usize, g: &Graph, members: &[Vec<usize>]) -> Vec<usize> {
     let prof = std::env::var("SKFEMX_PROFILE").is_ok();
     let t = std::time::Instant::now();

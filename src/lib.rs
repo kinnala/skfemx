@@ -2,8 +2,6 @@
 
 pub mod assemble;
 pub mod direct;
-#[cfg(feature = "bench")]
-pub mod bench;
 pub mod element;
 pub mod form;
 pub mod geometry;
@@ -388,15 +386,6 @@ impl PyBasis {
     fn nqp(&self) -> usize {
         self.inner.nq()
     }
-    #[getter]
-    fn ncomps(&self) -> usize {
-        self.inner.elem.comps.len()
-    }
-    /// For each component: (is_vector, vdim, spec)
-    fn components(&self) -> Vec<(bool, usize, String)> {
-        let e = &self.inner.elem;
-        e.comps.iter().enumerate().map(|(i, c)| (c.vector, c.vdim, e.component_spec(i))).collect()
-    }
     fn dofnames(&self) -> Vec<String> {
         self.inner.elem.local.iter().map(|l| l.name.clone()).collect()
     }
@@ -499,14 +488,6 @@ struct PyForm {
 
 #[pymethods]
 impl PyForm {
-    #[getter]
-    fn ncoefficients(&self) -> usize {
-        self.inner.outputs.len()
-    }
-    #[getter]
-    fn tape_length(&self) -> usize {
-        self.inner.tape.len()
-    }
     fn __repr__(&self) -> String {
         format!(
             "<compiled {:?} form: {} coefficient(s), {} registers, {} instructions>",
@@ -631,6 +612,17 @@ impl PySparse {
     }
     fn transpose(&self) -> PySparse {
         PySparse::wrap(self.inner.transpose())
+    }
+    /// rows `rows` zeroed, their diagonal entries set to `diag`
+    #[pyo3(signature = (rows, diag=1.0))]
+    fn enforce_rows(&self, rows: Vec<usize>, diag: f64) -> PyResult<PySparse> {
+        if self.inner.nrows != self.inner.ncols {
+            return Err(err("enforce: the matrix must be square".into()));
+        }
+        if rows.iter().any(|&r| r >= self.inner.nrows) {
+            return Err(err("enforce: index out of range".into()));
+        }
+        Ok(PySparse::wrap(self.inner.enforce_rows(&rows, diag)))
     }
     fn submatrix(&self, rows: Vec<usize>, cols: Vec<usize>) -> PyResult<PySparse> {
         if rows.iter().any(|&r| r >= self.inner.nrows) || cols.iter().any(|&c| c >= self.inner.ncols) {
@@ -872,43 +864,6 @@ fn assemble_functional(py: Python<'_>, form: &PyForm, basis: &PyBasis, fields: V
     }
 }
 
-#[cfg(feature = "bench")]
-#[pyclass(name = "EnergyForm", module = "skfemx._core", frozen)]
-struct PyEnergy {
-    inner: bench::EnergyForm,
-}
-
-#[cfg(feature = "bench")]
-#[pymethods]
-impl PyEnergy {
-    /// (instructions in the derivative tape, instructions in the primal tape)
-    #[getter]
-    fn tape_lengths(&self) -> (usize, usize) {
-        (self.inner.sym.tape.len(), self.inner.primal.tape.len())
-    }
-}
-
-#[cfg(feature = "bench")]
-#[pyfunction]
-fn compile_energy(nodes: Vec<(String, Vec<usize>, Vec<i64>, Vec<f64>, Vec<usize>)>, root: usize) -> PyResult<PyEnergy> {
-    let nodes: Vec<TNode> = nodes
-        .into_iter()
-        .map(|(op, args, ints, floats, shape)| TNode { op, args, ints, floats, shape })
-        .collect();
-    Ok(PyEnergy { inner: bench::compile_energy(&nodes, root).map_err(err)? })
-}
-
-/// Returns (outputs of shape (npts, 55), seconds spent in Rust).
-#[cfg(feature = "bench")]
-#[pyfunction]
-fn bench_energy<'py>(py: Python<'py>, form: &PyEnergy, model: &str, method: &str, x: PyReadonlyArray2<f64>) -> PyResult<(Bound<'py, PyArray2<f64>>, f64)> {
-    let xs = x.as_slice()?.to_vec();
-    let n = xs.len() / bench::NV;
-    let mut out = vec![0.0; n * bench::NOUT];
-    let t = py.detach(|| bench::run(&form.inner, model, method, &xs, &mut out)).map_err(err)?;
-    Ok((to2d(py, n, bench::NOUT, out), t))
-}
-
 fn fields_to_py<'py>(py: Python<'py>, fields: &[io::Field]) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     for f in fields {
@@ -1062,11 +1017,5 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(weld, m)?)?;
     m.add_function(wrap_pyfunction!(write_mesh, m)?)?;
     m.add_function(wrap_pyfunction!(parallel_enabled, m)?)?;
-    #[cfg(feature = "bench")]
-    {
-        m.add_class::<PyEnergy>()?;
-        m.add_function(wrap_pyfunction!(compile_energy, m)?)?;
-        m.add_function(wrap_pyfunction!(bench_energy, m)?)?;
-    }
     Ok(())
 }

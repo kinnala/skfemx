@@ -9,7 +9,7 @@ import numpy as np
 from .expr import Expr, as_expr, stack, transpose as _transpose
 
 __all__ = [
-    "grad", "d", "div", "curl", "sym_grad", "dot", "ddot", "mul", "prod",
+    "grad", "d", "div", "curl", "sym_grad", "dot", "ddot", "dddot", "ddddot", "mul", "prod",
     "trace", "transpose", "eye", "identity", "det", "inv", "cross", "mag",
     "dd", "hessian", "laplacian", "inner",
 ]
@@ -49,12 +49,32 @@ def inner(u, v):
     return u * v if u.shape == () else (u * v).sum()
 
 
+def _contract(name, rank, A, B):
+    A, B = as_expr(A), as_expr(B)
+    if A.shape != B.shape or A.ndim != rank:
+        raise ValueError(f"{name}: needs two rank-{rank} tensors of equal shape, got {A.shape} and {B.shape}")
+    return (A * B).sum()
+
+
 def ddot(A, B):
     """Double contraction ``sum_ij A_ij B_ij``."""
-    A, B = as_expr(A), as_expr(B)
-    if A.shape != B.shape or A.ndim != 2:
-        raise ValueError(f"ddot: needs two matrices of equal shape, got {A.shape} and {B.shape}")
-    return (A * B).sum()
+    return _contract("ddot", 2, A, B)
+
+
+def dddot(A, B):
+    """Triple contraction ``sum_ijk A_ijk B_ijk``."""
+    return _contract("dddot", 3, A, B)
+
+
+def ddddot(A, B):
+    """Quadruple contraction ``sum_ijkl A_ijkl B_ijkl``.
+
+    For example ``ddddot(C, prod(sym_grad(v), sym_grad(u)))`` is
+    ``(C : eps(u)) : eps(v) = C_ijkl eps(v)_ij eps(u)_kl``; with a tangent
+    that has major symmetry (``C_ijkl = C_klij``) the order of ``u`` and ``v``
+    does not matter.
+    """
+    return _contract("ddddot", 4, A, B)
 
 
 def mul(A, x):
@@ -71,12 +91,20 @@ def mul(A, x):
     return A * x
 
 
-def prod(u, v):
-    """Outer product ``u_i v_j``."""
-    u, v = as_expr(u), as_expr(v)
-    if u.ndim != 1 or v.ndim != 1:
-        raise ValueError("prod: needs two vectors")
-    return stack([u[i] * v for i in range(u.shape[0])])
+def _outer(u, v):
+    if u.ndim == 0:
+        return u * v
+    return stack([_outer(u[i], v) for i in range(u.shape[0])])
+
+
+def prod(u, v, w=None):
+    """Outer (tensor) product of tensors of any rank: ``u_I v_J`` (``u_I v_J w_K``).
+
+    For vectors this is ``u_i v_j`` as in :func:`skfem.helpers.prod`; for
+    matrices it is the rank-4 tensor ``A_ij B_kl``.
+    """
+    out = _outer(as_expr(u), as_expr(v))
+    return out if w is None else _outer(out, as_expr(w))
 
 
 def trace(A):
