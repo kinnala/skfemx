@@ -1,97 +1,12 @@
 """Form helpers mirroring :mod:`skfem.helpers`.
 
-Inside forms the functions operate on symbolic expressions (see
-:mod:`skfemx.expr`) and compile down to elementwise arithmetic, gather,
-stack and sum. Called on arrays of values at quadrature points (fields,
-``QuadratureField``, arrays of shape ``(..., nelems, nqp)``) and with no
-symbolic argument, they compute with NumPy as scikit-fem's helpers do.
+All functions operate on symbolic expressions (see :mod:`skfemx.expr`) and
+compile down to elementwise arithmetic, gather, stack and sum.
 """
-
-import functools
 
 import numpy as np
 
 from .expr import Expr, as_expr, stack, transpose as _transpose
-
-
-def _has_expr(a):
-    if isinstance(a, Expr):
-        return True
-    return isinstance(a, (tuple, list)) and any(_has_expr(x) for x in a)
-
-
-def _numeric(args):
-    """Arrays (or fields) and no symbolic expression among the arguments."""
-    from .fields import Field
-    return not any(_has_expr(a) for a in args) and any(isinstance(a, (np.ndarray, Field)) for a in args)
-
-
-def _arr(a):
-    from .fields import Field
-    return np.asarray(a) if isinstance(a, Field) else a
-
-
-def _numpy(impl):
-    """Use the NumPy implementation ``impl`` for array arguments."""
-    def deco(f):
-        @functools.wraps(f)
-        def wrapper(*args, **kwargs):
-            if _numeric(args):
-                return impl(*(_arr(a) for a in args), **kwargs)
-            return f(*args, **kwargs)
-        return wrapper
-    return deco
-
-
-def _np_det(A):
-    if A.shape[0] == 3:
-        return (A[0, 0] * (A[1, 1] * A[2, 2] - A[1, 2] * A[2, 1])
-                - A[0, 1] * (A[1, 0] * A[2, 2] - A[1, 2] * A[2, 0])
-                + A[0, 2] * (A[1, 0] * A[2, 1] - A[1, 1] * A[2, 0]))
-    if A.shape[0] == 2:
-        return A[0, 0] * A[1, 1] - A[1, 0] * A[0, 1]
-    raise ValueError("det: needs a 2x2 or 3x3 matrix")
-
-
-def _np_inv(A):
-    A = np.asarray(A)
-    D = _np_det(A)
-    out = np.zeros_like(A, dtype=np.result_type(A, D))
-    n = A.shape[0]
-    if n == 2:
-        out[0, 0], out[0, 1], out[1, 0], out[1, 1] = A[1, 1] / D, -A[0, 1] / D, -A[1, 0] / D, A[0, 0] / D
-        return out
-    if n != 3:
-        raise ValueError("inv: needs a 2x2 or 3x3 matrix")
-    for a in range(3):
-        for b in range(3):
-            a1, a2 = (b + 1) % 3, (b + 2) % 3
-            b1, b2 = (a + 1) % 3, (a + 2) % 3
-            out[a, b] = (A[a1, b1] * A[a2, b2] - A[a1, b2] * A[a2, b1]) / D
-    return out
-
-
-def _np_cross(A, B):
-    if A.shape[0] == 2:
-        return A[0] * B[1] - A[1] * B[0]
-    return np.array([A[1] * B[2] - A[2] * B[1], A[2] * B[0] - A[0] * B[2], A[0] * B[1] - A[1] * B[0]])
-
-
-def _np_inner(u, v):
-    if u.ndim == 2:
-        return u * v
-    return np.einsum("i...,i...", u, v) if u.ndim == 3 else np.einsum("ij...,ij...", u, v)
-
-
-def _np_prod(u, v, w=None):
-    if w is None:
-        return np.einsum("i...,j...->ij...", u, v)
-    return np.einsum("i...,j...,k...->ijk...", u, v, w)
-
-
-def _np_eye(w, n):
-    w = np.asarray(w)
-    return np.einsum("ij,...->ij...", np.eye(n), w)
 
 __all__ = [
     "grad", "d", "div", "curl", "sym_grad", "dot", "ddot", "dddot", "ddddot", "mul", "prod",
@@ -110,7 +25,6 @@ def grad(u):
 d = grad
 
 
-@_numpy(lambda u, v: np.einsum("i...,i...", u, v))
 def dot(u, v):
     """Contraction over the first index: ``sum_i u_i v_i``."""
     u, v = as_expr(u), as_expr(v)
@@ -127,7 +41,6 @@ def dot(u, v):
     return out
 
 
-@_numpy(_np_inner)
 def inner(u, v):
     """Inner product of tensors of equal shape (``u * v``, ``dot``, ``ddot``, ...)."""
     u, v = as_expr(u), as_expr(v)
@@ -143,19 +56,16 @@ def _contract(name, rank, A, B):
     return (A * B).sum()
 
 
-@_numpy(lambda u, v: np.einsum("ij...,ij...", u, v))
 def ddot(A, B):
     """Double contraction ``sum_ij A_ij B_ij``."""
     return _contract("ddot", 2, A, B)
 
 
-@_numpy(lambda u, v: np.einsum("ijk...,ijk...", u, v))
 def dddot(A, B):
     """Triple contraction ``sum_ijk A_ijk B_ijk``."""
     return _contract("dddot", 3, A, B)
 
 
-@_numpy(lambda u, v: np.einsum("ijkl...,ijkl...", u, v))
 def ddddot(A, B):
     """Quadruple contraction ``sum_ijkl A_ijkl B_ijkl``.
 
@@ -167,7 +77,6 @@ def ddddot(A, B):
     return _contract("ddddot", 4, A, B)
 
 
-@_numpy(lambda A, x: np.einsum("ij...,j...->i...", A, x))
 def mul(A, x):
     """Matrix-vector or matrix-matrix product."""
     A, x = as_expr(A), as_expr(x)
@@ -188,7 +97,6 @@ def _outer(u, v):
     return stack([_outer(u[i], v) for i in range(u.shape[0])])
 
 
-@_numpy(_np_prod)
 def prod(u, v, w=None):
     """Outer (tensor) product of tensors of any rank: ``u_I v_J`` (``u_I v_J w_K``).
 
@@ -199,7 +107,6 @@ def prod(u, v, w=None):
     return out if w is None else _outer(out, as_expr(w))
 
 
-@_numpy(lambda T: np.einsum("ii...", T))
 def trace(A):
     A = as_expr(A)
     if A.ndim != 2 or A.shape[0] != A.shape[1]:
@@ -208,7 +115,6 @@ def trace(A):
     return Expr("gather", [A], ints=[i * n + i for i in range(n)], shape=(n,)).sum()
 
 
-@_numpy(lambda T: np.einsum("ij...->ji...", T))
 def transpose(A):
     return _transpose(A)
 
@@ -221,8 +127,6 @@ def div(u):
         # the element provides the divergence (H(div) elements)
         return u.div
     g = u.grad
-    if not isinstance(g, Expr):
-        return trace(g)
     if g.ndim != 2:
         raise ValueError("div() needs a vector-valued function")
     return trace(g)
@@ -234,15 +138,6 @@ def curl(u):
         # the element provides the curl (H(curl) elements)
         return u.curl
     g = grad(u)
-    if not isinstance(g, Expr):
-        g = np.asarray(g)
-        if g.ndim == 3 and g.shape[0] == 2:
-            return np.array([g[1], -g[0]])
-        if g.ndim == 4 and g.shape[:2] == (2, 2):
-            return g[1, 0] - g[0, 1]
-        if g.ndim == 4 and g.shape[:2] == (3, 3):
-            return np.array([g[2, 1] - g[1, 2], g[0, 2] - g[2, 0], g[1, 0] - g[0, 1]])
-        raise ValueError("curl: unsupported shape")
     if g.ndim == 1 and g.shape[0] == 2:
         return stack([g[1], -g[0]])
     if g.ndim == 2 and g.shape == (2, 2):
@@ -254,10 +149,9 @@ def curl(u):
 
 def sym_grad(u):
     g = grad(u)
-    return 0.5 * (g + transpose(g))
+    return 0.5 * (g + _transpose(g))
 
 
-@_numpy(_np_eye)
 def eye(w, size):
     """``w`` times the identity matrix of the given size."""
     w = as_expr(w)
@@ -275,7 +169,6 @@ def identity(w, N=None):
     return eye(1.0, N)
 
 
-@_numpy(_np_det)
 def det(A):
     A = as_expr(A)
     if A.shape == (2, 2):
@@ -289,7 +182,6 @@ def det(A):
     raise ValueError("det: needs a 2x2 or 3x3 matrix")
 
 
-@_numpy(_np_inv)
 def inv(A):
     A = as_expr(A)
     D = det(A)
@@ -308,7 +200,6 @@ def inv(A):
     raise ValueError("inv: needs a 2x2 or 3x3 matrix")
 
 
-@_numpy(_np_cross)
 def cross(u, v):
     u, v = as_expr(u), as_expr(v)
     if u.shape == (3,) and v.shape == (3,):
@@ -318,7 +209,6 @@ def cross(u, v):
     raise ValueError("cross: needs two 2D or 3D vectors")
 
 
-@_numpy(lambda u: np.sqrt(np.einsum("i...,i...", u, u)))
 def mag(u):
     u = as_expr(u)
     return np.sqrt(dot(u, u))

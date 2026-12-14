@@ -1,6 +1,5 @@
-"""EdgeBasis (integrals along edges of 3D meshes), Basis.probes /
-interpolator and the form helpers on arrays; scikit-fem as the oracle where
-installed."""
+"""EdgeBasis (integrals along edges of 3D meshes) and Basis.probes /
+interpolator; scikit-fem as the oracle where installed."""
 
 import importlib
 
@@ -179,27 +178,3 @@ def test_probes_vs_skfem(M, E):
     pts = np.random.default_rng(1).uniform(0.01, 0.99, (sm.p.shape[0], 25))
     assert np.allclose(np.asarray(xb.probes(pts) @ u[p]), sb.probes(pts) @ u, atol=1e-12)
 
-
-# -- helpers on arrays ---------------------------------------------------------------
-def test_helpers_on_arrays_vs_skfem():
-    pytest.importorskip("skfem")
-    import skfem.helpers as SH
-    import skfemx.helpers as XH
-    rng = np.random.default_rng(2)
-    u, v = rng.standard_normal((3, 4, 5)), rng.standard_normal((3, 4, 5))
-    A, B = rng.standard_normal((3, 3, 4, 5)), rng.standard_normal((3, 3, 4, 5))
-    for name, args in [("dot", (u, v)), ("ddot", (A, B)), ("mul", (A, u)), ("trace", (A,)), ("transpose", (A,)),
-                       ("det", (A,)), ("inv", (A,)), ("cross", (u, v)), ("prod", (u, v)), ("inner", (A, B)),
-                       ("inner", (u, v))]:
-        assert np.allclose(getattr(XH, name)(*args), getattr(SH, name)(*args)), name
-    assert np.allclose(XH.eye(u[0], 3), np.asarray(SH.eye(u[0], 3)))
-    assert np.allclose(XH.mag(u), np.sqrt(np.sum(u ** 2, axis=0)))
-    # fields: gradients of an interpolated vector field
-    m = X.MeshTet().refined(1)
-    b = X.Basis(m, X.ElementVector(X.ElementTetP2()))
-    x = rng.standard_normal(b.N)
-    f = b.interpolate(x)
-    g = np.asarray(f.grad)
-    assert np.allclose(XH.sym_grad(f), 0.5 * (g + np.einsum("ij...->ji...", g)))
-    assert np.allclose(XH.div(f), np.einsum("ii...", g))
-    assert np.allclose(XH.curl(f), [g[2, 1] - g[1, 2], g[0, 2] - g[2, 0], g[1, 0] - g[0, 1]])
