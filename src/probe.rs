@@ -109,75 +109,123 @@ fn in_box(x: &[f64; 3], bx: &([f64; 3], [f64; 3]), dim: usize) -> bool {
     (0..dim).all(|d| x[d] >= bx.0[d] && x[d] <= bx.1[d])
 }
 
-/// The element containing each point and the reference coordinates of the
-/// point in it (meshes with `gdim == tdim`). Elements are searched through
-/// a uniform grid of their bounding boxes (about one grid cell per
-/// element), in increasing index; the first element that contains the point
-/// (to a tolerance) is taken.
+/// A uniform grid of the element bounding boxes (about one grid cell per
+/// element), built on first use and kept on the mesh (`Mesh::locator`).
 ///
 /// A bounding-volume hierarchy was measured against the grid: it was faster
 /// only for points clustered in the fine part of strongly graded meshes
 /// (by 25-40 %), and slower to build (2x in 2D) and to query on the other
 /// meshes and point sets (up to 2x).
-pub fn locate(mesh: &Mesh, pts: &[[f64; 3]]) -> Result<Vec<(usize, [f64; 3])>, String> {
-    let (gdim, tdim) = (mesh.gdim, mesh.tdim());
-    if gdim != tdim {
-        return Err("points can only be located in meshes whose cells have the dimension of the space".into());
-    }
-    let ne = mesh.nelems();
-    let boxes = element_boxes(mesh);
-    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    for (a, b) in &boxes {
+#[derive(Debug)]
+pub struct Locator {
+    boxes: Vec<([f64; 3], [f64; 3])>,
+    lo: [f64; 3],
+    hi: [f64; 3],
+    /// grid cells per axis
+    n: usize,
+    /// elements of grid cell `c`: `items[start[c]..start[c + 1]]`, increasing
+    start: Vec<usize>,
+    items: Vec<u32>,
+}
+
+impl Locator {
+    pub fn new(mesh: &Mesh) -> Locator {
+        let gdim = mesh.gdim;
+        let ne = mesh.nelems();
+        let boxes = element_boxes(mesh);
+        let (mut lo, mut hi) = ([0.0; 3], [0.0; 3]);
         for d in 0..gdim {
-            lo[d] = lo[d].min(a[d]);
-            hi[d] = hi[d].max(b[d]);
+            lo[d] = f64::INFINITY;
+            hi[d] = f64::NEG_INFINITY;
         }
+        for (a, b) in &boxes {
+            for d in 0..gdim {
+                lo[d] = lo[d].min(a[d]);
+                hi[d] = hi[d].max(b[d]);
+            }
+        }
+        let n = ((ne as f64).powf(1.0 / gdim as f64).ceil() as usize).max(1);
+        let mut loc = Locator { boxes, lo, hi, n, start: vec![], items: vec![] };
+        // two passes: count, then fill (elements in increasing index)
+        let ncells = n.pow(gdim as u32);
+        let mut start = vec![0usize; ncells + 1];
+        for b in &loc.boxes {
+            loc.cells_of(b, gdim, |c| start[c + 1] += 1);
+        }
+        for c in 0..ncells {
+            start[c + 1] += start[c];
+        }
+        let mut items = vec![0u32; start[ncells]];
+        let mut fill = start.clone();
+        for (e, b) in loc.boxes.iter().enumerate() {
+            loc.cells_of(b, gdim, |c| {
+                items[fill[c]] = e as u32;
+                fill[c] += 1;
+            });
+        }
+        loc.start = start;
+        loc.items = items;
+        loc
     }
-    let n = ((ne as f64).powf(1.0 / gdim as f64).ceil() as usize).max(1);
-    let cell_of = |x: f64, d: usize| -> usize {
-        let t = (x - lo[d]) / (hi[d] - lo[d]).max(1e-300);
-        ((t * n as f64).floor().max(0.0) as usize).min(n - 1)
-    };
-    let ncells = n.pow(gdim as u32);
-    let mut bins: Vec<Vec<usize>> = vec![vec![]; ncells];
-    for (e, (a, b)) in boxes.iter().enumerate() {
+
+    #[inline]
+    fn cell_of(&self, x: f64, d: usize) -> usize {
+        let t = (x - self.lo[d]) / (self.hi[d] - self.lo[d]).max(1e-300);
+        ((t * self.n as f64).floor().max(0.0) as usize).min(self.n - 1)
+    }
+
+    /// Call `f` with every grid cell that the box overlaps.
+    fn cells_of(&self, b: &([f64; 3], [f64; 3]), gdim: usize, mut f: impl FnMut(usize)) {
         let (mut i0, mut i1) = ([0usize; 3], [0usize; 3]);
         for d in 0..gdim {
-            i0[d] = cell_of(a[d], d);
-            i1[d] = cell_of(b[d], d);
+            i0[d] = self.cell_of(b.0[d], d);
+            i1[d] = self.cell_of(b.1[d], d);
         }
         for i in i0[0]..=i1[0] {
             for j in i0[1]..=i1[1] {
                 for k in i0[2]..=i1[2] {
-                    bins[index(gdim, n, [i, j, k])].push(e);
+                    f(index(gdim, self.n, [i, j, k]));
                 }
             }
         }
     }
-    let simplex = mesh.cell.is_simplex();
-    let mut out = Vec::with_capacity(pts.len());
-    for x in pts {
-        let outside = (0..gdim).any(|d| x[d] < lo[d] || x[d] > hi[d]);
-        let found = if outside {
-            None
-        } else {
-            let mut ix = [0usize; 3];
-            for d in 0..gdim {
-                ix[d] = cell_of(x[d], d);
-            }
-            bins[index(gdim, n, ix)].iter().find_map(|&e| {
-                if !in_box(x, &boxes[e], gdim) {
-                    return None;
-                }
-                invert(mesh, e, x).filter(|xi| inside(simplex, tdim, xi, TOL)).map(|xi| (e, xi))
-            })
-        };
-        match found {
-            Some(f) => out.push(f),
-            None => return Err(format!("the point {:?} is outside of the mesh", &x[..gdim])),
+
+    /// The first element (in increasing index) containing `x`, and the
+    /// reference coordinates of `x` in it.
+    fn find(&self, mesh: &Mesh, x: &[f64; 3]) -> Option<(usize, [f64; 3])> {
+        let (gdim, tdim) = (mesh.gdim, mesh.tdim());
+        if (0..gdim).any(|d| x[d] < self.lo[d] || x[d] > self.hi[d]) {
+            return None;
         }
+        let mut ix = [0usize; 3];
+        for d in 0..gdim {
+            ix[d] = self.cell_of(x[d], d);
+        }
+        let c = index(gdim, self.n, ix);
+        let simplex = mesh.cell.is_simplex();
+        self.items[self.start[c]..self.start[c + 1]].iter().find_map(|&e| {
+            let e = e as usize;
+            if !in_box(x, &self.boxes[e], gdim) {
+                return None;
+            }
+            invert(mesh, e, x).filter(|xi| inside(simplex, tdim, xi, TOL)).map(|xi| (e, xi))
+        })
     }
-    Ok(out)
+}
+
+/// The element containing each point and the reference coordinates of the
+/// point in it (meshes with `gdim == tdim`), through the mesh's cached
+/// [`Locator`]: the first element in increasing index that contains the
+/// point (to a tolerance).
+pub fn locate(mesh: &Mesh, pts: &[[f64; 3]]) -> Result<Vec<(usize, [f64; 3])>, String> {
+    let gdim = mesh.gdim;
+    if gdim != mesh.tdim() {
+        return Err("points can only be located in meshes whose cells have the dimension of the space".into());
+    }
+    let loc = mesh.locator();
+    pts.iter()
+        .map(|x| loc.find(mesh, x).ok_or_else(|| format!("the point {:?} is outside of the mesh", &x[..gdim])))
+        .collect()
 }
 
 /// Linear index of a grid cell (`gdim` used indices).

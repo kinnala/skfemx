@@ -345,6 +345,9 @@ pub struct Mesh {
     topo: Arc<OnceLock<Topology>>,
     fmap: Arc<OnceLock<FastMap<[usize; 4], usize>>>,
     orient: Arc<OnceLock<Orientations>>,
+    // point location (depends on the coordinates: a copy with other
+    // coordinates or another geometry gets a fresh one, see `regeometry`)
+    locator: Arc<OnceLock<crate::probe::Locator>>,
 }
 
 impl Mesh {
@@ -424,6 +427,7 @@ impl Mesh {
             topo: Arc::new(OnceLock::new()),
             fmap: Arc::new(OnceLock::new()),
             orient: Arc::new(OnceLock::new()),
+            locator: Arc::new(OnceLock::new()),
         })
     }
 
@@ -490,9 +494,23 @@ impl Mesh {
     }
     /// The mesh without its curved geometry (same vertices, topology and tags).
     pub fn linear(&self) -> Mesh {
-        let mut m = self.clone();
+        let mut m = self.regeometry();
         m.quadratic = None;
         m
+    }
+
+    /// A copy (sharing topology, orientations and tags) whose coordinates
+    /// or geometry are about to change: the caches that depend on them are
+    /// not shared.
+    fn regeometry(&self) -> Mesh {
+        let mut m = self.clone();
+        m.locator = Arc::new(OnceLock::new());
+        m
+    }
+
+    /// The point locator of the mesh (built on first use).
+    pub fn locator(&self) -> &crate::probe::Locator {
+        self.locator.get_or_init(|| crate::probe::Locator::new(self))
     }
     /// Quadratic mesh from nodes and connectivity listing all P2/Q2 nodes of
     /// each element in the local DOF order (vertices, edges, facets,
@@ -763,7 +781,7 @@ impl Mesh {
                 coords.len()
             ));
         }
-        let mut m = self.clone();
+        let mut m = self.regeometry();
         match &self.quadratic {
             None => m.p = coords,
             Some(q) => {

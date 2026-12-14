@@ -193,3 +193,39 @@ def test_probes_graded_mesh(M, E):
     rng = np.random.default_rng(3)
     pts = np.hstack([rng.uniform(0, 1, (m.dim(), 200)) ** 4, m.p[:, ::5]])
     assert np.allclose(np.asarray(b.probes(pts) @ u), f(pts), rtol=0, atol=1e-12)
+
+
+def test_probes_cache_follows_the_coordinates():
+    """The point locator is kept on the mesh: copies with other coordinates
+    (scaled, translated, morphed, the linear mesh of a curved one) locate in
+    their own geometry, also after the original was probed."""
+    m = X.MeshTri().refined(3)
+    b = X.Basis(m, X.ElementTriP1())
+    u = b.doflocs[0] + 2 * b.doflocs[1]
+    pts = np.array([[0.3, 0.7, 0.05], [0.6, 0.2, 0.95]])
+    assert np.allclose(np.asarray(b.probes(pts) @ u), pts[0] + 2 * pts[1])
+    # (copy, map of the points, a point of the original domain outside the copy)
+    cases = [(m.scaled(0.5), lambda x: 0.5 * x, [0.75, 0.75]),
+             (m.translated([1.0, -1.0]), lambda x: x + np.array([[1.0], [-1.0]]), [0.5, 0.5]),
+             # affine, so that the points keep their barycentric coordinates
+             (m.morphed(lambda p: p[0] + 0.5 * p[1]), lambda x: np.array([x[0] + 0.5 * x[1], x[1]]), [0.1, 0.9])]
+    for t, f, out in cases:
+        bt = X.Basis(t, X.ElementTriP1())
+        # the same DOF vector: its value at the image of a point is unchanged
+        assert np.allclose(np.asarray(bt.probes(f(pts)) @ u), pts[0] + 2 * pts[1])
+        if out is not None:
+            b.probes(np.array(out)[:, None])
+            with pytest.raises(ValueError, match="outside"):
+                bt.probes(np.array(out)[:, None])
+    # tag-only copies share the locator
+    mt = m.with_boundaries({"left": lambda x: x[0] == 0})
+    assert np.allclose(np.asarray(X.Basis(mt, X.ElementTriP1()).probes(pts) @ u), pts[0] + 2 * pts[1])
+    # a curved disk and its linear mesh, an octagon: a point between the
+    # boundary vertices, inside the disk and outside the octagon
+    c = X.MeshTri2.init_circle(1)
+    a = np.pi / 8
+    x = 0.99 * np.array([[np.cos(a)], [np.sin(a)]])
+    X.Basis(c, X.ElementTriP2()).probes(x)
+    with pytest.raises(ValueError, match="outside"):
+        X.Basis(c.to_linear(), X.ElementTriP1()).probes(x)
+    X.Basis(c, X.ElementTriP2()).probes(x)
