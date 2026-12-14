@@ -1,6 +1,6 @@
 """BilinearForm, LinearForm and Functional with scikit-fem syntax.
 
-``form.assemble(...)`` and ``asm(form, ...)`` return lazy objects; the form is
+``form.assemble(...)`` returns lazy objects; the form is
 traced, compiled and assembled in Rust only when a result is needed.
 """
 
@@ -22,18 +22,15 @@ class FormExtraParams:
     2D and surfaces in 3D on cell bases (oriented by the element's vertex
     order). ``w.t`` is the unit tangent of curves (cell bases) and of edges
     (edge bases). ``kind`` is the kind of the basis: ``"cell"``,
-    ``"facet"`` or ``"edge"``. ``idx`` (scikit-fem's ``w.idx``, for
-    ``helpers.jump``) is set when ``asm`` is given lists of bases."""
+    ``"facet"`` or ``"edge"``."""
 
-    def __init__(self, dim, kind, values, tdim=None, idx=None):
+    def __init__(self, dim, kind, values, tdim=None):
         tdim = dim if tdim is None else tdim
         cell = kind == "cell"
         self.x = Expr("x", shape=(dim,))
         self.h = Expr("h", shape=())
         self._n = Expr("n", shape=(dim,)) if kind == "facet" or (cell and dim == tdim + 1) else None
         self._t = Expr("t", shape=(dim,)) if kind == "edge" or (cell and tdim == 1 and dim > 1) else None
-        if idx is not None:
-            self.idx = tuple(idx)
         self._values = values
 
     @property
@@ -138,16 +135,6 @@ class Form:
         self.form = form
         self.params = params
         self._cache = {}
-        # scikit-fem's w.idx: the positions of the bases in asm(form, [..], [..])
-        self._idx = None
-
-    def _indexed(self, idx):
-        """This form with ``w.idx = idx`` (``asm`` with lists of bases)."""
-        f = type(self).__new__(type(self))
-        f.__dict__.update(self.__dict__)
-        f._idx = tuple(idx)
-        f._cache = {}
-        return f
 
     def _block(self, key, fn):
         """The form restricted to one pair of bases of composite bases, as a
@@ -165,7 +152,7 @@ class Form:
     def __call__(self, *args, **kwargs):
         if self.form is None and len(args) == 1 and callable(args[0]):
             return type(self)(args[0], **self.params)
-        raise TypeError("forms are evaluated with .assemble() or asm()")
+        raise TypeError("forms are evaluated with .assemble()")
 
     @property
     def __name__(self):
@@ -192,7 +179,7 @@ class Form:
 
         def make_w():
             dim = vbasis.mesh._gdim
-            return FormExtraParams(dim, vbasis._kind, build(), vbasis.mesh._dim, self._idx)
+            return FormExtraParams(dim, vbasis._kind, build(), vbasis.mesh._dim)
         return col, key, make_w
 
     def _compile(self, ubasis, vbasis, kwargs, kind=None):
@@ -203,7 +190,6 @@ class Form:
             ubasis.elem.spec if ubasis is not None else None,
             vbasis.elem.spec,
             vbasis._kind,
-            self._idx,
             vbasis.mesh._dim,
             vbasis.mesh._gdim,
             key,
@@ -351,7 +337,7 @@ class NonlinearForm(Form):
     def __call__(self, *args, **kwargs):
         if self.form is None and len(args) == 1 and callable(args[0]):
             return type(self)(args[0], hessian=self.hessian, **self.params)
-        raise TypeError("forms are evaluated with .assemble() or asm()")
+        raise TypeError("forms are evaluated with .assemble()")
 
     def assemble(self, basis, x=None, *, cache=False, **kwargs):
         from .lazy import NonlinearPart

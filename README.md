@@ -46,11 +46,11 @@ same numbers (see `tests/test_vs_skfem.py`).
 | Vector/mixed | `ElementVector(e)`, `ElementVector(e, dim)` (e.g. 3 components on curves and surfaces in 3D), `ElementComposite(e1, e2, ...)` and `e1 * e2` |
 | Bases | `Basis`/`CellBasis` (`basis.boundary(facets)`, `probes(x)`, `interpolator(y)`), `FacetBasis` (boundary or any facet set; `w.n`; end points of 1D meshes and curves; `find`), `InteriorFacetBasis` (all interior facets by default; `side=0`/`side=1` take the traces of `f2t[0]`/`f2t[1]` at the same points, with the normal of `f2t[0]`, as in scikit-fem), `EdgeBasis` (edges of 3D meshes, e.g. along a path: `w.t`, `w.h` = edge length), `intorder=`; `b0 @ b1` (same DOFs, forms `(u1, u2, v1, v2, w)`, e.g. both sides of the interior facets) and `b0 * b1` (stacked DOFs) |
 | Nonlinear | `NonlinearForm`, imported from `skfemx` and used with the ordinary helpers (scikit-fem master has it in `skfem.autodiff`): residual `form(u, v, w)` or energy `form(u, w)` with `hessian=True`; `assemble(basis, x=..., cache=True)` returns the lazy pair `(J, -F)` |
-| Forms | `BilinearForm`, `LinearForm`, `Functional`; composite signatures `a(u, p, v, q, w)`; two-basis assembly `asm(form, ubasis, vbasis)` |
-| `w` | `w.x`, `w.n`, `w.h`, `w.t` (curves and edge bases), `w.idx` (`asm(form, [b0, b1], [b0, b1])`, for `jump`), constants, dof vectors / `basis.interpolate(x)` as fields (`w['u']`, `w.u`, `grad(w['u'])`), arrays of shape `(..., nelems, nqp)` and `QuadratureField`s, expression fields `basis.interpolate(f, **w)`; see [Working with quadrature-point data](#working-with-quadrature-point-data) |
+| Forms | `BilinearForm`, `LinearForm`, `Functional`; composite signatures `a(u, p, v, q, w)`; `form.assemble(basis)`, two-basis assembly `form.assemble(ubasis, vbasis)` (scikit-fem's `asm` is not provided: assemble repeated combinations of bases one by one and add the results) |
+| `w` | `w.x`, `w.n`, `w.h`, `w.t` (curves and edge bases), constants, dof vectors / `basis.interpolate(x)` as fields (`w['u']`, `w.u`, `grad(w['u'])`), arrays of shape `(..., nelems, nqp)` and `QuadratureField`s, expression fields `basis.interpolate(f, **w)`; see [Working with quadrature-point data](#working-with-quadrature-point-data) |
 | Quadrature points | `Field` (lazy, `.value`, `.grad`), `QuadratureField`, `basis.global_coordinates()`, `mesh_parameters()`, `dx`, `normals`, `zero_w()`, `default_parameters()`, `X`, `W`, `Functional.elemental`, `basis.project`; see [Projection](#projection) |
 | Models | `skfemx.models` (`laplace`, `mass`, `unit_load`, `vector_laplace`, `linear_elasticity`, `divergence`, ...), as `skfem.models`; `laplace`, `mass`, `vector_laplace` and `linear_elasticity` have handwritten kernels on straight-sided simplices (see [Predefined forms](#predefined-forms-skfemxmodels)) |
-| Helpers | `grad, d, div, curl, sym_grad, dot, ddot, mul, prod, trace, transpose, eye, identity, det, inv, cross, mag, dd, jump`, in `skfemx.helpers` (as in scikit-fem) and at the top level (`from skfemx import *` includes them, except the alias `d`); numpy ufuncs (`np.sin`, `np.exp`, `np.sqrt`, …) inside forms |
+| Helpers | `grad, d, div, curl, sym_grad, dot, ddot, mul, prod, trace, transpose, eye, identity, det, inv, cross, mag, dd`, in `skfemx.helpers` (as in scikit-fem) and at the top level (`from skfemx import *` includes them, except the alias `d`); numpy ufuncs (`np.sin`, `np.exp`, `np.sqrt`, …) inside forms |
 | Linear algebra | lazy `A + B`, `c * A`, `A.T`, `A @ x`, `bmat`, `concatenate`, `condense`, `enforce`, `solve(..., solver="lu" \| "cholesky" \| "cg" \| solver_iter_pcg(...) \| callable)`, `.to_scipy()`, `.toarray()` |
 | Dofs | `get_dofs()`, `get_dofs(name \| {names} \| predicate \| facet indices)`, `get_dofs(elements=...)`, `get_dofs(nodes=...)`, `get_dofs(edges=...)` (3D: a path name, predicate or edge indices; the DOFs of the edges and their vertices), `skip=`, `.all(["u^1^1", ...])` (skfem dof names), `basis.split(x)`, `doflocs`, `element_dofs` |
 
@@ -400,7 +400,7 @@ and pytest installed, 274 tests pass and 107 are skipped.
 
 ## Laziness
 
-Constructing meshes, bases, forms, `asm(...)`, `condense(...)`, `bmat`, sums
+Constructing meshes, bases, forms, `form.assemble(...)`, `condense(...)`, `bmat`, sums
 and products only builds a graph. `solve` evaluates it: the mesh is refined,
 topology and dof numbering are built, forms are traced and compiled, matrices
 are assembled in Rust and the system is factorised by skfemx's own sparse
@@ -693,10 +693,12 @@ included in the wheels.
   adaptive refinement. Geometry is P1/Q1 or P2/Q2 (no cubic meshes).
 * No `ElementLineHermite`, `ElementLinePp` or `ElementLineMini`, and no
   `MeshLine` of quadratic order (scikit-fem has none either).
-* `b0 @ b1` and `asm(form, [b0, b1], [b0, b1])` assemble each pair of
-  bases separately and add the results (four passes over the facets for two
-  sides). `b0 * b1` needs bases on the same mesh (no mortar coupling of two
-  meshes).
+* `b0 @ b1` assembles each pair of bases separately and adds the results
+  (four passes over the facets for two sides). `b0 * b1` needs bases on the
+  same mesh (no mortar coupling of two meshes).
+* scikit-fem's `asm` is not provided, nor its lists of bases (`w.idx`,
+  `helpers.jump`): use `form.assemble(...)` and add the assemblies of the
+  combinations of bases by hand.
 * `Basis.probes` locates points through a grid of element bounding boxes
   and Newton's method on the geometry map; meshes of curves and surfaces
   embedded in a higher dimension are not supported.

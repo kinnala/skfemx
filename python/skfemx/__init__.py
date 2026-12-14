@@ -1,7 +1,7 @@
 """skfemx: a scikit-fem-like finite element package with a Rust core.
 
 Meshes, bases, assembly and solves are lazy: building a mesh, a basis, or
-calling ``asm``/``condense`` only records what to do. The work (assembly and
+calling ``form.assemble``/``condense`` only records what to do. The work (assembly and
 the sparse direct solve) happens in Rust when ``solve`` is called or a result
 is explicitly requested.
 """
@@ -18,11 +18,11 @@ from .forms import BilinearForm, Functional, LinearForm, NonlinearForm
 # the form helpers, also at the top level (skfemx.helpers stays for
 # scikit-fem style imports); the one-letter alias ``d`` is left out
 from .helpers import (
-    curl, cross, dd, ddot, dddot, ddddot, det, div, dot, eye, grad, hessian, identity, inner, inv, jump, laplacian, mag,
+    curl, cross, dd, ddot, dddot, ddddot, det, div, dot, eye, grad, hessian, identity, inner, inv, laplacian, mag,
     mul, prod, sym_grad, trace, transpose,
 )
 from .iterative import IterativeSolver, build_pc_diag, solver_iter_pcg
-from .lazy import asm, bmat, concatenate, condense, enforce, evaluate, solve
+from .lazy import bmat, concatenate, condense, enforce, evaluate, solve
 from .mesh import (
     Mesh, MeshHex, MeshHex1, MeshHex2, MeshLine, MeshLine1, MeshQuad, MeshQuad1, MeshQuad2, MeshTet, MeshTet1,
     MeshTet2, MeshTri, MeshTri1, MeshTri2,
@@ -39,8 +39,8 @@ __all__ = [
     "ElementHex0",
     "Basis", "CellBasis", "FacetBasis", "InteriorFacetBasis", "EdgeBasis", "DofsView", "Field", "QuadratureField",
     "BilinearForm", "LinearForm", "Functional", "NonlinearForm",
-    "asm", "bmat", "concatenate", "condense", "enforce", "evaluate", "solve", "helpers",
+    "bmat", "concatenate", "condense", "enforce", "evaluate", "solve", "helpers",
     "solver_iter_pcg", "build_pc_diag", "IterativeSolver",
     "grad", "div", "curl", "sym_grad", "dot", "ddot", "dddot", "ddddot", "mul", "prod", "trace", "transpose", "eye",
-    "identity", "det", "inv", "cross", "mag", "dd", "hessian", "laplacian", "inner", "jump",
+    "identity", "det", "inv", "cross", "mag", "dd", "hessian", "laplacian", "inner",
 ]

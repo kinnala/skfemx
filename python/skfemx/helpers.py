@@ -11,7 +11,7 @@ from .expr import Expr, as_expr, stack, transpose as _transpose
 __all__ = [
     "grad", "d", "div", "curl", "sym_grad", "dot", "ddot", "dddot", "ddddot", "mul", "prod",
     "trace", "transpose", "eye", "identity", "det", "inv", "cross", "mag",
-    "dd", "hessian", "laplacian", "inner", "jump",
+    "dd", "hessian", "laplacian", "inner",
 ]
 
 
@@ -221,28 +221,3 @@ def dd(u):
 hessian = dd
 laplacian = dd
 
-
-class _Signed(Expr):
-    """``sign * u`` for a function ``u``, keeping ``.grad`` (and div/curl)."""
-
-    def __init__(self, u, sign):
-        e = as_expr(u) * sign
-        Expr.__init__(self, e.op, e.args, e.ints, e.floats, e.shape)
-        for a in ("grad", "div", "curl"):
-            g = getattr(u, a, None)
-            setattr(self, a, None if g is None else g * sign)
-
-    @property
-    def value(self):
-        return self
-
-
-def jump(w, *args):
-    """scikit-fem's ``jump``: with ``asm(form, [b0, b1], [b0, b1])`` (lists
-    of bases, ``w.idx`` the positions of the bases of the block), the
-    arguments times ``(-1) ** w.idx[i]``; without ``w.idx`` the arguments
-    unchanged."""
-    if not hasattr(w, "idx"):
-        return args
-    out = [arg if w.idx[i] % 2 == 0 else _Signed(arg, -1.0) for i, arg in enumerate(args)]
-    return out[0] if len(out) == 1 else tuple(out)

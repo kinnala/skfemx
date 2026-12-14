@@ -5,7 +5,7 @@ import pytest
 
 from skfemx import (Basis, ElementHex2, ElementQuad2, ElementTetP2, ElementTriP2,
                     ElementVector, FacetBasis, MeshHex, MeshQuad, MeshTet, MeshTri,
-                    BilinearForm, asm)
+                    BilinearForm)
 
 MESHES = [
     (MeshTri, ElementTriP2),
@@ -64,7 +64,7 @@ def test_get_dofs_index_sets_equal_predicates(cls, elem):
     # FacetBasis on a named index-set boundary
     fb = FacetBasis(mi, elem(), facets="left")
     one = BilinearForm(lambda u, v, w: u * v)
-    M = asm(one, fb).toarray()
+    M = one.assemble(fb).toarray()
     assert abs(M.sum() - 1.0) < 1e-10  # side of the unit square/cube
 
 

@@ -5,7 +5,7 @@ import skfemx
 from skfemx import (
     Basis, BilinearForm, ElementComposite, ElementHex1, ElementHex2, ElementQuad1, ElementQuad2,
     ElementTetP1, ElementTetP2, ElementTriP1, ElementTriP2, ElementVector, FacetBasis, Functional,
-    LinearForm, MeshHex, MeshQuad, MeshTet, MeshTri, asm, bmat, concatenate, condense, solve,
+    LinearForm, MeshHex, MeshQuad, MeshTet, MeshTri, bmat, concatenate, condense, solve,
 )
 from skfemx.helpers import ddot, div, dot, grad, sym_grad, trace, eye, inv, det, mul, transpose
 
@@ -50,7 +50,7 @@ def test_convergence(M, E, p, levels):
     for n in range(*levels):
         m = M().refined(n)
         basis = Basis(m, E())
-        x = solve(*condense(asm(laplace, basis), asm(load, basis), D=basis.get_dofs()))
+        x = solve(*condense(laplace.assemble(basis), load.assemble(basis), D=basis.get_dofs()))
         errs.append(np.sqrt(float(l2err.assemble(basis, uh=x))))
         hs.append(0.5 ** n)
     rate = np.polyfit(np.log(hs), np.log(errs), 1)[0]
@@ -94,7 +94,7 @@ def test_elasticity_patch(M, E):
     D = basis.get_dofs()
     x = uex.copy()
     x[~np.isin(np.arange(basis.N), np.asarray(D))] = 0.0
-    sol = solve(*condense(asm(a, basis), np.zeros(basis.N), x=x, D=D))
+    sol = solve(*condense(a.assemble(basis), np.zeros(basis.N), x=x, D=D))
     assert np.allclose(sol, uex, atol=1e-10)
 
 
@@ -118,11 +118,11 @@ def stokes_composite(m):
 def stokes_blocks(m):
     bu = Basis(m, ElementVector(ElementTriP2()), intorder=4)
     bp = Basis(m, ElementTriP1(), intorder=4)
-    A = asm(BilinearForm(lambda u, v, w: ddot(grad(u), grad(v))), bu)
-    B = -asm(BilinearForm(lambda u, q, w: div(u) * q), bu, bp)
-    C = asm(BilinearForm(lambda p, q, w: p * q), bp)
+    A = BilinearForm(lambda u, v, w: ddot(grad(u), grad(v))).assemble(bu)
+    B = -BilinearForm(lambda u, q, w: div(u) * q).assemble(bu, bp)
+    C = BilinearForm(lambda p, q, w: p * q).assemble(bp)
     K = bmat([[A, B.T], [B, -1e-8 * C]])
-    F = concatenate([asm(LinearForm(lambda v, w: w.x[1] * v[0] - v[1]), bu), np.zeros(bp.N)])
+    F = concatenate([LinearForm(lambda v, w: w.x[1] * v[0] - v[1]).assemble(bu), np.zeros(bp.N)])
     x = solve(*condense(K, F, D=bu.get_dofs()))
     return x[: bu.N], x[bu.N:]
 
@@ -157,8 +157,8 @@ def test_composite_on_hex():
 def test_everything_is_lazy():
     m = MeshTri().refined(4)
     basis = Basis(m, ElementTriP2())
-    A = asm(laplace, basis)
-    b = asm(load, basis)
+    A = laplace.assemble(basis)
+    b = load.assemble(basis)
     system = condense(A + 0.0 * A, 2 * b - b, D=basis.get_dofs())
     assert not m.is_materialized
     assert not basis.is_materialized
@@ -212,7 +212,7 @@ def test_named_boundaries_and_cholesky():
     b = Basis(m, ElementQuad1())
     x = np.zeros(b.N)
     x[np.asarray(b.get_dofs("right"))] = 1.0
-    sol = solve(*condense(asm(laplace, b), np.zeros(b.N), x=x, D=b.get_dofs({"left", "right"})), solver="cholesky")
+    sol = solve(*condense(laplace.assemble(b), np.zeros(b.N), x=x, D=b.get_dofs({"left", "right"})), solver="cholesky")
     assert np.allclose(sol, b.doflocs[0], atol=1e-12)
 
 

@@ -1,6 +1,5 @@
 """Interior facets: InteriorFacetBasis, both sides at the same points,
-cross-side assembly, b0 @ b1, asm with lists of bases and jump;
-scikit-fem as the oracle where installed."""
+cross-side assembly, b0 @ b1; scikit-fem as the oracle where installed."""
 
 import importlib
 
@@ -8,7 +7,6 @@ import numpy as np
 import pytest
 
 import skfemx as X
-from skfemx.helpers import dot, grad, jump
 
 MESHES = [
     ("MeshTri", "ElementTriP2", 2), ("MeshQuad", "ElementQuad2", 2), ("MeshTet", "ElementTetP2", 1),
@@ -161,36 +159,28 @@ def test_estimator_vs_skfem():
 
 
 @pytest.mark.parametrize("E", ["ElementTriP0", "ElementTriP1"])
-def test_asm_lists_and_jump_vs_skfem(E):
+def test_repeated_assemblies_vs_skfem_jump(E):
+    """scikit-fem's asm(form, [b0, b1], [b0, b1]) with jump, done by hand:
+    one assembly per pair of sides, with the signs of the jump."""
     sk = pytest.importorskip("skfem")
     from skfem.helpers import jump as sjump
     sm = sk.MeshTri().refined(2)
     m = X.MeshTri(sm.p, sm.t)
 
-    def form(J):
-        def f(u, v, w):
-            ju, jv = J(w, u, v)
-            return ju * jv * (1 + w.x[0]) + u * v
-        return f
+    def sform(u, v, w):
+        ju, jv = sjump(w, u, v)
+        return ju * jv * (1 + w.x[0]) + u * v
     sfb = [sk.InteriorFacetBasis(sm, getattr(sk, E)(), side=i) for i in (0, 1)]
     xfb = [X.InteriorFacetBasis(m, getattr(X, E)(), side=i) for i in (0, 1)]
-    A = sk.asm(sk.BilinearForm(form(sjump)), sfb, sfb).toarray()
-    B = X.asm(X.BilinearForm(form(jump)), xfb, xfb).toarray()
+    A = sk.asm(sk.BilinearForm(sform), sfb, sfb).toarray()
+    B = None
+    for i in (0, 1):
+        for j in (0, 1):
+            s = (-1.0) ** (i + j)
+            Aij = X.BilinearForm(lambda u, v, w, s=s: s * u * v * (1 + w.x[0]) + u * v).assemble(xfb[i], xfb[j])
+            B = Aij if B is None else B + Aij
     p = _perm(sk.Basis(sm, getattr(sk, E)()), X.Basis(m, getattr(X, E)()))
-    assert np.allclose(B, A[np.ix_(p, p)], rtol=0, atol=1e-13)
-    # without w.idx, jump returns its arguments
-    w = X.forms.FormExtraParams(2, "cell", {})
-    assert jump(w, 1.0, 2.0) == (1.0, 2.0)
-
-
-def test_jump_keeps_gradients():
-    m = X.MeshTri().refined(1)
-    fb = [X.InteriorFacetBasis(m, X.ElementTriP1(), side=i) for i in (0, 1)]
-    f = X.BilinearForm(lambda u, v, w: dot(grad(jump(w, u)), w.n) * v)
-    A = X.asm(f, fb, fb[0]).toarray()
-    B = (X.BilinearForm(lambda u, v, w: dot(grad(u), w.n) * v).assemble(fb[0]).toarray()
-         - X.BilinearForm(lambda u, v, w: dot(grad(u), w.n) * v).assemble(fb[1], fb[0]).toarray())
-    assert np.allclose(A, B)
+    assert np.allclose(B.toarray(), A[np.ix_(p, p)], rtol=0, atol=1e-13)
 
 
 def test_cell_basis_boundary():
