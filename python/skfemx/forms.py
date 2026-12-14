@@ -4,13 +4,12 @@
 traced, compiled and assembled in Rust only when a result is needed.
 """
 
-import numbers
-
 import numpy as np
 
 from . import _core
-from .basis import AbstractBasis, FieldSpec
+from .basis import AbstractBasis
 from .expr import Expr, FunctionExpr, as_expr, serialize
+from .fields import Collector, dof_fields, normalize_args, require_dofs
 
 
 class FormExtraParams:
@@ -85,45 +84,31 @@ class Form:
         return f"<{type(self).__name__} {self.__name__}>"
 
     # -- tracing ------------------------------------------------------------
-    def _prepare(self, ubasis, vbasis, kwargs):
-        """Split kwargs into Rust fields and constants; build ``w``."""
-        kwargs = {**self.params, **kwargs}
+    def _freeze(self, ubasis, vbasis, kwargs):
+        """Classify the arguments when ``assemble`` is called: arrays are
+        copied then, so lazy results never see later in-place updates."""
         default = ubasis if ubasis is not None else vbasis
-        fields = []
-        values = {}
-        key = []
-        dim = vbasis.mesh._gdim
-        for name, val in kwargs.items():
-            from .lazy import LazyVector
-            if isinstance(val, (np.ndarray, LazyVector)) and np.ndim(val) == 1 or isinstance(val, list):
-                # copy now: lazy assembly must not see later in-place updates (x += dx)
-                val = FieldSpec(default, np.array(val, dtype=float) if not isinstance(val, LazyVector) else val)
-            if isinstance(val, FieldSpec):
-                if val.basis.mesh is not vbasis.mesh:
-                    raise ValueError(f"field '{name}' lives on a different mesh")
-                fidx = len(fields)
-                fields.append(val)
-                comps = val.basis._components()
-                fe = [FunctionExpr("field", c, vdim, dim, vec, field=fidx) for c, (vec, vdim, _) in enumerate(comps)]
-                values[name] = fe[0] if len(fe) == 1 else tuple(fe)
-                key.append((name, "field", val.basis.elem.spec))
-            elif isinstance(val, numbers.Number) or (isinstance(val, np.ndarray) and val.ndim == 0):
-                values[name] = float(val)
-                key.append((name, "const", float(val)))
-            elif isinstance(val, np.ndarray) and val.ndim >= 1 and val.size <= 9:
-                values[name] = as_expr(val)
-                key.append((name, "array", tuple(val.ravel()), val.shape))
-            else:
-                raise TypeError(
-                    f"unsupported form parameter '{name}' ({type(val).__name__}); "
-                    "pass numbers, small constant arrays, dof vectors or basis.interpolate(x)"
-                )
-        w = FormExtraParams(dim, vbasis._is_facet, values, vbasis.mesh._dim)
-        return w, fields, tuple(key)
+        return normalize_args({**self.params, **kwargs}, default)
 
-    def _compile(self, ubasis, vbasis, kwargs):
-        w, fields, key = self._prepare(ubasis, vbasis, kwargs)
+    def _prepare(self, ubasis, vbasis, kwargs, first=None):
+        """Collect the fields and quadrature arrays of the (frozen)
+        arguments; returns the collector, the cache key and a builder of
+        ``w``. ``first`` (the unknown of a NonlinearForm) becomes field 0."""
+        col = Collector(vbasis)
+        if first is not None:
+            col.field(first)
+        key, build = col.bind(kwargs)
+
+        def make_w():
+            dim = vbasis.mesh._gdim
+            return FormExtraParams(dim, vbasis._is_facet, build(), vbasis.mesh._dim)
+        return col, key, make_w
+
+    def _compile(self, ubasis, vbasis, kwargs, kind=None):
+        col, key, make_w = self._prepare(ubasis, vbasis, kwargs)
+        kind = kind or self.kind
         ckey = (
+            kind,
             ubasis.elem.spec if ubasis is not None else None,
             vbasis.elem.spec,
             vbasis._is_facet,
@@ -133,19 +118,16 @@ class Form:
         )
         compiled = self._cache.get(ckey)
         if compiled is None:
-            args = self._trace_args(ubasis, vbasis)
-            out = self.form(*args, w)
+            args = self._trace_args(ubasis, vbasis) if kind != "pointwise" else []
+            out = self.form(*args, make_w())
             out = as_expr(out)
             if out.shape != ():
                 raise ValueError(f"{self!r} must return a scalar, got shape {out.shape}")
             nodes, root = serialize(out)
-            compiled = _core.compile_form(nodes, root, self.kind, getattr(self, "_kernel", None))
+            kernel = getattr(self, "_kernel", None) if kind != "pointwise" else None
+            compiled = _core.compile_form(nodes, root, kind, kernel)
             self._cache[ckey] = compiled
-        return compiled, fields
-
-    @staticmethod
-    def _fields_arg(fields):
-        return [(f.basis._core, f.values()) for f in fields]
+        return compiled, col
 
 
 class BilinearForm(Form):
@@ -165,11 +147,12 @@ class BilinearForm(Form):
         from .lazy import AssembledMatrix
         if not isinstance(ubasis, AbstractBasis):
             raise TypeError("assemble expects a basis")
-        return AssembledMatrix(self, ubasis, vbasis if vbasis is not None else ubasis, kwargs, cache)
+        vbasis = vbasis if vbasis is not None else ubasis
+        return AssembledMatrix(self, ubasis, vbasis, self._freeze(ubasis, vbasis, kwargs), cache)
 
     def _run(self, ubasis, vbasis, kwargs, cache=False):
-        compiled, fields = self._compile(ubasis, vbasis, kwargs)
-        return _core.assemble_bilinear(compiled, ubasis._core, vbasis._core, self._fields_arg(fields), cache)
+        compiled, col = self._compile(ubasis, vbasis, kwargs)
+        return _core.assemble_bilinear(compiled, ubasis._core, vbasis._core, col.fields_arg(), cache, col.qdata_arg())
 
 
 class LinearForm(Form):
@@ -182,11 +165,11 @@ class LinearForm(Form):
 
     def assemble(self, vbasis, **kwargs):
         from .lazy import AssembledVector
-        return AssembledVector(self, vbasis, kwargs)
+        return AssembledVector(self, vbasis, self._freeze(None, vbasis, kwargs))
 
     def _run(self, vbasis, kwargs):
-        compiled, fields = self._compile(None, vbasis, kwargs)
-        return _core.assemble_linear(compiled, vbasis._core, self._fields_arg(fields))
+        compiled, col = self._compile(None, vbasis, kwargs)
+        return _core.assemble_linear(compiled, vbasis._core, col.fields_arg(), col.qdata_arg())
 
 
 class Functional(Form):
@@ -199,14 +182,22 @@ class Functional(Form):
 
     def assemble(self, basis, **kwargs):
         from .lazy import AssembledScalar
-        return AssembledScalar(self, basis, kwargs)
+        return AssembledScalar(self, basis, self._freeze(None, basis, kwargs))
 
     def _run(self, basis, kwargs):
-        compiled, fields = self._compile(None, basis, kwargs)
-        return _core.assemble_functional(compiled, basis._core, self._fields_arg(fields))
+        compiled, col = self._compile(None, basis, kwargs)
+        return _core.assemble_functional(compiled, basis._core, col.fields_arg(), col.qdata_arg())
 
     def elemental(self, basis, **kwargs):
-        raise NotImplementedError("elemental functionals are not supported")
+        """Integral over each element (facet), shape ``(nelems,)``: the
+        integrand evaluated at the quadrature points by the compiled tape,
+        times ``basis.dx``, summed per element (as scikit-fem)."""
+        from .fields import STATS
+        kwargs = self._freeze(None, basis, kwargs)
+        compiled, col = self._compile(None, basis, kwargs, kind="pointwise")
+        vals = _core.evaluate_pointwise(compiled, basis._core, col.fields_arg(), col.qdata_arg())[0]
+        STATS["materialized"] += 1
+        return np.sum(vals * np.asarray(basis.dx), axis=1)
 
 
 class NonlinearForm(Form):
@@ -238,19 +229,25 @@ class NonlinearForm(Form):
         from .lazy import NonlinearPart
         if not isinstance(basis, AbstractBasis):
             raise TypeError("assemble expects a basis")
+        x = require_dofs(x, "NonlinearForm.assemble(x=...)")
         if x is not None and not hasattr(x, "evaluate"):
             x = np.array(x, dtype=float)
+        kwargs = self._freeze(basis, basis, kwargs)
         return NonlinearPart(self, basis, x, kwargs, cache, 0), NonlinearPart(self, basis, x, kwargs, cache, 1)
 
     def _compile_nl(self, basis, x, kwargs):
         if x is None:
             x = _ZerosOf(basis)
-        w, fields, key = self._prepare(basis, basis, {"__x__": FieldSpec(basis, x), **kwargs})
-        u = w._values.pop("__x__")
-        u = list(u) if isinstance(u, tuple) else [u]
-        ckey = ("nl", basis.elem.spec, basis._is_facet, basis.mesh._dim, basis.mesh._gdim, self.hessian, key[1:])
+        unknown = dof_fields(basis, x)
+        unknown = unknown if isinstance(unknown, tuple) else (unknown,)
+        col, key, make_w = self._prepare(basis, basis, kwargs, first=unknown[0]._node)
+        ckey = ("nl", basis.elem.spec, basis._is_facet, basis.mesh._dim, basis.mesh._gdim, self.hessian, key)
         compiled = self._cache.get(ckey)
         if compiled is None:
+            w = make_w()
+            dim = basis.mesh._gdim
+            u = [FunctionExpr("field", c, vdim, dim, vec, field=0, provides=pr)
+                 for c, ((vec, vdim, _), pr) in enumerate(zip(basis._components(), basis._provides()))]
             args = u if self.hessian else u + basis._args("test")
             out = as_expr(self.form(*args, w))
             if out.shape != ():
@@ -258,14 +255,14 @@ class NonlinearForm(Form):
             nodes, root = serialize(out)
             compiled = _core.compile_nonlinear_form(nodes, root, self.hessian)
             self._cache[ckey] = compiled
-        return compiled, fields
+        return compiled, col
 
     def _run(self, basis, x, kwargs, cache, part):
-        (jac, res), fields = self._compile_nl(basis, x, kwargs)
-        f = self._fields_arg(fields)
+        (jac, res), col = self._compile_nl(basis, x, kwargs)
+        f, q = col.fields_arg(), col.qdata_arg()
         if part == 0:
-            return _core.assemble_bilinear(jac, basis._core, basis._core, f, cache)
-        return -_core.assemble_linear(res, basis._core, f)
+            return _core.assemble_bilinear(jac, basis._core, basis._core, f, cache, q)
+        return -_core.assemble_linear(res, basis._core, f, q)
 
 
 class _ZerosOf:

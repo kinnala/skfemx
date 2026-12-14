@@ -11,7 +11,7 @@ from .expr import Expr, as_expr, stack, transpose as _transpose
 __all__ = [
     "grad", "d", "div", "curl", "sym_grad", "dot", "ddot", "mul", "prod",
     "trace", "transpose", "eye", "identity", "det", "inv", "cross", "mag",
-    "dd", "hessian", "laplacian",
+    "dd", "hessian", "laplacian", "inner",
 ]
 
 
@@ -39,6 +39,14 @@ def dot(u, v):
     for t in terms[1:]:
         out = out + t
     return out
+
+
+def inner(u, v):
+    """Inner product of tensors of equal shape (``u * v``, ``dot``, ``ddot``, ...)."""
+    u, v = as_expr(u), as_expr(v)
+    if u.shape != v.shape:
+        raise ValueError(f"inner: shapes {u.shape} and {v.shape} differ")
+    return u * v if u.shape == () else (u * v).sum()
 
 
 def ddot(A, B):

@@ -203,6 +203,15 @@ pub struct Field<'a> {
     pub x: &'a [f64],
 }
 
+/// Quadrature-point data: `ncomp` components of `nitems * nq` values each,
+/// in the item order of the basis being assembled (scikit-fem's
+/// `(..., nelems, nqp)` layout, leading indices flattened).
+#[derive(Clone, Copy)]
+pub struct QArg<'a> {
+    pub data: &'a [f64],
+    pub ncomp: usize,
+}
+
 struct Prepared<'a> {
     basis: &'a Basis,
     gtabs: Vec<GeoTab>,
@@ -254,6 +263,8 @@ pub enum Assembled {
     Matrix(Csr),
     Vector(Vec<f64>),
     Scalar(f64),
+    /// pointwise values, `(noutputs, nitems, nq)`
+    Points(Vec<f64>),
 }
 
 /// Outputs of a form grouped by (test component, trial component): each group
@@ -417,6 +428,30 @@ pub fn assemble(
     fields: &[Field],
     cache: bool,
 ) -> Result<Assembled, String> {
+    assemble_with(form, ubasis, vbasis, fields, &[], cache)
+}
+
+/// Values of a pointwise form (`FormKind::Pointwise`) at the quadrature
+/// points of `basis`: `(noutputs, nitems, nq)`.
+pub fn evaluate_pointwise(form: &CompiledForm, basis: &Basis, fields: &[Field], qdata: &[QArg]) -> Result<Vec<f64>, String> {
+    if form.kind != FormKind::Pointwise {
+        return Err("not a pointwise form".into());
+    }
+    match assemble_with(form, basis, basis, fields, qdata, false)? {
+        Assembled::Points(v) => Ok(v),
+        _ => unreachable!(),
+    }
+}
+
+/// `assemble` with quadrature-point data (`Term::QData`).
+pub fn assemble_with(
+    form: &CompiledForm,
+    ubasis: &Basis,
+    vbasis: &Basis,
+    fields: &[Field],
+    qdata: &[QArg],
+    cache: bool,
+) -> Result<Assembled, String> {
     if !ubasis.compatible(vbasis) {
         return Err("trial and test bases must share the mesh, integration order and facets".into());
     }
@@ -431,6 +466,29 @@ pub fn assemble(
     if let Some(m) = form.max_field() {
         if m >= fields.len() {
             return Err("form refers to a missing field".into());
+        }
+    }
+    {
+        let len = vbasis.items.len() * vbasis.nq();
+        for q in qdata {
+            if q.data.len() != q.ncomp * len {
+                return Err(format!(
+                    "quadrature data has {} values, expected {} x {} items x {} points",
+                    q.data.len(),
+                    q.ncomp,
+                    vbasis.items.len(),
+                    vbasis.nq()
+                ));
+            }
+        }
+        for t in form.terms.iter().map(|x| x.1) {
+            if let Term::QData { a, c } = t {
+                match qdata.get(a as usize) {
+                    None => return Err("form refers to missing quadrature data".into()),
+                    Some(q) if c as usize >= q.ncomp => return Err("quadrature data component out of range".into()),
+                    _ => {}
+                }
+            }
         }
     }
     let mesh = &vbasis.mesh;
@@ -536,6 +594,14 @@ pub fn assemble(
                 }
             }
             Term::H => out.copy_from_slice(&geom.h),
+            Term::QData { a, c } => {
+                // read-only, in the item order of the basis: a copy per item
+                let q = &qdata[a as usize];
+                let base = c as usize * nitems * nq;
+                for (r, &it) in items.iter().enumerate() {
+                    out[r * nq..(r + 1) * nq].copy_from_slice(&q.data[base + it * nq..base + (it + 1) * nq]);
+                }
+            }
             Term::Field { f, c, k, d } => {
                 let fb = fields[f as usize].basis;
                 let fx = fields[f as usize].x;
@@ -747,6 +813,19 @@ pub fn assemble(
                 let a = reg(&form.outputs[0]);
                 (0..len).map(|i| geom.w[i] * a[i]).sum()
             }
+            FormKind::Pointwise => {
+                // local[o * nq + q] of each item
+                let no = form.outputs.len();
+                k.clear();
+                k.resize(no * nq, 0.0);
+                for (r, &it) in items.iter().enumerate() {
+                    for (oi, o) in form.outputs.iter().enumerate() {
+                        k[oi * nq..(oi + 1) * nq].copy_from_slice(&reg(o)[r * nq..(r + 1) * nq]);
+                    }
+                    sink(it, k);
+                }
+                0.0
+            }
         }
     };
 
@@ -872,7 +951,110 @@ pub fn assemble(
             });
             Assembled::Scalar(sums.iter().sum())
         }
+        FormKind::Pointwise => {
+            // every item writes its own points: no reduction, any thread count
+            // gives the same values
+            let no = form.outputs.len();
+            let mut out = vec![0.0; no * nitems * nq];
+            let op = SyncPtr(out.as_mut_ptr());
+            let nch = nitems.div_ceil(CHUNK);
+            crate::partition::map_range(nch, par, |c| {
+                let items: Vec<usize> = (c * CHUNK..((c + 1) * CHUNK).min(nitems)).collect();
+                work(&items, &mut Scratch::default(), &mut |it, loc| {
+                    for oi in 0..no {
+                        let dst = (oi * nitems + it) * nq;
+                        // SAFETY: the chunks hold disjoint items
+                        unsafe { std::ptr::copy_nonoverlapping(loc[oi * nq..].as_ptr(), op.get().add(dst), nq) };
+                    }
+                });
+            });
+            Assembled::Points(out)
+        }
     })
+}
+
+/// Geometry at the quadrature points of a basis, in scikit-fem's layout:
+/// `x` and `n`, `t` are `(gdim, nitems, nq)`, `dx` and `h` `(nitems, nq)`.
+pub struct QGeometry {
+    pub x: Vec<f64>,
+    /// integration weights times the measure (scikit-fem's `basis.dx`)
+    pub dx: Vec<f64>,
+    pub h: Vec<f64>,
+    /// facet normals (facet bases) or cell normals (curves in 2D, surfaces in 3D)
+    pub n: Option<Vec<f64>>,
+    /// unit tangents of curves (cell bases)
+    pub t: Option<Vec<f64>>,
+}
+
+pub fn quadrature_geometry(basis: &Basis) -> QGeometry {
+    let (gdim, tdim) = (basis.mesh.gdim, basis.mesh.tdim());
+    let facet = basis.is_facet();
+    let needs = Needs {
+        cell_normal: !facet && gdim == tdim + 1,
+        tangent: !facet && tdim == 1 && gdim > 1,
+        ..Default::default()
+    };
+    let has_n = facet || needs.cell_normal;
+    let gtabs = geom_tables(basis, false);
+    let (ni, nq) = (basis.items.len(), basis.nq());
+    let par = ni > CHUNK && crate::parallel_threads() > 1;
+    let chunks = crate::partition::map_range(ni.div_ceil(CHUNK), par, |c| {
+        let items: Vec<usize> = (c * CHUNK..((c + 1) * CHUNK).min(ni)).collect();
+        let mut g = Geom::default();
+        geometry(basis, &items, &gtabs, needs, &mut g);
+        g
+    });
+    let len = ni * nq;
+    let mut out = QGeometry {
+        x: vec![0.0; gdim * len],
+        dx: Vec::with_capacity(len),
+        h: Vec::with_capacity(len),
+        n: if has_n { Some(vec![0.0; gdim * len]) } else { None },
+        t: if needs.tangent { Some(vec![0.0; gdim * len]) } else { None },
+    };
+    let mut p = 0;
+    for g in &chunks {
+        out.dx.extend_from_slice(&g.w);
+        out.h.extend_from_slice(&g.h);
+        for (i, x) in g.x.iter().enumerate() {
+            for d in 0..gdim {
+                out.x[d * len + p + i] = x[d];
+            }
+        }
+        if let Some(n) = &mut out.n {
+            for (i, v) in g.n.iter().enumerate() {
+                for d in 0..gdim {
+                    n[d * len + p + i] = v[d];
+                }
+            }
+        }
+        if let Some(t) = &mut out.t {
+            for (i, v) in g.t.iter().enumerate() {
+                for d in 0..gdim {
+                    t[d * len + p + i] = v[d];
+                }
+            }
+        }
+        p += g.w.len();
+    }
+    out
+}
+
+/// A pointwise form reading the value (`what = 0`) or the gradient (`1`) of
+/// component `c` of field 0 (`vdim` vector components, `gdim` derivatives):
+/// outputs in scikit-fem's order, `(vdim,) (gdim,)` row-major.
+pub fn field_tape(c: usize, vdim: usize, vector: bool, gdim: usize, what: usize) -> CompiledForm {
+    let mut dag = crate::form::Dag::default();
+    let mut raw = vec![];
+    let nk = if vector { vdim } else { 1 };
+    for k in 0..nk {
+        let ds: Vec<u8> = if what == 0 { vec![0] } else { (1..=gdim as u8).collect() };
+        for d in ds {
+            let id = dag.term(Term::Field { f: 0, c: c as u16, k: k as u8, d });
+            raw.push((None, None, id));
+        }
+    }
+    crate::form::build_tape(&dag, raw, FormKind::Pointwise)
 }
 
 #[cfg(test)]

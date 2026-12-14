@@ -165,6 +165,16 @@ fn norm(a: &[f64; 3]) -> f64 {
     dot(a, a).sqrt()
 }
 
+/// Measure of the reference facet in its own coordinates (the unit
+/// interval or square, the reference triangle of measure 1/2).
+fn ref_facet_measure(cell: CellType) -> f64 {
+    if matches!(cell.facet_type(), crate::refcell::FacetType::Tri) {
+        0.5
+    } else {
+        1.0
+    }
+}
+
 /// Sign `s` with `entity_normal(local vertex order) = s * outward normal` of
 /// local facet `lf` on the reference cell (points: the outward normal
 /// itself, so that +1 is the direction of increasing coordinate).
@@ -330,8 +340,9 @@ fn square_linear(
                 let ds = det.abs() * nn;
                 g.w[idx] = tab.weights[q] * ds;
                 g.n[idx] = n;
-                // facet measure per unit reference facet
-                let fscale = tab.weights.iter().sum::<f64>() * ds;
+                // facet measure per unit reference facet (scikit-fem's
+                // |det DG|: the reference triangle has measure 1/2)
+                let fscale = tab.weights.iter().sum::<f64>() * ds / ref_facet_measure(mesh.cell);
                 g.h[idx] = fscale.powf(1.0 / (dim as f64 - 1.0));
                 if needs.facet_sign {
                     g.fsign[idx] = facet_sign(mesh, e, lf, det);
@@ -510,7 +521,7 @@ fn general(
                     // on surfaces, the length element of the boundary edge)
                     let ds = det.abs() * nn_;
                     g.w[idx] = tab.weights[q] * ds;
-                    let fscale = tab.weights.iter().sum::<f64>() * ds;
+                    let fscale = tab.weights.iter().sum::<f64>() * ds / ref_facet_measure(mesh.cell);
                     g.h[idx] = fscale.powf(1.0 / (tdim as f64 - 1.0));
                 }
                 if needs.facet_sign {

@@ -117,6 +117,9 @@ class Expr:
     def __pos__(self):
         return self
 
+    def __abs__(self):
+        return func("abs", self)
+
     def __matmul__(self, o):
         from .helpers import mul
         return mul(self, o)
