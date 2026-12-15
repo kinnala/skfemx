@@ -88,7 +88,7 @@ pub fn sample(basis: &Basis, x: Option<&[f64]>, xi: &[[f64; 3]], elems: &[usize]
             let (mut rv, mut rj) = (vec![0.0; nloc * ns * vd], vec![[0.0; 3]; nloc * ns * vd]);
             c.scalar.tabulate_vec(xi, &mut rv, &mut rj);
             let mut out = vec![];
-            crate::geometry::piola_forward(c.map(), &geom, nel, nloc, ns, vd, |_| &rv, |_| &rj, grads, &mut out);
+            crate::geometry::piola_forward(c.map(), &geom, nel, nloc, ns, vd, |_| &rv, |_| &rj, [true, grads, grads, grads, true, true, true, true], &mut out);
             out
         })
         .collect();

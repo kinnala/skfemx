@@ -605,7 +605,25 @@ impl Element {
     pub fn transform_rows(&self, mesh: &Mesh, e: usize, data: &mut [f64], ncols: usize) {
         self.for_each_transform(mesh, e, |ix, t| {
             let n = ix.len();
-            let old: Vec<f64> = ix.iter().flat_map(|&i| data[i * ncols..(i + 1) * ncols].to_vec()).collect();
+            if n == 1 {
+                // a sign: the same products as below (0 + c * x)
+                for x in &mut data[ix[0] * ncols..(ix[0] + 1) * ncols] {
+                    *x *= t[0];
+                }
+                return;
+            }
+            // the old rows, on the stack for small blocks
+            let mut stack = [0.0f64; 256];
+            let mut heap = vec![];
+            let old: &mut [f64] = if n * ncols <= stack.len() {
+                &mut stack[..n * ncols]
+            } else {
+                heap.resize(n * ncols, 0.0);
+                &mut heap
+            };
+            for (m, &i) in ix.iter().enumerate() {
+                old[m * ncols..(m + 1) * ncols].copy_from_slice(&data[i * ncols..(i + 1) * ncols]);
+            }
             for (j, &ij) in ix.iter().enumerate() {
                 let row = &mut data[ij * ncols..(ij + 1) * ncols];
                 row.fill(0.0);
@@ -627,7 +645,14 @@ impl Element {
         let nb = self.nbfun();
         self.for_each_transform(mesh, e, |ix, t| {
             let n = ix.len();
-            let mut old = vec![0.0; n];
+            let mut stack = [0.0f64; 64];
+            let mut heap = vec![];
+            let old: &mut [f64] = if n <= stack.len() {
+                &mut stack[..n]
+            } else {
+                heap.resize(n, 0.0);
+                &mut heap
+            };
             for r in 0..nrows {
                 let row = &mut data[r * nb..(r + 1) * nb];
                 for (m, &im) in ix.iter().enumerate() {
@@ -645,7 +670,17 @@ impl Element {
     pub fn transform_coefs(&self, mesh: &Mesh, e: usize, c: &mut [f64]) {
         self.for_each_transform(mesh, e, |ix, t| {
             let n = ix.len();
-            let old: Vec<f64> = ix.iter().map(|&i| c[i]).collect();
+            let mut stack = [0.0f64; 64];
+            let mut heap = vec![];
+            let old: &mut [f64] = if n <= stack.len() {
+                &mut stack[..n]
+            } else {
+                heap.resize(n, 0.0);
+                &mut heap
+            };
+            for (o, &i) in old.iter_mut().zip(ix) {
+                *o = c[i];
+            }
             for (m, &im) in ix.iter().enumerate() {
                 c[im] = (0..n).map(|j| t[j * n + m] * old[j]).sum();
             }

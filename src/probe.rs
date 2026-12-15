@@ -291,7 +291,7 @@ pub fn probes(basis: &Basis, pts: &[[f64; 3]]) -> Result<Triplets, String> {
                 let (ns, vd) = (c.scalar.nbfun(), c.vdim);
                 let (mut rv, mut rj) = (vec![0.0; ns * vd], vec![[0.0; 3]; ns * vd]);
                 c.scalar.tabulate_vec(std::slice::from_ref(xi), &mut rv, &mut rj);
-                crate::geometry::piola_forward(c.map(), &geom, 1, 1, ns, vd, |_| &rv, |_| &rj, false, &mut pv[ci]);
+                crate::geometry::piola_forward(c.map(), &geom, 1, 1, ns, vd, |_| &rv, |_| &rj, [true, false, false, false, false, false, false, false], &mut pv[ci]);
             }
         }
         let ed = &basis.dofs.element_dofs[e * nb..(e + 1) * nb];

@@ -316,7 +316,7 @@ fn ref_tables(elem: &Element, tab: &QTable) -> RefTab {
 
 /// The Piola tables of the Piola components ([`crate::geometry::piola_forward`]),
 /// empty for the others.
-fn phys_piola(elem: &Element, rt: &[RefTab], basis: &Basis, items: &[usize], geom: &Geom, grads: bool, out: &mut Vec<Vec<f64>>) {
+fn phys_piola(elem: &Element, rt: &[RefTab], basis: &Basis, items: &[usize], geom: &Geom, want: [bool; crate::geometry::PIOLA_SLOTS], out: &mut Vec<Vec<f64>>) {
     let nq = basis.nq();
     out.resize(elem.comps.len(), vec![]);
     for (ci, c) in elem.comps.iter().enumerate() {
@@ -334,7 +334,7 @@ fn phys_piola(elem: &Element, rt: &[RefTab], basis: &Basis, items: &[usize], geo
             c.vdim,
             |r| &rt[basis.table(items[r])].vvals[ci],
             |r| &rt[basis.table(items[r])].vjac[ci],
-            grads,
+            want,
             &mut out[ci],
         );
     }
@@ -489,7 +489,7 @@ struct Groups {
     uused: Vec<bool>,
 }
 
-fn build_groups(form: &CompiledForm, uelem: &Element, velem: &Element, ul: &Layout, vl: &Layout) -> Result<Groups, String> {
+fn build_groups(form: &CompiledForm, uelem: &Element, velem: &Element, ul: &Layout, vl: &Layout, smap: &[usize]) -> Result<Groups, String> {
     // local DOF of each row of the table of (c, k)
     let locals = |elem: &Element, lay: &Layout, c: usize, k: usize| -> Result<Vec<usize>, String> {
         let (_, dense, rows) = &lay.tabs[lay.tid[c][k]];
@@ -517,6 +517,8 @@ fn build_groups(form: &CompiledForm, uelem: &Element, velem: &Element, ul: &Layo
     for (oi, o) in form.outputs.iter().enumerate() {
         let Some((vc, vk, d)) = arg(&o.test) else { continue };
         let (uc, uk, e) = arg(&o.trial).unwrap_or((NONE, NONE, 0));
+        // the (compacted) table slots of the derivatives
+        let (d, e) = (smap[d], smap[e]);
         let key = (vc, vk, uc, uk);
         let gi = match keys.iter().position(|x| *x == key) {
             Some(i) => i,
@@ -592,6 +594,307 @@ fn build_groups(form: &CompiledForm, uelem: &Element, velem: &Element, ul: &Layo
         }
     }
     Ok(Groups { list, blocks, vused, uused })
+}
+
+// ---------------------------------------------------------------------------
+// Reference-tensor assembly on affine cells
+
+/// How the physical quantities of a table follow from the reference ones.
+#[derive(Clone, Copy)]
+enum QKind {
+    /// scalar H1 table: reference quantities value, d/dxi_0, ...
+    H1,
+    /// vector component `k` of a Piola-mapped element with `vd` components:
+    /// reference quantities (component b, value or d/dxi_a)
+    Piola(MapKind, usize, usize),
+}
+
+/// A (test table, trial table) block of an [`AffinePlan`].
+struct AffineGroup {
+    vj: Vec<usize>,
+    uj: Vec<usize>,
+    /// (test table kind, trial table kind, test slot, trial slot, constant
+    /// coefficient): the groups of the vector components of Piola elements
+    /// share their DOFs and reference tensors and are merged
+    entries: Vec<(QKind, QKind, usize, usize, f64)>,
+    nrv: usize,
+    nru: usize,
+    /// `r[(rv * nru + ru) * nvs * nus + i * nus + j] = sum_q w_q Qv_i[rv] Qu_j[ru]`
+    r: Vec<f64>,
+    /// the same sums of absolute values (the scale of their rounding error)
+    rabs: Vec<f64>,
+    /// the (rv, ru) with a nonzero reference block
+    pairs: Vec<(usize, usize)>,
+}
+
+/// Bilinear forms with constant coefficients on affine cells: every
+/// physical quantity of a basis function (value, gradient, Piola value,
+/// div, curl) is a linear combination of reference quantities with
+/// coefficients from `J`, `J^-1` and `det J` that are constant on the
+/// element, so the element matrix is `K = sum_{r, r'} C[r, r'] R[r, r']`
+/// with reference tensors `R` computed once and the small matrix `C` per
+/// element (the reference-tensor contraction of FFC).
+struct AffinePlan {
+    groups: Vec<AffineGroup>,
+    nv: usize,
+    nu: usize,
+    dim: usize,
+}
+
+/// The reference quantities of table row `s` (scalar function) of component
+/// `c` at point `q`: `out[r]`.
+fn ref_quantities(elem: &Element, rt: &RefTab, c: usize, s: usize, q: usize, tdim: usize, out: &mut Vec<f64>) {
+    out.clear();
+    let comp = &elem.comps[c];
+    let ns = comp.scalar.nbfun();
+    if comp.piola {
+        let vd = comp.vdim;
+        for b in 0..vd {
+            out.push(rt.vvals[c][(q * ns + s) * vd + b]);
+            out.extend((0..tdim).map(|a| rt.vjac[c][(q * ns + s) * vd + b][a]));
+        }
+    } else {
+        out.push(rt.vals[c][q * ns + s]);
+        out.extend((0..tdim).map(|a| rt.grads[c][q * ns + s][a]));
+    }
+}
+
+/// The most reference quantities of a table (3 components x (value + 3
+/// derivatives)).
+const NREF: usize = 12;
+
+/// The coefficients of physical slot `d` (see `Term::Arg`) in the
+/// reference quantities, `out[r]`, on an element with Jacobian `j`, inverse
+/// `inv` (`inv[e][d] = d xi_e / d x_d`) and signed determinant `det`.
+fn slot_coefs(kind: QKind, d: usize, j: &[[f64; 3]; 3], inv: &[[f64; 3]; 3], det: f64, t: usize, out: &mut [f64; NREF]) {
+    *out = [0.0; NREF];
+    let mut put = |r: usize, c: f64| out[r] += c;
+    let n = 1 + t;
+    match kind {
+        QKind::H1 => {
+            if d == 0 {
+                put(0, 1.0);
+            } else {
+                (0..t).for_each(|a| put(1 + a, inv[a][d - 1]));
+            }
+        }
+        QKind::Piola(map, k, vd) => {
+            let contra = map == MapKind::ContravariantPiola;
+            match d {
+                0 => {
+                    for b in 0..vd {
+                        put(b * n, if contra { j[k][b] / det } else { inv[b][k] });
+                    }
+                }
+                1..=3 => {
+                    for b in 0..vd {
+                        let f = if contra { j[k][b] / det } else { inv[b][k] };
+                        (0..t).for_each(|e| put(b * n + 1 + e, f * inv[e][d - 1]));
+                    }
+                }
+                4 => (0..vd).for_each(|b| put(b * n + 1 + b, 1.0 / det)),
+                _ if vd == 2 => {
+                    put(n + 1, 1.0 / det);
+                    put(2, -1.0 / det);
+                }
+                _ => {
+                    // curl_a = sum_c J[a][c] curl_ref_c / det
+                    let a = d - 5;
+                    let terms: [[(usize, usize, f64); 2]; 3] = [[(2, 1, 1.0), (1, 2, -1.0)], [(0, 2, 1.0), (2, 0, -1.0)], [(1, 0, 1.0), (0, 1, -1.0)]];
+                    for (c, tc) in terms.iter().enumerate() {
+                        for &(b, al, sg) in tc {
+                            put(b * n + 1 + al, sg * j[a][c] / det);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl AffinePlan {
+    fn prepare(form: &CompiledForm, ubasis: &Basis, vbasis: &Basis, ul: &Layout, vl: &Layout, urt: &[RefTab], vrt: &[RefTab]) -> Option<AffinePlan> {
+        let mesh = &vbasis.mesh;
+        let dim = mesh.tdim();
+        if form.kind != FormKind::Bilinear
+            || !form.terms.is_empty()
+            || vbasis.kind != ItemKind::Cell
+            || !ubasis.same_items(vbasis)
+            || !mesh.affine()
+            || mesh.gdim != dim
+            || vbasis.tables.len() != 1
+            || ubasis.tables.len() != 1
+            || vbasis.tables[0].points != ubasis.tables[0].points
+        {
+            return None;
+        }
+        for b in [ubasis, vbasis] {
+            for c in &b.elem.comps {
+                let ok = (c.map() == MapKind::Identity && c.sparsity == Sparsity::PerComponent) || c.piola;
+                if !ok {
+                    return None;
+                }
+            }
+        }
+        // the constant coefficients
+        let mut regs = vec![];
+        form.eval(1, &mut regs, |_, _| unreachable!("constant coefficients"));
+        let ident: Vec<usize> = (0..crate::geometry::PIOLA_SLOTS).collect();
+        let groups = build_groups(form, &ubasis.elem, &vbasis.elem, ul, vl, &ident).ok()?;
+        let tab = &vbasis.tables[0];
+        let kind = |elem: &Element, lay: &Layout, t: usize| -> QKind {
+            let (c, k, _) = lay.tabs[t];
+            let comp = &elem.comps[c];
+            if comp.piola {
+                QKind::Piola(comp.map(), k.unwrap(), comp.vdim)
+            } else {
+                QKind::H1
+            }
+        };
+        let nref = |q: QKind| match q {
+            QKind::H1 => 1 + dim,
+            QKind::Piola(_, _, vd) => vd * (1 + dim),
+        };
+        // the scalar function of each table row
+        let srow = |elem: &Element, lay: &Layout, t: usize, js: &[usize]| -> Vec<usize> {
+            match lay.tabs[t].1 {
+                None => (0..js.len()).collect(),
+                Some(_) => js.iter().map(|&j| elem.local[j].s).collect(),
+            }
+        };
+        let mut out = vec![];
+        for g in &groups.list {
+            if g.ut == NONE {
+                return None;
+            }
+            let (vk, uk) = (kind(&vbasis.elem, vl, g.vt), kind(&ubasis.elem, ul, g.ut));
+            let (nrv, nru) = (nref(vk), nref(uk));
+            let (vc, uc) = (vl.tabs[g.vt].0, ul.tabs[g.ut].0);
+            let entries: Vec<(QKind, QKind, usize, usize, f64)> = g.entries.iter().map(|&(d, e, oi)| (vk, uk, d, e, regs[form.outputs[oi].reg as usize])).collect();
+            // a group of the same DOFs (another vector component of a Piola
+            // element): the same reference tensors
+            if let Some(prev) = out.iter_mut().find(|p: &&mut AffineGroup| p.vj == g.vj && p.uj == g.uj && p.nrv == nrv && p.nru == nru) {
+                prev.entries.extend(entries);
+                continue;
+            }
+            let (vs, us) = (srow(&vbasis.elem, vl, g.vt, &g.vj), srow(&ubasis.elem, ul, g.ut, &g.uj));
+            let (nvs, nus) = (vs.len(), us.len());
+            let mut r = vec![0.0; nrv * nru * nvs * nus];
+            let mut rabs = vec![0.0; nrv * nru * nvs * nus];
+            let (mut qv, mut qu) = (vec![], vec![]);
+            let mut qvs = vec![0.0; nvs * nrv];
+            let mut qus = vec![0.0; nus * nru];
+            for (q, &w) in tab.weights.iter().enumerate() {
+                for (i, &s) in vs.iter().enumerate() {
+                    ref_quantities(&vbasis.elem, &vrt[0], vc, s, q, dim, &mut qv);
+                    qvs[i * nrv..(i + 1) * nrv].copy_from_slice(&qv);
+                }
+                for (jj, &s) in us.iter().enumerate() {
+                    ref_quantities(&ubasis.elem, &urt[0], uc, s, q, dim, &mut qu);
+                    qus[jj * nru..(jj + 1) * nru].copy_from_slice(&qu);
+                }
+                for rv in 0..nrv {
+                    for ru in 0..nru {
+                        let o = (rv * nru + ru) * nvs * nus;
+                        for i in 0..nvs {
+                            let a = w * qvs[i * nrv + rv];
+                            if a == 0.0 {
+                                continue;
+                            }
+                            for jj in 0..nus {
+                                let x = a * qus[jj * nru + ru];
+                                r[o + i * nus + jj] += x;
+                                rabs[o + i * nus + jj] += x.abs();
+                            }
+                        }
+                    }
+                }
+            }
+            let pairs = (0..nrv * nru).filter(|&p| r[p * nvs * nus..(p + 1) * nvs * nus].iter().any(|&x| x != 0.0)).map(|p| (p / nru, p % nru)).collect();
+            out.push(AffineGroup { vj: g.vj.clone(), uj: g.uj.clone(), entries, nrv, nru, r, rabs, pairs });
+        }
+        Some(AffinePlan { groups: out, nv: vbasis.elem.nbfun(), nu: ubasis.elem.nbfun(), dim })
+    }
+
+    /// The element matrix of cell `e` (before the entity transformations).
+    /// Entries within the rounding error of their contraction (`|K_ij| <=
+    /// 8 eps sum |C| |R|`, e.g. couplings that vanish by symmetry on
+    /// structured meshes, which the per-point path computes as exact zeros)
+    /// are set to zero.
+    fn element(&self, mesh: &Mesh, e: usize, k: &mut Vec<f64>, cbuf: &mut Vec<f64>, kabs: &mut Vec<f64>, kall: &mut Vec<f64>) {
+        let dim = self.dim;
+        let tv = mesh.cell_vertices(e);
+        let x0 = mesh.vertex(tv[0]);
+        let mut j = [[0.0; 3]; 3];
+        for b in 0..dim {
+            let xb = mesh.vertex(tv[b + 1]);
+            for a in 0..dim {
+                j[a][b] = xb[a] - x0[a];
+            }
+        }
+        let (det, inv) = crate::geometry::square_inverse(&j, dim);
+        let ad = det.abs();
+        k.clear();
+        k.resize(self.nv * self.nu, 0.0);
+        // the rounding bounds of the entries
+        kall.clear();
+        kall.resize(self.nv * self.nu, 0.0);
+        let (mut mv, mut mu) = ([0.0; NREF], [0.0; NREF]);
+        for g in &self.groups {
+            let nc = g.nrv * g.nru;
+            // C and the sums of the absolute values of its terms
+            cbuf.clear();
+            cbuf.resize(2 * nc, 0.0);
+            for &(vk, uk, d, e2, a) in &g.entries {
+                slot_coefs(vk, d, &j, &inv, det, dim, &mut mv);
+                slot_coefs(uk, e2, &j, &inv, det, dim, &mut mu);
+                for (rv, &cv) in mv.iter().enumerate().take(g.nrv) {
+                    if cv == 0.0 {
+                        continue;
+                    }
+                    let f = a * ad * cv;
+                    for (ru, &cu) in mu.iter().enumerate().take(g.nru) {
+                        if cu != 0.0 {
+                            cbuf[rv * g.nru + ru] += f * cu;
+                            cbuf[nc + rv * g.nru + ru] += (f * cu).abs();
+                        }
+                    }
+                }
+            }
+            // the block of the group, contiguous, then added (the groups of
+            // the vector components of Piola elements share their DOFs)
+            let (nvs, nus) = (g.vj.len(), g.uj.len());
+            let nb = nvs * nus;
+            kabs.clear();
+            kabs.resize(2 * nb, 0.0);
+            let (kb, kab) = kabs.split_at_mut(nb);
+            for &(rv, ru) in &g.pairs {
+                let c = cbuf[rv * g.nru + ru];
+                let ca = cbuf[nc + rv * g.nru + ru];
+                if ca == 0.0 {
+                    continue;
+                }
+                let o = (rv * g.nru + ru) * nb;
+                for ((x, xa), (r, ra)) in kb.iter_mut().zip(kab.iter_mut()).zip(g.r[o..o + nb].iter().zip(&g.rabs[o..o + nb])) {
+                    *x += c * r;
+                    *xa += ca * ra;
+                }
+            }
+            for (i, &vi) in g.vj.iter().enumerate() {
+                let row = &mut k[vi * self.nu..(vi + 1) * self.nu];
+                let arow = &mut kall[vi * self.nu..(vi + 1) * self.nu];
+                for (jj, &uj) in g.uj.iter().enumerate() {
+                    row[uj] += kb[i * nus + jj];
+                    arow[uj] += kab[i * nus + jj];
+                }
+            }
+        }
+        for (x, a) in k.iter_mut().zip(kall.iter()) {
+            if x.abs() <= 8.0 * f64::EPSILON * a {
+                *x = 0.0;
+            }
+        }
+    }
 }
 
 /// What the geometry has to provide for a form on a basis.
@@ -797,16 +1100,39 @@ pub fn assemble_with(
     let fother: Vec<usize> = fbases.iter().map(|&b| other_items(&mut others, b, vbasis, needs)).collect();
 
     let (ulay, vlay) = (Layout::new(&ubasis.elem), Layout::new(&vbasis.elem));
-    let groups = build_groups(form, &ubasis.elem, &vbasis.elem, &ulay, &vlay)?;
+    // derivative slots of the tables: value and the gdim partial derivatives
+    // (H1), or with Piola components the slots of `PIOLA_SLOTS` the form
+    // uses (value, gradient, div, curl), renumbered contiguously
+    let any_piola = nbases.iter().any(|b| b.elem.comps.iter().any(|c| c.piola));
+    let mut used = [false; crate::geometry::PIOLA_SLOTS];
+    if any_piola {
+        used[0] = true;
+        let outs = form.outputs.iter().flat_map(|o| [o.test, o.trial]).flatten();
+        for t in form.terms.iter().map(|x| x.1).chain(outs) {
+            if let Term::Arg { d, .. } | Term::Field { d, .. } = t {
+                used[d as usize] = true;
+            }
+        }
+    } else {
+        used[..=gdim].iter_mut().for_each(|u| *u = true);
+    }
+    let mut smap = [NONE; crate::geometry::PIOLA_SLOTS];
+    let mut nd_all = 0;
+    for (d, &u) in used.iter().enumerate() {
+        if u {
+            smap[d] = nd_all;
+            nd_all += 1;
+        }
+    }
+    let groups = build_groups(form, &ubasis.elem, &vbasis.elem, &ulay, &vlay, &smap)?;
     // handwritten kernel of a predefined form (skfemx.models), if it applies
     let kprep = crate::model_kernels::prepare(form, ubasis, vbasis);
-    // derivative slots of the tables: value and the gdim partial derivatives,
-    // or with Piola components the slots of `PIOLA_SLOTS` (div and curl too)
-    let any_piola = nbases.iter().any(|b| b.elem.comps.iter().any(|c| c.piola));
-    let nd_all = if any_piola { crate::geometry::PIOLA_SLOTS } else { gdim + 1 };
-    let ng = nd_all.min(gdim + 1);
-    // gradients of Piola components (affine cells only, checked above)
-    let piola_grads = any_piola && mesh.affine();
+    // otherwise reference tensors on affine cells, if the coefficients are constant
+    let aprep = if kprep.is_none() { AffinePlan::prepare(form, ubasis, vbasis, &ulay, &vlay, &urt, vrt) } else { None };
+    // the gradient slots of the H1 tables: (raw slot, table slot)
+    let gslots: Vec<(usize, usize)> = (1..=gdim).filter(|&d| used[d]).map(|d| (d, smap[d])).collect();
+    // the Piola slots to compute (gradients: affine cells only, checked above)
+    let piola_want = used;
 
     let nitems = vbasis.items.len();
 
@@ -819,6 +1145,17 @@ pub fn assemble_with(
         if let Some(kp) = &kprep {
             for &it in items {
                 kp.element(vbasis, vbasis.items[it].0, &mut sc.k, &mut sc.h);
+                sink(it, &sc.k);
+            }
+            return 0.0;
+        }
+        if let Some(ap) = &aprep {
+            let (nu, nv) = (ubasis.elem.nbfun(), vbasis.elem.nbfun());
+            for &it in items {
+                let e = vbasis.items[it].0;
+                ap.element(mesh, e, &mut sc.k, &mut sc.h, &mut sc.kg, &mut sc.cv);
+                vbasis.elem.transform_rows(&vbasis.mesh, e, &mut sc.k, nu);
+                ubasis.elem.transform_cols(&ubasis.mesh, e, &mut sc.k, nv);
                 sink(it, &sc.k);
             }
             return 0.0;
@@ -847,13 +1184,13 @@ pub fn assemble_with(
         }
         let fg = &*fg;
         if any_piola {
-            phys_piola(&ubasis.elem, &urt, ubasis, items, geom_of(uother), piola_grads, up);
+            phys_piola(&ubasis.elem, &urt, ubasis, items, geom_of(uother), piola_want, up);
             if !std::ptr::eq(ubasis, vbasis) {
-                phys_piola(&vbasis.elem, vrt, vbasis, items, geom, piola_grads, vp);
+                phys_piola(&vbasis.elem, vrt, vbasis, items, geom, piola_want, vp);
             }
             fp.resize(fields.len(), vec![]);
             for (i, ((f, rt), p)) in fields.iter().zip(&frt).zip(fp.iter_mut()).enumerate() {
-                phys_piola(&f.basis.elem, rt, fbases[i], items, geom_of(fother[i]), piola_grads, p);
+                phys_piola(&f.basis.elem, rt, fbases[i], items, geom_of(fother[i]), piola_want, p);
             }
         }
         let up = &*up;
@@ -976,7 +1313,9 @@ pub fn assemble_with(
                 for q in 0..nq {
                     let b = (((r * nq + q) * ns + s) * vd + k) * S;
                     for d in 0..S {
-                        put(row, d, q, p[b + d]);
+                        if smap[d] != NONE {
+                            put(row, smap[d], q, p[b + d]);
+                        }
                     }
                 }
             }
@@ -1006,9 +1345,9 @@ pub fn assemble_with(
                 for q in 0..nq {
                     o[q] = rv[q * ns + s];
                 }
-                for d in 1..ng {
+                for &(d, sd) in &gslots {
                     for q in 0..nq {
-                        o[d * nq + q] = g[q * ns + s][d - 1];
+                        o[sd * nq + q] = g[q * ns + s][d - 1];
                     }
                 }
             }
@@ -1026,8 +1365,8 @@ pub fn assemble_with(
             out.resize(nd_all * nq * nrows, 0.0);
             if lay.tabs[t].1.is_none() {
                 out[..nq * ns].copy_from_slice(&rv[..nq * ns]);
-                for d in 1..ng {
-                    let o = &mut out[d * nq * ns..(d + 1) * nq * ns];
+                for &(d, sd) in &gslots {
+                    let o = &mut out[sd * nq * ns..(sd + 1) * nq * ns];
                     for (oi, gi) in o.iter_mut().zip(g) {
                         *oi = gi[d - 1];
                     }
@@ -1042,8 +1381,8 @@ pub fn assemble_with(
                 }
                 for q in 0..nq {
                     out[q * nrows + row] = rv[q * ns + s];
-                    for d in 1..ng {
-                        out[(d * nq + q) * nrows + row] = g[q * ns + s][d - 1];
+                    for &(d, sd) in &gslots {
+                        out[(sd * nq + q) * nrows + row] = g[q * ns + s][d - 1];
                     }
                 }
             }

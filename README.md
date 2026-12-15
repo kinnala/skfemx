@@ -226,9 +226,9 @@ This skips the geometry, physical gradients and tables at every quadrature
 point. Everywhere else (quads and hexes, curved or embedded meshes, facets,
 other elements) the same forms take the generic path, bit for bit. The
 kernels agree with the generic path to rounding (~1e-16 relative,
-`tests/test_models.py`), but not bitwise; the same form written out
-(`BilinearForm(lambda u, v, w: dot(grad(u), grad(v)))`) keeps the generic path
-and its exact results.
+`tests/test_models.py`), but not bitwise. Any other bilinear form with
+constant coefficients on such cells takes the same idea in general form
+(see [How it works](#how-it-works)).
 
 Core assembly time (ms, cached pattern, `benchmarks/assembly.py --models`,
 Linux x86_64, 4 logical CPUs):
@@ -547,6 +547,28 @@ also be forced explicitly with `.evaluate()`, `np.asarray(...)`, `float(...)`
   interior elements simultaneously and their interface elements colour by
   colour, so no two threads ever write the same entry. With `cache=True`
   the pattern and the position of every element entry are kept.
+* **Reference tensors on affine cells (`AffinePlan`, `src/assemble.rs`).**
+  Bilinear forms whose coefficients are constants (no `w.x`, fields,
+  normals or quadrature data) on straight-sided simplices with `gdim ==
+  tdim`, for H1 and H(div)/H(curl) elements alike: every physical quantity
+  of a basis function (value, gradient, Piola value, div, curl) is a fixed
+  linear combination of reference quantities with coefficients from `J`,
+  `J^-1` and `det J`, so the element matrix is `K = sum C[r, r'] R[r, r']`,
+  the reference tensors `R` tabulated once per assembly, the small matrix
+  `C` per element (the vector components of a Piola element share one
+  contraction). Entries within the rounding error of their contraction
+  (`|K_ij| <= 8 eps sum |C| |R|`, couplings that vanish by symmetry on
+  structured meshes) are set to exact zeros, which the per-point path left
+  as noise of ~1e-17 (17k such entries in a P2-P1 Stokes matrix on
+  `MeshTri().refined(4)`; their LU fill was 15% larger). The results agree
+  with the per-point path to rounding, not bitwise (`tests/test_bitwise.py`
+  recorded them again); everything else (variable coefficients, facets,
+  quads and hexes, curved meshes) keeps the per-point path. Against
+  scikit-fem's compiled `CBilinearForm`, single thread, in
+  `benchmarks/families.py`: P2 and higher orders, Mini, CCR, RT/BDM/Nédélec
+  of order 2 and up are faster; P1 and the lowest-order RT/Nédélec on
+  simplices are 1.3-3x slower (the fixed cost per element of the generic
+  loop and the CSR scatter).
 * **Geometry (`src/geometry.rs`).** The map from the reference cell goes
   through a geometry element: P1/Q1 on linear meshes (borrowing `p` and `t`),
   P2/Q2 on quadratic ones. Linear meshes with `gdim == tdim` keep the

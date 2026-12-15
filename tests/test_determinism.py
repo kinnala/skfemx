@@ -35,7 +35,9 @@ def mat(M):
 out = {}
 laplace = fx.BilinearForm(lambda u, v, w: dot(grad(u), grad(v)))
 elast = fx.BilinearForm(lambda u, v, w: 2 * ddot(sym_grad(u), sym_grad(v)) + trace(sym_grad(u)) * trace(sym_grad(v)))
-stokes = fx.BilinearForm(lambda u, p, v, q, w: ddot(grad(u), grad(v)) - div(v) * p - div(u) * q - 1e-8 * p * q)
+# per-point path (a non-constant coefficient that is one): a delayed LU pivot
+stokes = fx.BilinearForm(lambda u, p, v, q, w: np.sign(w.x[0] + 2.0) * (ddot(grad(u), grad(v)) - div(v) * p - div(u) * q - 1e-8 * p * q))
+stokes_affine = fx.BilinearForm(lambda u, p, v, q, w: ddot(grad(u), grad(v)) - div(v) * p - div(u) * q - 1e-8 * p * q)
 load = fx.LinearForm(lambda v, w: np.sin(w.x[0]) * v)
 
 x = np.linspace(0, 1, 18)
@@ -72,6 +74,8 @@ rhs = np.sin(np.arange(M.shape[0]) + 1.0)
 _core.clear_symbolic_cache()
 out["stokes LU solution"] = h(M.solve(rhs, "lu"))
 out["stokes LU delayed pivots"] = M.lu_delayed()
+# the reference-tensor path of affine cells
+out["stokes affine matrix"] = mat(stokes_affine.assemble(b).evaluate())
 # quadrature-point data, expression fields, pointwise evaluation, projection
 xg = np.linspace(0, 1, 18)
 bq = fx.Basis(fx.MeshTet.init_tensor(xg, xg, xg), fx.ElementVector(fx.ElementTetP2()))

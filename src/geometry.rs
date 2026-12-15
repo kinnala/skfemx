@@ -696,7 +696,8 @@ pub const PIOLA_SLOTS: usize = 8;
 /// value of component k (slot 0), its gradient (slots 1..=gdim, with
 /// `grads`: only valid on affine cells, where `J` is constant), and in
 /// component 0 the divergence (slot 4, H(div)) or the curl (slots 5..,
-/// H(curl): one in 2D, three in 3D). Needs `Needs::full`.
+/// H(curl): one in 2D, three in 3D). Needs `Needs::full`. Only the
+/// slots in `want` (`want[slot]`) are computed; the others stay zero.
 #[allow(clippy::too_many_arguments)]
 pub fn piola_forward<'a>(
     kind: MapKind,
@@ -707,10 +708,12 @@ pub fn piola_forward<'a>(
     vd: usize,
     ref_vals: impl Fn(usize) -> &'a [f64],
     ref_jac: impl Fn(usize) -> &'a [[f64; 3]],
-    grads: bool,
+    want: [bool; PIOLA_SLOTS],
     out: &mut Vec<f64>,
 ) {
     const S: usize = PIOLA_SLOTS;
+    let grads = want[1] || want[2] || want[3];
+    let (wdiv, wcurl) = (want[4], want[5] || want[6] || want[7]);
     out.clear();
     out.resize(nitems * nq * ns * vd * S, 0.0);
     for r in 0..nitems {
@@ -732,8 +735,10 @@ pub fn piola_forward<'a>(
                             }
                             o[a * S] = x / det;
                         }
-                        let dv: f64 = jh.iter().enumerate().map(|(b, row)| row[b]).sum();
-                        o[4] = dv / det;
+                        if wdiv {
+                            let dv: f64 = jh.iter().enumerate().map(|(b, row)| row[b]).sum();
+                            o[4] = dv / det;
+                        }
                         if grads {
                             for a in 0..vd {
                                 for d in 0..vd {
@@ -756,7 +761,8 @@ pub fn piola_forward<'a>(
                             }
                             o[a * S] = x;
                         }
-                        if vd == 2 {
+                        if !wcurl {
+                        } else if vd == 2 {
                             o[5] = (jh[1][0] - jh[0][1]) / det;
                         } else {
                             let c = [jh[2][1] - jh[1][2], jh[0][2] - jh[2][0], jh[1][0] - jh[0][1]];
