@@ -55,7 +55,7 @@ pub fn prepare(form: &CompiledForm, ubasis: &Basis, vbasis: &Basis) -> Option<Pr
         return None;
     }
     let elem = &vbasis.elem;
-    if elem.composite || elem.comps.len() != 1 {
+    if elem.composite || elem.comps.len() != 1 || !elem.transforms.is_empty() {
         return None;
     }
     let c = &elem.comps[0];

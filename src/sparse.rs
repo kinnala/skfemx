@@ -434,6 +434,10 @@ impl Csr {
         if b.len() != self.nrows {
             return Err("solve: right-hand side has wrong length".into());
         }
+        if self.nrows == 0 {
+            // e.g. every DOF condensed out
+            return Ok(vec![]);
+        }
         let sym = self.direct_symbolic();
         NUMERIC_FACTORIZATIONS.fetch_add(1, Ordering::Relaxed);
         let x = if chol {
@@ -469,5 +473,21 @@ impl Csr {
             }
         }
         x
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An empty system (every DOF condensed out) solves and factors.
+    #[test]
+    fn empty_system() {
+        let a = Csr::from_triplets(0, 0, &[], &[], &[]);
+        for m in ["auto", "lu", "cholesky"] {
+            assert!(a.solve(&[], m).unwrap().is_empty());
+        }
+        assert!(a.cholesky().unwrap().solve(&[]).is_empty());
+        assert!(a.lu().unwrap().solve(&[]).is_empty());
     }
 }

@@ -12,6 +12,10 @@ from .element import (
     Element, ElementComposite, ElementHex0, ElementHex1, ElementHex2, ElementLineP0, ElementLineP1,
     ElementLineP2, ElementQuad0, ElementQuad1, ElementQuad2, ElementTetP0, ElementTetP1, ElementTetP2,
     ElementTriP0, ElementTriP1, ElementTriP2, ElementVector,
+    ElementTriP3, ElementTriP4, ElementTriP, ElementTetP, ElementLinePp, ElementQuadP, ElementHexP,
+    ElementDG, ElementLineP1DG, ElementTriP1DG, ElementQuad1DG, ElementHex1DG,
+    ElementTriP1B, ElementTriMini, ElementTetMini, ElementLineMini, ElementTriCR, ElementTetCR,
+    ElementTriP2B, ElementTriCCR, ElementTetCCR, ElementLineBubble, ElementTriBubble, ElementTetBubble,
 )
 from .fields import Field, QuadratureField
 from .forms import BilinearForm, Functional, LinearForm, NonlinearForm
@@ -38,7 +42,11 @@ __all__ = [
     "Element", "ElementTriP1", "ElementTriP2", "ElementQuad1", "ElementQuad2", "ElementTetP1",
     "ElementTetP2", "ElementHex1", "ElementHex2", "ElementVector", "ElementComposite",
     "ElementLineP0", "ElementLineP1", "ElementLineP2", "ElementTriP0", "ElementQuad0", "ElementTetP0",
-    "ElementHex0",
+    "ElementHex0", "ElementTriP3", "ElementTriP4", "ElementTriP", "ElementTetP", "ElementLinePp",
+    "ElementQuadP", "ElementHexP", "ElementDG", "ElementLineP1DG", "ElementTriP1DG", "ElementQuad1DG",
+    "ElementHex1DG", "ElementTriP1B", "ElementTriMini", "ElementTetMini", "ElementLineMini",
+    "ElementTriCR", "ElementTetCR", "ElementTriP2B", "ElementTriCCR", "ElementTetCCR",
+    "ElementLineBubble", "ElementTriBubble", "ElementTetBubble",
     "Basis", "CellBasis", "FacetBasis", "InteriorFacetBasis", "EdgeBasis", "DofsView", "Field", "QuadratureField",
     "BilinearForm", "LinearForm", "Functional", "NonlinearForm",
     "bmat", "concatenate", "condense", "enforce", "evaluate", "solve", "helpers",
