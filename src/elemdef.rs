@@ -250,7 +250,7 @@ impl ElemDef {
 
 /// The local DOFs in scikit-fem's order (vertices, edges in 3D, facets,
 /// interior; entity by entity) for `per[kind]` DOFs per entity.
-fn layout(cell: CellType, per: [usize; 4]) -> (Vec<(usize, usize)>, [usize; 4]) {
+pub(crate) fn layout(cell: CellType, per: [usize; 4]) -> (Vec<(usize, usize)>, [usize; 4]) {
     let mut dofs = vec![];
     let mut counts = [0; 4];
     for kind in 0..4 {

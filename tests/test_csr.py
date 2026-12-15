@@ -13,6 +13,11 @@ sp = pytest.importorskip("scipy.sparse")
 laplace = fx.BilinearForm(lambda u, v, w: dot(grad(u), grad(v)) + (1.0 + w.x[0]) * u * v)
 advect = fx.BilinearForm(lambda u, v, w: grad(u)[0] * v + 0.1 * dot(grad(u), grad(v)))
 stokes = fx.BilinearForm(lambda u, p, v, q, w: ddot(grad(u), grad(v)) - div(v) * p - div(u) * q)
+# the same form through the per-point path (a coefficient that is exactly one
+# but not a constant of the form compiler): the matrices these tests
+# recorded, with a delayed LU pivot
+stokes_pointwise = fx.BilinearForm(
+    lambda u, p, v, q, w: np.sign(w.x[0] + 2.0) * (ddot(grad(u), grad(v)) - div(v) * p - div(u) * q))
 
 
 def matrices():
@@ -114,7 +119,7 @@ def test_solver_results_unchanged_by_csr():
     """Ordering, symbolic analysis and LU pivoting are those of the CSC
     build (values recorded with it); the analysis of A and of A^T agree."""
     bs = fx.Basis(fx.MeshTri().refined(4), fx.ElementVector(fx.ElementTriP2()) * fx.ElementTriP1())
-    A = stokes.assemble(bs)
+    A = stokes_pointwise.assemble(bs)
     M = fx.condense(A, np.sin(np.arange(bs.N) + 1.0), D=bs.get_dofs().all(["u^1^1", "u^2^1"]))[0].evaluate()
     info = M.symbolic_info()
     assert (info[0], info[1], info[3]) == ("amd", 130713, 155)
@@ -123,7 +128,8 @@ def test_solver_results_unchanged_by_csr():
     assert T.symbolic_info() == info
     assert T.amd_order() == M.amd_order()
     b2 = fx.Basis(fx.MeshTet().refined(2), fx.ElementTetP2())
-    P = fx.condense(fx.BilinearForm(lambda u, v, w: dot(grad(u), grad(v))).assemble(b2), D=b2.get_dofs()).evaluate()
+    P = fx.condense(fx.BilinearForm(lambda u, v, w: np.sign(w.x[0] + 2.0) * dot(grad(u), grad(v))).assemble(b2),
+                    D=b2.get_dofs()).evaluate()
     info = P.symbolic_info()
     assert (info[0], info[1], info[3]) == ("amd", 9630, 18)
     # solutions: LU and Cholesky against scipy (the Stokes system above has

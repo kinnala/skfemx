@@ -143,7 +143,10 @@ def test_dg_is_discontinuous():
     assert float(jump) > 1e-3
     # block diagonal
     Mdg = np.asarray(fx.BilinearForm(lambda u, v, w: u * v).assemble(b).toarray())
-    assert np.count_nonzero(Mdg) == m.t.shape[1] * 15 * 15
+    blocks = np.zeros_like(Mdg, dtype=bool)
+    for e in np.asarray(b.element_dofs).T:
+        blocks[np.ix_(e, e)] = True
+    assert not Mdg[~blocks].any() and np.all(np.diag(Mdg) > 0)
     with pytest.raises(ValueError, match="scalar"):
         fx.ElementDG(fx.ElementVector(fx.ElementTriP1()))
 

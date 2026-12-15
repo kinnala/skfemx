@@ -10,6 +10,7 @@
 | `iterative.py` | conjugate gradients (Jacobi) vs Cholesky (one-shot and with reused analysis) for 1..N threads, scipy `cg` + `build_pc_diag` as the iteration-count reference; `--memory` for peak RSS | scikit-fem for the reference (optional) |
 | `curved.py` | assembly on quadratic (MeshTet2, MeshTri2 sphere) and surface meshes against linear meshes of the same size and scikit-fem | scikit-fem master (optional) |
 | `assembly.py` | bilinear-form assembly (time in the Rust core, one-shot, `cache=True`) for 1 and N threads, against scikit-fem's `cforms` (or plain scikit-fem) | scikit-fem master + C compiler for `cforms` (optional) |
+| `families.py` | assembly of every element family (H1 low and high order, Mini, CCR, RT, BDM, Nédélec on all cells) against scikit-fem's compiled `CBilinearForm` on the same meshes, 1 or N threads (`--threads`, `--cases`, `--json`) | scikit-fem master + C compiler (plain scikit-fem otherwise) |
 | `convergence.py` | L2 errors and rates of a smooth Poisson problem for `ElementLinePp`, `ElementTriP`, `ElementQuadP`, `ElementTetP` and `ElementHexP` of degree 1..8 (`--cells`, `--pmax`) | — |
 | `quadrature.py` | quadrature-point data: a coefficient as quadrature data vs in the form language, `interpolate(callable)` materialization vs NumPy, inlined expression field vs materialized data, `project` first and repeated | scikit-fem (optional reference) |
 

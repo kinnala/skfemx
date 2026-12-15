@@ -21,6 +21,7 @@ pub mod quadrature;
 pub mod sample;
 pub mod refcell;
 pub mod sparse;
+pub mod vecdef;
 
 use assemble::{assemble_with, Assembled, Basis, Field, QArg};
 use element::Element;
@@ -502,6 +503,20 @@ impl PyBasis {
     }
     fn dofnames(&self) -> Vec<String> {
         self.inner.elem.local.iter().map(|l| l.name.clone()).collect()
+    }
+    /// The global DOFs of the entities of kind 0 = vertices, 1 = edges (3D),
+    /// 2 = facets, 3 = elements: `(dofs per entity, nentities)`, scikit-fem's
+    /// `nodal_dofs`, `edge_dofs`, `facet_dofs`, `interior_dofs`.
+    fn entity_dof_array<'py>(&self, py: Python<'py>, kind: usize) -> PyResult<Bound<'py, PyArray2<i64>>> {
+        if kind > 3 {
+            return Err(err("entity kind must be 0..3".to_string()));
+        }
+        let b = &self.inner;
+        let c = b.elem.counts[kind];
+        let n = b.mesh.nentities(kind);
+        let off = b.dofs.offsets[kind];
+        let d: Vec<i64> = (0..c).flat_map(|slot| (0..n).map(move |g| (off + g * c + slot) as i64)).collect();
+        Ok(to2d(py, c, n, d))
     }
     fn element_dofs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<i64>> {
         let d: Vec<i64> = self.inner.dofs.element_dofs.iter().map(|&x| x as i64).collect();

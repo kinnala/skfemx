@@ -33,15 +33,24 @@ pub fn sample(basis: &Basis, x: Option<&[f64]>, xi: &[[f64; 3]], elems: &[usize]
     if elems.iter().any(|&e| e >= mesh.nelems()) {
         return Err("element index out of range".into());
     }
-    if let Some(c) = elem.comps.iter().find(|c| c.map() != crate::element::MapKind::Identity) {
+    use crate::element::MapKind;
+    if let Some(c) = elem.comps.iter().find(|c| !matches!(c.map(), MapKind::Identity | MapKind::ContravariantPiola | MapKind::CovariantPiola)) {
         return Err(format!("the {:?} map is not implemented yet", c.map()));
+    }
+    let any_piola = elem.comps.iter().any(|c| c.piola);
+    if any_piola && gdim != tdim {
+        return Err("H(div)/H(curl) elements on curves and surfaces embedded in a higher dimension are not supported".into());
+    }
+    if any_piola && grads && x.is_some() && !mesh.affine() {
+        return Err("the gradient of H(div)/H(curl) functions is only available on affine cells".into());
     }
     let tab = QTable::cell(xi.to_vec(), vec![0.0; nloc]);
     let gtab = GeoTab::new(mesh, xi, false);
     let mut geom = Geom::default();
-    let need_geom = !mesh.affine() || (grads && x.is_some());
+    let need_geom = !mesh.affine() || (grads && x.is_some()) || (any_piola && x.is_some());
     if need_geom {
-        compute(mesh, nel, |r| (elems[r], NONE), std::slice::from_ref(&tab), std::slice::from_ref(&gtab), Needs::default(), &mut geom);
+        let needs = Needs { full: any_piola, ..Default::default() };
+        compute(mesh, nel, |r| (elems[r], NONE), std::slice::from_ref(&tab), std::slice::from_ref(&gtab), needs, &mut geom);
     }
     let mut points = vec![0.0; npts * gdim];
     for (ie, &e) in elems.iter().enumerate() {
@@ -67,10 +76,29 @@ pub fn sample(basis: &Basis, x: Option<&[f64]>, xi: &[[f64; 3]], elems: &[usize]
         return Ok(Sampled { points, values: vec![], grads: vec![], ncomp });
     };
     // scalar bases tabulated at the reference points
+    // Piola components: the mapped values (and gradients) at every point
+    let pv: Vec<Vec<f64>> = elem
+        .comps
+        .iter()
+        .map(|c| {
+            if !c.piola {
+                return vec![];
+            }
+            let (ns, vd) = (c.scalar.nbfun(), c.vdim);
+            let (mut rv, mut rj) = (vec![0.0; nloc * ns * vd], vec![[0.0; 3]; nloc * ns * vd]);
+            c.scalar.tabulate_vec(xi, &mut rv, &mut rj);
+            let mut out = vec![];
+            crate::geometry::piola_forward(c.map(), &geom, nel, nloc, ns, vd, |_| &rv, |_| &rj, [true, grads, grads, grads, true, true, true, true], &mut out);
+            out
+        })
+        .collect();
     let tabs: Vec<(Vec<f64>, Vec<[f64; 3]>)> = elem
         .comps
         .iter()
         .map(|c| {
+            if c.piola {
+                return (vec![], vec![]);
+            }
             let nb = c.scalar.nbfun();
             let mut v = vec![0.0; nloc * nb];
             let mut g = vec![[0.0; 3]; nloc * nb];
@@ -84,6 +112,9 @@ pub fn sample(basis: &Basis, x: Option<&[f64]>, xi: &[[f64; 3]], elems: &[usize]
     let mut pg: Vec<Vec<[f64; 3]>> = vec![vec![]; elem.comps.len()];
     if grads {
         for (ci, c) in elem.comps.iter().enumerate() {
+            if c.piola {
+                continue;
+            }
             let g = &tabs[ci].1;
             push_forward(c.map(), &geom, gdim, tdim, nel, nloc, c.scalar.nbfun(), |_| g, &mut pg[ci])?;
         }
@@ -104,6 +135,21 @@ pub fn sample(basis: &Basis, x: Option<&[f64]>, xi: &[[f64; 3]], elems: &[usize]
             for (jl, ld) in elem.local.iter().enumerate() {
                 let c = &elem.comps[ld.comp];
                 let snb = c.scalar.nbfun();
+                if c.piola {
+                    const S: usize = crate::geometry::PIOLA_SLOTS;
+                    let coef = lc[jl];
+                    for k in 0..c.vdim {
+                        let b = ((pt * snb + ld.s) * c.vdim + k) * S;
+                        let comp = offset[ld.comp] + k;
+                        values[comp * npts + pt] += coef * pv[ld.comp][b];
+                        if grads {
+                            for d in 0..gdim {
+                                gout[(comp * gdim + d) * npts + pt] += coef * pv[ld.comp][b + 1 + d];
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let tv_ = &tabs[ld.comp].0;
                 let comp = offset[ld.comp] + ld.k;
                 let coef = lc[jl];

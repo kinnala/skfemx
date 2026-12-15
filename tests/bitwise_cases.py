@@ -2,7 +2,9 @@
 
 ``tests/data/main_hashes.json`` holds the SHA-256 of every result as
 computed by skfemx before line, quadratic and manifold meshes were added
-(``python tests/bitwise_cases.py --write`` regenerates it). The forms use
+(``python tests/bitwise_cases.py --write`` regenerates it); the
+constant-coefficient forms on simplices (elasticity, Stokes) were recorded
+again when they moved to the reference-tensor path of affine cells. The forms use
 polynomial coefficients only, so the hashes do not depend on the platform's
 libm, and ``test_bitwise.py`` checks them on every build, CPython and Pyodide.
 """

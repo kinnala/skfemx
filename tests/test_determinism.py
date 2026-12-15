@@ -20,7 +20,7 @@ import hashlib, json, sys
 import numpy as np
 import skfemx as fx
 from skfemx import _core
-from skfemx.helpers import ddot, div, dot, grad, sym_grad, trace
+from skfemx.helpers import curl, ddot, div, dot, grad, sym_grad, trace
 
 def h(*arrays):
     m = hashlib.sha256()
@@ -35,7 +35,9 @@ def mat(M):
 out = {}
 laplace = fx.BilinearForm(lambda u, v, w: dot(grad(u), grad(v)))
 elast = fx.BilinearForm(lambda u, v, w: 2 * ddot(sym_grad(u), sym_grad(v)) + trace(sym_grad(u)) * trace(sym_grad(v)))
-stokes = fx.BilinearForm(lambda u, p, v, q, w: ddot(grad(u), grad(v)) - div(v) * p - div(u) * q - 1e-8 * p * q)
+# per-point path (a non-constant coefficient that is one): a delayed LU pivot
+stokes = fx.BilinearForm(lambda u, p, v, q, w: np.sign(w.x[0] + 2.0) * (ddot(grad(u), grad(v)) - div(v) * p - div(u) * q - 1e-8 * p * q))
+stokes_affine = fx.BilinearForm(lambda u, p, v, q, w: ddot(grad(u), grad(v)) - div(v) * p - div(u) * q - 1e-8 * p * q)
 load = fx.LinearForm(lambda v, w: np.sin(w.x[0]) * v)
 
 x = np.linspace(0, 1, 18)
@@ -72,6 +74,8 @@ rhs = np.sin(np.arange(M.shape[0]) + 1.0)
 _core.clear_symbolic_cache()
 out["stokes LU solution"] = h(M.solve(rhs, "lu"))
 out["stokes LU delayed pivots"] = M.lu_delayed()
+# the reference-tensor path of affine cells
+out["stokes affine matrix"] = mat(stokes_affine.assemble(b).evaluate())
 # quadrature-point data, expression fields, pointwise evaluation, projection
 xg = np.linspace(0, 1, 18)
 bq = fx.Basis(fx.MeshTet.init_tensor(xg, xg, xg), fx.ElementVector(fx.ElementTetP2()))
@@ -127,6 +131,14 @@ out["TetP(4) field functional"] = h(np.asarray([float(fx.Functional(lambda w: w.
 out["TetP(4) solution"] = h(np.asarray(fx.solve(*fx.condense(Ah, load.assemble(bh), D=bh.get_dofs()))))
 bq3 = fx.Basis(fx.MeshQuad().refined(5), fx.ElementQuadP(5))
 out["QuadP(5) matrix"] = mat(laplace.assemble(bq3).evaluate())
+# H(div) / H(curl): Piola maps, face moments of higher order, mixed Poisson
+bm = fx.Basis(fx.MeshTet.init_tensor(xt, xt, xt), fx.ElementTetRT(2) * fx.ElementDG(fx.ElementTetP(1)))
+mp = fx.BilinearForm(lambda s, u, t, v, w: dot(s, t) + u * div(t) + div(s) * v)
+Am = mp.assemble(bm).evaluate()
+out["TetRT(2) x DG mixed matrix"] = mat(Am)
+out["TetRT(2) x DG mixed solution"] = h(np.asarray(fx.solve(Am, fx.LinearForm(lambda t, v, w: np.sin(w.x[0]) * v).assemble(bm))))
+bn = fx.Basis(fx.MeshHex().refined(3), fx.ElementHexN(2))
+out["HexN(2) curl-curl matrix"] = mat(fx.BilinearForm(lambda u, v, w: dot(curl(u), curl(v)) + dot(u, v)).assemble(bn).evaluate())
 print("RESULT " + json.dumps(out))
 '''
 
