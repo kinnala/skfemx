@@ -1,6 +1,18 @@
-"""``skfem.utils`` names: solvers and condensation."""
+"""``skfem.utils`` names: solvers, condensation and adaptive marking."""
+
+import numpy as np
 
 from .iterative import build_pc_diag, solver_iter_pcg
 from .lazy import bmat, condense, enforce, solve
 
-__all__ = ["solve", "condense", "enforce", "bmat", "solver_iter_pcg", "build_pc_diag"]
+
+def adaptive_theta(est, theta=0.5, max=None):
+    """The elements to refine: those whose estimator exceeds ``theta`` times
+    its maximum (or times ``max``), as scikit-fem's ``adaptive_theta``."""
+    est = np.asarray(est)
+    if max is None:
+        return np.nonzero(theta * np.max(est) < est)[0].astype(np.int32)
+    return np.nonzero(theta * max < est)[0].astype(np.int32)
+
+
+__all__ = ["solve", "condense", "enforce", "bmat", "solver_iter_pcg", "build_pc_diag", "adaptive_theta"]

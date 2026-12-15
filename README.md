@@ -36,7 +36,7 @@ same numbers (see `tests/test_vs_skfem.py`).
 
 | Feature | Status |
 |---|---|
-| Meshes | `MeshLine` (`MeshLine1`), `MeshTri`, `MeshQuad`, `MeshTet`, `MeshHex` (`*1` aliases): default unit interval/square/cube, `(p, t)` constructor, `init_tensor`, `refined(n)` (`skip_boundaries`/`skip_subdomains`/`skip_paths`), `boundary_facets`, `boundary_nodes`, `interior_nodes`, `facets_satisfying`, `elements_satisfying`, `nodes_satisfying`; `edges`, `t2e`, `boundary_edges`, `edges_satisfying` (3D); `scaled`, `translated`, `morphed`, `smoothed` (lazy, sharing the topology and tags; curved meshes stay curved); `MeshTri.init_symmetric`, `MeshTri.init_lshaped`, `MeshTri.init_circle`, `MeshTri.init_sphere`, `MeshTet.init_ball` |
+| Meshes | `MeshLine` (`MeshLine1`), `MeshTri`, `MeshQuad`, `MeshTet`, `MeshHex` (`*1` aliases): default unit interval/square/cube, `(p, t)` constructor, `init_tensor`, `refined(n)`, adaptive `refined(elements or mask)` for lines, triangles and tetrahedra (scikit-fem's algorithms: the same meshes, numbered the same, for the same input; tags carried over; `curved=True` on `MeshTri2`/`MeshTet2`), `skip_boundaries`/`skip_subdomains`/`skip_paths`, `boundary_facets`, `boundary_nodes`, `interior_nodes`, `facets_satisfying`, `elements_satisfying`, `nodes_satisfying`; `edges`, `t2e`, `boundary_edges`, `edges_satisfying` (3D); `scaled`, `translated`, `morphed`, `smoothed` (lazy, sharing the topology and tags; curved meshes stay curved); `MeshTri.init_symmetric`, `MeshTri.init_lshaped`, `MeshTri.init_circle`, `MeshTri.init_sphere`, `MeshTet.init_ball` |
 | Curved meshes | `MeshTri2`, `MeshQuad2`, `MeshTet2`, `MeshHex2`: quadratic (isoparametric) geometry, `from_mesh`, `init_tensor` (straight sides; scikit-fem's has no edge nodes), `MeshTri2.init_circle`/`init_sphere`, `MeshTet2.init_ball`, `refined(n)` through the linear mesh or `refined(n, curved=True)`; see [Line, curved and embedded meshes](#line-curved-and-embedded-meshes) |
 | Embedded meshes | curves in 2D/3D (`MeshLine1` with 2 or 3 coordinates) and surfaces in 3D (`MeshTri`/`MeshQuad`/`MeshTri2`/`MeshQuad2` with 3 coordinates): tangential gradients, `w.t`, cell normals `w.n`, conormals on facets (scikit-fem's `MappingManifold`) |
 | Tags | `with_defaults`, `with_boundaries`, `with_subdomains` (predicates, index arrays, boolean masks, oriented facets), `with_paths` (named sets of edges of 3D meshes; predicates, index arrays, oriented with `edges_satisfying(..., tangent=...)`); `m.boundaries`, `m.subdomains`, `m.paths`, `boundary_tags()`, `subdomain_tags()`; tags survive `refined()` (index sets through the child-to-parent maps of the refinement, keeping orientations) |
@@ -51,7 +51,7 @@ same numbers (see `tests/test_vs_skfem.py`).
 | Quadrature points | `Field` (lazy, `.value`, `.grad`), `QuadratureField`, `basis.global_coordinates()`, `mesh_parameters()`, `dx`, `normals`, `zero_w()`, `default_parameters()`, `X`, `W`, `Functional.elemental`, `basis.project`; see [Projection](#projection) |
 | Models | `skfemx.models` (`laplace`, `mass`, `unit_load`, `vector_laplace`, `linear_elasticity`, `divergence`, ...), as `skfem.models`; `laplace`, `mass`, `vector_laplace` and `linear_elasticity` have handwritten kernels on straight-sided simplices (see [Predefined forms](#predefined-forms-skfemxmodels)) |
 | Helpers | `grad, d, div, curl, sym_grad, dot, ddot, mul, prod, trace, transpose, eye, identity, det, inv, cross, mag, dd`, in `skfemx.helpers` (as in scikit-fem) and at the top level (`from skfemx import *` includes them, except the alias `d`); numpy ufuncs (`np.sin`, `np.exp`, `np.sqrt`, …) inside forms |
-| Linear algebra | lazy `A + B`, `c * A`, `A.T`, `A @ x`, `bmat`, `concatenate`, `condense`, `enforce`, `solve(..., solver="lu" \| "cholesky" \| "cg" \| solver_iter_pcg(...) \| callable)`, `.to_scipy()`, `.toarray()` |
+| Linear algebra | lazy `A + B`, `c * A`, `A.T`, `A @ x`, `bmat`, `concatenate`, `condense`, `enforce`, `solve(..., solver="lu" \| "cholesky" \| "cg" \| solver_iter_pcg(...) \| callable)`, `.to_scipy()`, `.toarray()`; `adaptive_theta` |
 | Dofs | `get_dofs()`, `get_dofs(name \| {names} \| predicate \| facet indices)`, `get_dofs(elements=...)`, `get_dofs(nodes=...)`, `get_dofs(edges=...)` (3D: a path name, predicate or edge indices; the DOFs of the edges and their vertices), `skip=`, `.all(["u^1^1", ...])` (skfem dof names), `basis.split(x)`, `doflocs`, `element_dofs` |
 
 Reference cells (vertex, edge and facet orderings) follow scikit-fem, so `p`/`t`
@@ -690,7 +690,13 @@ included in the wheels.
 
 * No second derivatives (`dd`, `hessian`), no H(div)/H(curl) elements, no
   C¹ elements (so no Kirchhoff plates or shells), no complex forms, no
-  adaptive refinement. Geometry is P1/Q1 or P2/Q2 (no cubic meshes).
+  adaptive refinement of quadrilaterals and hexahedra (scikit-fem has none
+  either). Geometry is P1/Q1 or P2/Q2 (no cubic meshes).
+* Adaptive refinement gives scikit-fem's meshes for the same `p, t`, but
+  uniform refinement numbers the new vertices differently, so a uniform
+  refinement followed by adaptive ones gives the same mesh numbered
+  differently. Unlike scikit-fem, adaptive refinement of line meshes keeps
+  the subdomains.
 * No `ElementLineHermite`, `ElementLinePp` or `ElementLineMini`, and no
   `MeshLine` of quadratic order (scikit-fem has none either).
 * `b0 @ b1` assembles each pair of bases separately and adds the results
