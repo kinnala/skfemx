@@ -1,6 +1,6 @@
 """ILU preconditioners, GMRES and BiCGStab, the Krylov API
 (solver_iter_krylov, SciPy functions) and the symmetric generalized
-eigensolver (solve_eigen, solver_eigen_scipy_sym); SciPy as the oracle where
+eigensolvers (solve_eigen, solver_eigen_sym, solver_eigen); SciPy as the oracle where
 installed."""
 
 import warnings
@@ -198,7 +198,7 @@ def test_eigen_condensed():
     K, M, D = ex03()
     out = fx.condense(K, M, D=D)
     assert len(out) == 4 and len(fx.condense(K, M, D=D, expand=False)) == 2
-    L, X = fx.solve(*out, solver=fx.solver_eigen_scipy_sym(k=6, sigma=0.0))
+    L, X = fx.solve(*out, solver=fx.solver_eigen_sym(k=6, sigma=0.0))
     AII, MII, x, I = out
     Iv = np.asarray(I)
     assert X.shape == (K.shape[0], 6) and np.all(np.diff(L) >= 0) and L[0] > 0
@@ -208,12 +208,12 @@ def test_eigen_condensed():
     assert np.allclose(Xi.T @ Md @ Xi, np.eye(6), atol=1e-12)
     assert np.allclose(Kd @ Xi, Md @ Xi * L, atol=1e-8 * np.abs(Kd).max())
     # the defaults of scikit-fem: sigma=10, k=5
-    L2, _ = fx.solve(AII, MII, solver=fx.solver_eigen_scipy_sym())
+    L2, _ = fx.solve(AII, MII, solver=fx.solver_eigen_sym())
     assert len(L2) == 5
     ev = np.linalg.eigvalsh(np.linalg.solve(np.linalg.cholesky(Md), np.linalg.solve(np.linalg.cholesky(Md), Kd).T))
     assert np.allclose(np.sort(L2), np.sort(ev[np.argsort(np.abs(ev - 10))[:5]]), rtol=1e-10)
     # return_eigenvectors=False and solve_eigen directly
-    assert np.allclose(fx.solve_eigen(AII, MII, solver=fx.solver_eigen_scipy_sym(k=6, sigma=0.0,
+    assert np.allclose(fx.solve_eigen(AII, MII, solver=fx.solver_eigen_sym(k=6, sigma=0.0,
                                                                                   return_eigenvectors=False)), L)
 
 
@@ -223,20 +223,41 @@ def test_eigen_regular_mode_and_errors():
     Kd, Md = AII.toarray(), MII.toarray()
     Lc = np.linalg.cholesky(Md)
     ev = np.linalg.eigvalsh(np.linalg.solve(Lc, np.linalg.solve(Lc, Kd).T))
-    L, _ = fx.solve(AII, MII, solver=fx.solver_eigen_scipy_sym(k=4, sigma=None, which="LA"))
+    L, _ = fx.solve(AII, MII, solver=fx.solver_eigen_sym(k=4, sigma=None, which="LA"))
     assert np.allclose(L, ev[-4:], rtol=1e-10)
     with pytest.raises(ValueError, match="which='SA'"):
-        fx.solve(AII, MII, solver=fx.solver_eigen_scipy_sym(which="SA"))
+        fx.solve(AII, MII, solver=fx.solver_eigen_sym(which="SA"))
     with pytest.raises(TypeError, match="unsupported"):
-        fx.solver_eigen_scipy_sym(v0=np.ones(3))
+        fx.solver_eigen_sym(v0=np.ones(3))
     with pytest.raises(ValueError, match="symmetric"):
         fx.solve(_core.SparseMatrix.from_triplets(3, 3, [0, 1, 2, 0], [0, 1, 2, 1], [1.0, 2.0, 3.0, 1.0]),
                  _core.SparseMatrix.from_triplets(3, 3, [0, 1, 2], [0, 1, 2], [1.0, 1.0, 1.0]),
-                 solver=fx.solver_eigen_scipy(k=1, sigma=0.0))
+                 solver=fx.solver_eigen(k=1, sigma=0.0))
     with pytest.raises(ValueError, match="k = "):
-        fx.solve(AII, MII, solver=fx.solver_eigen_scipy_sym(k=AII.shape[0]))
+        fx.solve(AII, MII, solver=fx.solver_eigen_sym(k=AII.shape[0]))
     with pytest.raises(NotImplementedError, match="mode"):
-        fx.solve(AII, MII, solver=fx.solver_eigen_scipy_sym(mode="buckling"))
+        fx.solve(AII, MII, solver=fx.solver_eigen_sym(mode="buckling"))
+
+
+def test_eigen_factorization():
+    """solver_eigen_sym factors A - sigma M with Cholesky (LU for a shift inside
+    the spectrum, where it is indefinite); solver_eigen with LU."""
+    K, M, D = ex03()
+    AII, MII = fx.condense(K, M, D=D, expand=False)
+    out = {}
+    for name, sigma in (("sym", 0.0), ("sym", 50.0), ("gen", 0.0)):
+        s = (fx.solver_eigen_sym if name == "sym" else fx.solver_eigen)(k=4, sigma=sigma)
+        L, X = fx.solve(AII, MII, solver=s)
+        assert s.last_info["converged"]
+        out[name, sigma] = (L, X, s.last_info["factorization"])
+    assert out["sym", 0.0][2] == "cholesky"
+    assert out["sym", 50.0][2] == "lu" and out["sym", 50.0][0].min() < 50.0 < out["sym", 50.0][0].max()
+    assert out["gen", 0.0][2] == "lu"
+    assert np.allclose(out["sym", 0.0][0], out["gen", 0.0][0], rtol=1e-12)
+    assert np.allclose(out["sym", 0.0][1], out["gen", 0.0][1], atol=1e-9)
+    s = fx.solver_eigen_sym(k=3, sigma=None, which="LA")
+    fx.solve(AII, MII, solver=s)
+    assert s.last_info["factorization"] == "cholesky of M"
 
 
 @pytest.mark.parametrize("kw", [dict(k=6, sigma=0.0), dict(k=5, sigma=10.0), dict(k=8, sigma=50.0)])
@@ -244,7 +265,7 @@ def test_eigen_vs_scipy(kw):
     spla = pytest.importorskip("scipy.sparse.linalg")
     for K, M, D in (ex03(), _poisson()):
         AII, MII, x, I = fx.condense(K, M, D=D)
-        L, X = fx.solve(AII, MII, x, I, solver=fx.solver_eigen_scipy_sym(**kw))
+        L, X = fx.solve(AII, MII, x, I, solver=fx.solver_eigen_sym(**kw))
         A, B = AII.to_scipy().tocsc(), MII.to_scipy().tocsc()
         Ls, Xs = spla.eigsh(A, M=B, **kw)
         o = np.argsort(Ls)
@@ -268,5 +289,5 @@ def test_scikit_fem_callable_eigen_solver():
     AII, MII = fx.condense(K, M, D=D, expand=False)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        L, X = fx.solver_eigen_scipy_sym(k=3, sigma=0.0)(sp.csr_matrix(AII.to_scipy()), sp.csr_matrix(MII.to_scipy()))
+        L, X = fx.solver_eigen_sym(k=3, sigma=0.0)(sp.csr_matrix(AII.to_scipy()), sp.csr_matrix(MII.to_scipy()))
     assert L.shape == (3,) and X.shape == (AII.shape[0], 3)

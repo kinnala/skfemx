@@ -907,11 +907,13 @@ impl PySparse {
             .map_err(err)?;
         Ok(PyIlu { inner: Arc::new(f) })
     }
-    /// eigsh(M, k, sigma=None, which="LM", ncv=None, tol=None, maxiter=None)
-    /// -> (eigenvalues (k,), eigenvectors (n, k), converged): this matrix A,
-    /// A x = lambda M x, the k eigenvalues nearest sigma (shift-invert), or
-    /// without sigma those of largest magnitude ("LM") or value ("LA").
-    #[pyo3(signature = (m, k, sigma=None, which="LM", ncv=None, tol=None, maxiter=None))]
+    /// eigsh(M, k, sigma=None, which="LM", ncv=None, tol=None, maxiter=None,
+    /// factor="lu") -> (eigenvalues (k,), eigenvectors (n, k), converged,
+    /// factorization): this matrix A, A x = lambda M x, the k eigenvalues
+    /// nearest sigma (shift-invert; A - sigma M factored with "lu" or
+    /// "cholesky", LU if it is not positive definite), or without sigma those
+    /// of largest magnitude ("LM") or value ("LA").
+    #[pyo3(signature = (m, k, sigma=None, which="LM", ncv=None, tol=None, maxiter=None, factor="lu"))]
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn eigsh<'py>(
         &self,
@@ -923,7 +925,13 @@ impl PySparse {
         ncv: Option<usize>,
         tol: Option<f64>,
         maxiter: Option<usize>,
-    ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray2<f64>>, bool)> {
+        factor: &str,
+    ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray2<f64>>, bool, &'static str)> {
+        let factor = match factor {
+            "lu" => eigen::Factor::Lu,
+            "cholesky" => eigen::Factor::Cholesky,
+            f => return Err(err(format!("unknown factorization '{f}' (use 'lu' or 'cholesky')"))),
+        };
         let w = match (which, sigma.is_some()) {
             ("LM", _) => eigen::Which::LargestMagnitude,
             ("LA", false) => eigen::Which::LargestAlgebraic,
@@ -935,7 +943,7 @@ impl PySparse {
             }
         };
         let (a, mm) = (Arc::clone(&self.inner), Arc::clone(&m.inner));
-        let e = py.detach(move || eigen::eigsh(&a, &mm, k, sigma, w, ncv, tol, maxiter)).map_err(err)?;
+        let e = py.detach(move || eigen::eigsh(&a, &mm, k, sigma, w, ncv, tol, maxiter, factor)).map_err(err)?;
         let n = self.inner.nrows;
         let mut x = vec![0.0; n * k];
         for (j, v) in e.vectors.iter().enumerate() {
@@ -943,7 +951,7 @@ impl PySparse {
                 x[i * k + j] = v[i];
             }
         }
-        Ok((e.values.into_pyarray(py), to2d(py, n, k, x), e.converged))
+        Ok((e.values.into_pyarray(py), to2d(py, n, k, x), e.converged, e.factorization))
     }
     /// (ordering, nnz(L), predicted flops, supernodes) of skfemx's symbolic analysis
     fn symbolic_info(&self) -> (String, usize, f64, usize) {

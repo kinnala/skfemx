@@ -1,15 +1,14 @@
 """Symmetric generalized eigenproblems ``A x = lambda M x`` (``A``
 symmetric, ``M`` symmetric positive definite), solved in Rust: Lanczos in the
 M-inner product with thick restart, on ``(A - sigma M)^-1 M`` (shift-invert,
-one LU factorization) or ``M^-1 A`` without ``sigma``.
+``A - sigma M`` factored once) or ``M^-1 A`` without ``sigma``.
 
-    L, X = solve(*condense(K, M, D=D), solver=solver_eigen_scipy_sym(k=6, sigma=0.0))
+    L, X = solve(*condense(K, M, D=D), solver=solver_eigen_sym(k=6, sigma=0.0))
 
-The names follow scikit-fem, whose solvers call SciPy's ARPACK
-(``eigsh``/``eigs``) with the defaults ``sigma=10, k=5``. Eigenvalues are
+The defaults are ``sigma=10, k=5``, as in scikit-fem. Eigenvalues are
 returned in increasing order with M-orthonormal eigenvectors (columns of
 ``X``); the sign of each eigenvector is fixed so that its largest component
-is positive (SciPy's depends on a random start vector).
+is positive.
 """
 
 import warnings
@@ -24,15 +23,17 @@ class EigenSolver:
     (``which="LM"``), or without ``sigma`` (``sigma=None``) those of
     largest magnitude (``"LM"``) or value (``"LA"``). ``ncv``: Lanczos basis
     size (default ``max(2 k + 1, 20)``), ``tol``: relative residual of the
-    eigenvalues (default 1e-13), ``maxiter``: restarts. ``last_info`` holds
-    ``{"converged"}`` after a solve. Callable as scikit-fem's eigen solvers:
-    ``solver(K, M, **kwargs) -> (L, X)``."""
+    eigenvalues (default 1e-13), ``maxiter``: restarts. ``factor``: the
+    factorization of ``A - sigma M``, ``"lu"`` or ``"cholesky"``. ``last_info``
+    holds ``{"converged", "factorization"}`` after a solve. Callable as
+    scikit-fem's eigen solvers: ``solver(K, M, **kwargs) -> (L, X)``."""
 
-    def __init__(self, name, **params):
+    def __init__(self, name, factor="lu", **params):
         bad = [k for k in params if k not in _PARAMS]
         if bad:
             raise TypeError(f"{name}: unsupported arguments {', '.join(bad)} (supported: {', '.join(_PARAMS)})")
         self.name = name
+        self.factor = factor
         self.params = {"sigma": 10, "k": 5, "which": "LM", **params}
         self.last_info = None
 
@@ -49,9 +50,9 @@ class EigenSolver:
             raise NotImplementedError("only mode='normal' (the shift-invert of A - sigma M) is supported")
         A, B = as_lazy_matrix(K).evaluate(), as_lazy_matrix(M).evaluate()
         sigma = p.get("sigma")
-        L, X, ok = A.eigsh(B, int(p["k"]), None if sigma is None else float(sigma), str(p["which"]),
-                           p.get("ncv"), p.get("tol"), p.get("maxiter"))
-        self.last_info = {"converged": ok}
+        L, X, ok, how = A.eigsh(B, int(p["k"]), None if sigma is None else float(sigma), str(p["which"]),
+                                p.get("ncv"), p.get("tol"), p.get("maxiter"), self.factor)
+        self.last_info = {"converged": ok, "factorization": how}
         if not ok:
             warnings.warn(f"{self.name}: the eigenvalues did not converge", RuntimeWarning, stacklevel=2)
         if p.get("return_eigenvectors", True) is False:
@@ -59,18 +60,19 @@ class EigenSolver:
         return L, X
 
 
-def solver_eigen_scipy_sym(**kwargs):
-    """Symmetric generalized eigensolver (scikit-fem's name; skfemx's own
-    Lanczos, no SciPy): ``sigma=10, k=5`` by default, as scikit-fem."""
-    return EigenSolver("solver_eigen_scipy_sym", **kwargs)
+def solver_eigen_sym(**kwargs):
+    """Symmetric generalized eigensolver, ``sigma=10, k=5`` by default.
+    ``A - sigma M`` is factored with Cholesky; it is positive definite only
+    when ``sigma`` is below the smallest eigenvalue, and otherwise LU is used
+    (``last_info["factorization"]`` tells which)."""
+    return EigenSolver("solver_eigen_sym", factor="cholesky", **kwargs)
 
 
-def solver_eigen_scipy(**kwargs):
-    """scikit-fem's general eigensolver (``eigs``). skfemx solves symmetric
-    problems only (an unsymmetric ``A`` or ``M`` is an error) and returns
-    real eigenvalues and eigenvectors where SciPy's ``eigs`` returns complex
-    ones."""
-    return EigenSolver("solver_eigen_scipy", **kwargs)
+def solver_eigen(**kwargs):
+    """Generalized eigensolver with ``A - sigma M`` factored by LU, ``sigma=10,
+    k=5`` by default. Only symmetric problems are supported (an unsymmetric
+    ``A`` or ``M`` is an error); eigenvalues and eigenvectors are real."""
+    return EigenSolver("solver_eigen", factor="lu", **kwargs)
 
 
 def solve_eigen(A, M, x=None, I=None, solver=None, **kwargs):
@@ -79,7 +81,7 @@ def solve_eigen(A, M, x=None, I=None, solver=None, **kwargs):
     condensed DOFs taking the values of ``x``."""
     from .lazy import as_lazy_dofs, evaluate
     if solver is None:
-        solver = solver_eigen_scipy(**kwargs)
+        solver = solver_eigen(**kwargs)
         kwargs = {}
     out = solver(A, M, **kwargs)
     if x is None or I is None:

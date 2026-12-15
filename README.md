@@ -51,7 +51,7 @@ same numbers (see `tests/test_vs_skfem.py`).
 | Quadrature points | `Field` (lazy, `.value`, `.grad`), `QuadratureField`, `basis.global_coordinates()`, `mesh_parameters()`, `dx`, `normals`, `zero_w()`, `default_parameters()`, `X`, `W`, `Functional.elemental`, `basis.project`; see [Projection](#projection) |
 | Models | `skfemx.models` (`laplace`, `mass`, `unit_load`, `vector_laplace`, `linear_elasticity`, `divergence`, ...), as `skfem.models`; `laplace`, `mass`, `vector_laplace` and `linear_elasticity` have handwritten kernels on straight-sided simplices (see [Predefined forms](#predefined-forms-skfemxmodels)) |
 | Helpers | `grad, d, div, curl, sym_grad, dot, ddot, mul, prod, trace, transpose, eye, identity, det, inv, cross, mag, dd`, in `skfemx.helpers` (as in scikit-fem) and at the top level (`from skfemx import *` includes them, except the alias `d`); numpy ufuncs (`np.sin`, `np.exp`, `np.sqrt`, …) inside forms |
-| Linear algebra | lazy `A + B`, `c * A`, `A.T`, `A @ x`, `bmat`, `concatenate`, `condense`, `enforce`, `solve(..., solver="lu" \| "cholesky" \| "cg" \| "gmres" \| "bicgstab" \| solver_iter_pcg(...) \| solver_iter_krylov(...) \| callable)`, `build_pc_diag`, `build_pc_ilu`; eigenproblems `solve(*condense(K, M, D=D), solver=solver_eigen_scipy_sym(k=6, sigma=0.0))`, `solve_eigen`; `.to_scipy()`, `.toarray()`; `adaptive_theta` |
+| Linear algebra | lazy `A + B`, `c * A`, `A.T`, `A @ x`, `bmat`, `concatenate`, `condense`, `enforce`, `solve(..., solver="lu" \| "cholesky" \| "cg" \| "gmres" \| "bicgstab" \| solver_iter_pcg(...) \| solver_iter_krylov(...) \| callable)`, `build_pc_diag`, `build_pc_ilu`; eigenproblems `solve(*condense(K, M, D=D), solver=solver_eigen_sym(k=6, sigma=0.0))`, `solve_eigen`; `.to_scipy()`, `.toarray()`; `adaptive_theta` |
 | Dofs | `get_dofs()`, `get_dofs(name \| {names} \| predicate \| facet indices)`, `get_dofs(elements=...)`, `get_dofs(nodes=...)`, `get_dofs(edges=...)` (3D: a path name, predicate or edge indices; the DOFs of the edges and their vertices), `skip=`, `.all(["u^1^1", ...])` (skfem dof names), `basis.split(x)`, `doflocs`, `element_dofs` |
 
 Reference cells (vertex, edge and facet orderings) follow scikit-fem, so `p`/`t`
@@ -558,17 +558,18 @@ not replace the direct solver on small, 2D or ill-conditioned problems.
   iterations as with `spilu`; on Taylor-Hood Stokes about 2-4 times as many
   (`spilu` keeps more fill).
 * **Eigenvalue problems**: `solve(*condense(K, M, D=D),
-  solver=solver_eigen_scipy_sym(k=6, sigma=0.0))` returns `(L, X)`, the `k`
-  eigenvalues nearest `sigma` (scikit-fem's defaults: `sigma=10, k=5`) in
-  increasing order and the M-orthonormal eigenvectors, expanded to all DOFs.
-  `A` symmetric, `M` symmetric positive definite: Lanczos in the M-inner
-  product with thick restart, on `(A - sigma M)^-1 M` with one LU
-  factorization (or `M^-1 A` with `sigma=None`, `which="LM"`/`"LA"`), in
-  Rust and without SciPy. `solver_eigen_scipy` (scikit-fem's `eigs`) is the
-  same solver: unsymmetric problems are not supported, and the results are
-  real where SciPy's `eigs` returns complex arrays. The eigenvalues agree
-  with SciPy's `eigsh` to about 1e-12 relative; each eigenvector's sign is
-  fixed (its largest component positive).
+  solver=solver_eigen_sym(k=6, sigma=0.0))` returns `(L, X)`, the `k`
+  eigenvalues nearest `sigma` (default `sigma=10, k=5`) in increasing order
+  and the M-orthonormal eigenvectors, expanded to all DOFs. `A` symmetric,
+  `M` symmetric positive definite: Lanczos in the M-inner product with thick
+  restart, on `(A - sigma M)^-1 M` with `A - sigma M` factored once (or
+  `M^-1 A` with `sigma=None`, `which="LM"`/`"LA"`), in Rust.
+  `solver_eigen_sym` factors `A - sigma M` with Cholesky, which needs
+  `sigma` below the smallest eigenvalue; for a shift inside the spectrum it
+  falls back to LU (`solver.last_info["factorization"]`). `solver_eigen`
+  always uses LU. Unsymmetric problems are not supported. These replace
+  scikit-fem's `solver_eigen_scipy_sym` / `solver_eigen_scipy`. Each
+  eigenvector's sign is fixed (its largest component positive).
 
 Algebraic multigrid is not implemented yet.
 

@@ -3,13 +3,14 @@
 //! reorthogonalization and thick restart (the symmetric Krylov-Schur
 //! method), on
 //!
-//! * shift-invert, `OP = (A - sigma M)^-1 M`, factored once with skfemx's LU:
-//!   the eigenvalues nearest `sigma`, `lambda = sigma + 1 / theta`;
+//! * shift-invert, `OP = (A - sigma M)^-1 M`, with `A - sigma M` factored once
+//!   (Cholesky, or LU: see [`Factor`]): the eigenvalues nearest `sigma`,
+//!   `lambda = sigma + 1 / theta`;
 //! * the regular mode, `OP = M^-1 A` (Cholesky of M): the eigenvalues of
 //!   largest magnitude or largest value.
 //!
 //! The Ritz vectors are M-orthonormal; the eigenvalues are returned in
-//! increasing order, as SciPy's `eigsh`. Every reduction is a sum over fixed
+//! increasing order. Every reduction is a sum over fixed
 //! blocks (see `iterative`), so the results do not depend on the thread
 //! count.
 
@@ -43,7 +44,19 @@ pub enum Which {
     LargestAlgebraic,
 }
 
+/// The factorization of `A - sigma M` (shift-invert).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Factor {
+    Lu,
+    /// Cholesky; `A - sigma M` is positive definite only for `sigma` below
+    /// the smallest eigenvalue, otherwise LU is used
+    Cholesky,
+}
+
 pub struct Eigen {
+    /// the factorization used: "cholesky" or "lu" (shift-invert), "cholesky
+    /// of M" (regular mode)
+    pub factorization: &'static str,
     pub values: Vec<f64>,
     /// `vectors[i]`: the eigenvector of `values[i]`, M-normalized
     pub vectors: Vec<Vec<f64>>,
@@ -105,6 +118,7 @@ pub fn eigsh(
     ncv: Option<usize>,
     tol: Option<f64>,
     maxiter: Option<usize>,
+    factor: Factor,
 ) -> Result<Eigen, String> {
     let n = a.nrows;
     if a.ncols != n || m.nrows != n || m.ncols != n {
@@ -119,19 +133,37 @@ pub fn eigsh(
     let par = n >= 20_000 && crate::parallel_threads() > 1;
     // the operator
     enum Op {
-        Shift(crate::direct::LuFactor),
+        Lu(crate::direct::LuFactor),
+        Chol(crate::direct::CholFactor),
         Regular(crate::direct::CholFactor),
     }
+    let lu = |k: &Csr| -> Result<Op, String> {
+        Ok(Op::Lu(k.lu().map_err(|e| format!("eigsh: A - sigma M could not be factored ({e}); is sigma an eigenvalue?"))?))
+    };
     let op = match sigma {
         Some(s) => {
             let k = a.add(m, 1.0, -s)?;
-            Op::Shift(k.lu().map_err(|e| format!("eigsh: A - sigma M could not be factored ({e}); is sigma an eigenvalue?"))?)
+            match factor {
+                Factor::Lu => lu(&k)?,
+                Factor::Cholesky => match k.cholesky() {
+                    Ok(f) => Op::Chol(f),
+                    // indefinite: sigma above the smallest eigenvalue
+                    Err(e) if e.contains("positive definite") => lu(&k)?,
+                    Err(e) => return Err(format!("eigsh: A - sigma M could not be factored ({e})")),
+                },
+            }
         }
         None => Op::Regular(m.cholesky().map_err(|e| format!("eigsh: M must be symmetric positive definite ({e})"))?),
     };
+    let factorization = match op {
+        Op::Lu(_) => "lu",
+        Op::Chol(_) => "cholesky",
+        Op::Regular(_) => "cholesky of M",
+    };
     let apply = |v: &[f64], mv: &[f64]| -> Vec<f64> {
         match &op {
-            Op::Shift(f) => f.solve(mv),
+            Op::Lu(f) => f.solve(mv),
+            Op::Chol(f) => f.solve(mv),
             Op::Regular(f) => f.solve(&a.matvec(v).unwrap()),
         }
     };
@@ -149,7 +181,7 @@ pub fn eigsh(
         }
         Ok((s.sqrt(), mx))
     };
-    // a fixed start vector (SciPy draws a random one)
+    // a fixed start vector, so that the results are reproducible
     let start: Vec<f64> = (0..n).map(|i| 1.0 + 0.5 * ((i as f64) * 0.618_033_988_7).sin()).collect();
     let (s0, ms0) = mnorm(&start)?;
     v.push(start.iter().map(|x| x / s0).collect());
@@ -237,7 +269,7 @@ pub fn eigsh(
             pairs.sort_by(|p, q| p.0.total_cmp(&q.0));
             let converged = nconv == k;
             let (values, vectors) = pairs.into_iter().unzip();
-            return Ok(Eigen { values, vectors, restarts, converged });
+            return Ok(Eigen { factorization, values, vectors, restarts, converged });
         }
         // thick restart: keep the l most wanted Ritz vectors, then the residual
         let l = (k + (ncv - k) / 2).min(ncv - 1);
@@ -306,12 +338,23 @@ mod tests {
         let a = Csr::from_triplets(n, n, &r, &c, &v);
         let m = Csr::from_triplets(n, n, &(0..n).collect::<Vec<_>>(), &(0..n).collect::<Vec<_>>(), &vec![1.0; n]);
         let exact = |j: usize| 2.0 - 2.0 * (j as f64 * std::f64::consts::PI / (n + 1) as f64).cos();
-        let e = eigsh(&a, &m, 5, Some(0.0), Which::LargestMagnitude, None, None, None).unwrap();
+        for f in [Factor::Lu, Factor::Cholesky] {
+            let e = eigsh(&a, &m, 5, Some(0.0), Which::LargestMagnitude, None, None, None, f).unwrap();
+            assert_eq!(e.factorization, if f == Factor::Lu { "lu" } else { "cholesky" });
+            for (i, lam) in e.values.iter().enumerate() {
+                assert!((lam - exact(i + 1)).abs() < 1e-10 * exact(i + 1), "{lam} {}", exact(i + 1));
+            }
+        }
+        // a shift inside the spectrum: A - sigma M is indefinite, LU is used
+        let e = eigsh(&a, &m, 3, Some(1.01), Which::LargestMagnitude, None, None, None, Factor::Cholesky).unwrap();
+        assert_eq!(e.factorization, "lu");
+        assert!(e.values.iter().all(|l| (l - 1.01).abs() < 0.1));
+        let e = eigsh(&a, &m, 5, Some(0.0), Which::LargestMagnitude, None, None, None, Factor::Cholesky).unwrap();
         assert!(e.converged);
         for (i, lam) in e.values.iter().enumerate() {
             assert!((lam - exact(i + 1)).abs() < 1e-10 * exact(i + 1), "{lam} {}", exact(i + 1));
         }
-        let e = eigsh(&a, &m, 3, None, Which::LargestAlgebraic, None, None, None).unwrap();
+        let e = eigsh(&a, &m, 3, None, Which::LargestAlgebraic, None, None, None, Factor::Lu).unwrap();
         for (i, lam) in e.values.iter().enumerate() {
             assert!((lam - exact(n - 2 + i)).abs() < 1e-10, "{lam}");
         }

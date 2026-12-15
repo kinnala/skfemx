@@ -115,7 +115,7 @@ for meth in ("gmres", "bicgstab"):
 be = fx.Basis(fx.MeshTet.init_tensor(xg, xg, xg), fx.ElementTetP2())
 Ke = fx.BilinearForm(lambda u, v, w: dot(grad(u), grad(v))).assemble(be)
 Me = fx.BilinearForm(lambda u, v, w: u * v).assemble(be)
-L, Xe = fx.solve(*fx.condense(Ke, Me, D=be.get_dofs()), solver=fx.solver_eigen_scipy_sym(k=4, sigma=0.0))
+L, Xe = fx.solve(*fx.condense(Ke, Me, D=be.get_dofs()), solver=fx.solver_eigen_sym(k=4, sigma=0.0))
 out["eigen"] = h(L, Xe)
 print("RESULT " + json.dumps(out))
 '''
