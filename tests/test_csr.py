@@ -13,11 +13,6 @@ sp = pytest.importorskip("scipy.sparse")
 laplace = fx.BilinearForm(lambda u, v, w: dot(grad(u), grad(v)) + (1.0 + w.x[0]) * u * v)
 advect = fx.BilinearForm(lambda u, v, w: grad(u)[0] * v + 0.1 * dot(grad(u), grad(v)))
 stokes = fx.BilinearForm(lambda u, p, v, q, w: ddot(grad(u), grad(v)) - div(v) * p - div(u) * q)
-# the same form through the per-point path (a coefficient that is exactly one
-# but not a constant of the form compiler): the matrices these tests
-# recorded, with a delayed LU pivot
-stokes_pointwise = fx.BilinearForm(
-    lambda u, p, v, q, w: np.sign(w.x[0] + 2.0) * (ddot(grad(u), grad(v)) - div(v) * p - div(u) * q))
 
 
 def matrices():
@@ -116,22 +111,22 @@ def test_from_triplets_sums_duplicates_in_order():
 
 
 def test_solver_results_unchanged_by_csr():
-    """Ordering, symbolic analysis and LU pivoting are those of the CSC
-    build (values recorded with it); the analysis of A and of A^T agree."""
+    """Ordering, symbolic analysis and LU pivoting on recorded matrices
+    (structural patterns, explicit zeros included); the analysis of A and of
+    A^T agree."""
     bs = fx.Basis(fx.MeshTri().refined(4), fx.ElementVector(fx.ElementTriP2()) * fx.ElementTriP1())
-    A = stokes_pointwise.assemble(bs)
+    A = stokes.assemble(bs)
     M = fx.condense(A, np.sin(np.arange(bs.N) + 1.0), D=bs.get_dofs().all(["u^1^1", "u^2^1"]))[0].evaluate()
     info = M.symbolic_info()
-    assert (info[0], info[1], info[3]) == ("amd", 130713, 155)
+    assert (info[0], info[1], info[3]) == ("amd", 119507, 174)
     assert M.lu_delayed() == 1
     T = M.transpose()
     assert T.symbolic_info() == info
     assert T.amd_order() == M.amd_order()
     b2 = fx.Basis(fx.MeshTet().refined(2), fx.ElementTetP2())
-    P = fx.condense(fx.BilinearForm(lambda u, v, w: np.sign(w.x[0] + 2.0) * dot(grad(u), grad(v))).assemble(b2),
-                    D=b2.get_dofs()).evaluate()
+    P = fx.condense(fx.BilinearForm(lambda u, v, w: dot(grad(u), grad(v))).assemble(b2), D=b2.get_dofs()).evaluate()
     info = P.symbolic_info()
-    assert (info[0], info[1], info[3]) == ("amd", 9630, 18)
+    assert (info[0], info[1], info[3]) == ("amd", 9576, 18)
     # solutions: LU and Cholesky against scipy (the Stokes system above has
     # a constant pressure mode; a small pressure term makes it regular)
     spla = pytest.importorskip("scipy.sparse.linalg")
@@ -151,3 +146,43 @@ def test_solver_results_unchanged_by_csr():
             # (R's condition number is ~3e9, so solvers may differ by ~1e-7)
             if Mx is P:
                 assert np.linalg.norm(x - ref) <= 1e-10 * np.linalg.norm(ref), meth
+
+
+def test_pattern_is_structural():
+    """The assembled pattern is the full element blocks, explicit zeros
+    included, with or without cache=True: it does not depend on the values
+    (entries that vanish by symmetry or by rounding, the scale of the form,
+    the position of the mesh, the thread count)."""
+    m0 = fx.MeshTri.init_sqsymmetric().refined(3)
+    pats = []
+    for shift, c in [(0.0, 1.0), (0.0, 3.7), (0.0, 1e-8), (0.1234, 1.0), (1e3 + 0.1, 1.0)]:
+        b = fx.Basis(fx.MeshTri(m0.p + shift, m0.t), fx.ElementVector(fx.ElementTriP2()) * fx.ElementTriP1())
+        f = fx.BilinearForm(lambda u, p, v, q, w: c * (ddot(grad(u), grad(v)) - div(v) * p - div(u) * q))
+        for cache in (False, True):
+            _, i, p = f.assemble(b, cache=cache).evaluate().csr()
+            pats.append((np.asarray(i).tobytes(), np.asarray(p).tobytes()))
+    assert len(set(pats)) == 1
+    # a coefficient that is zero keeps its entries
+    b = fx.Basis(m0, fx.ElementTriP1())
+    z = fx.BilinearForm(lambda u, v, w: 0.0 * dot(grad(u), grad(v)) + 0.0 * u * v).assemble(b).evaluate()
+    o = fx.BilinearForm(lambda u, v, w: dot(grad(u), grad(v)) + u * v).assemble(b).evaluate()
+    assert z.nnz == o.nnz and not np.asarray(z.csr()[0]).any()
+
+
+def test_saddle_point_lu_independent_of_cache():
+    """A Taylor-Hood Stokes system factors with the same analysis and pivots
+    whether assembled with or without cache=True. (Dropping the explicit
+    zeros made the LU of this system delay most of its pivots: 20 times the
+    work on 150k unknowns.)"""
+    b = fx.Basis(fx.MeshTri.init_sqsymmetric().refined(5), fx.ElementVector(fx.ElementTriP2()) * fx.ElementTriP1(),
+                 intorder=4)
+    f = fx.BilinearForm(lambda u, p, v, q, w: ddot(grad(u), grad(v)) - div(v) * p - div(u) * q - 1e-8 * p * q)
+    D = b.get_dofs().all(["u^1^1", "u^2^1"])
+    out = []
+    for cache in (False, True):
+        M = fx.condense(f.assemble(b, cache=cache), np.ones(b.N), D=D)[0].evaluate()
+        M.solve(np.ones(M.shape[0]), "lu")
+        out.append((M.nnz, M.symbolic_info(), M.lu_delayed()))
+    assert out[0] == out[1]
+    # few delayed pivots relative to the unknowns
+    assert out[0][2] < 0.2 * M.shape[0]

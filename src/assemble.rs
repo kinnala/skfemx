@@ -1532,9 +1532,13 @@ pub fn assemble_with(
         FormKind::Bilinear => {
             let t = std::time::Instant::now();
             let part = vbasis.partition.get_or_init(|| Partition::build(vbasis));
-            // With `cache` the full pattern (and the entry positions) is kept on
-            // the trial basis; otherwise it is rebuilt and entries that only
-            // received exact zeros are dropped, as for triplet assembly.
+            // The pattern is structural: the full element blocks, explicit zeros
+            // included, so it never depends on the values (entries that vanish
+            // by symmetry, a coefficient that is zero somewhere). Dropping the
+            // zeros made the stored pattern follow rounding, and a sparser
+            // pattern made the LU of saddle-point systems delay most of its
+            // pivots. With `cache` the pattern and the entry positions are kept
+            // on the trial basis; otherwise the pattern is rebuilt.
             let key = vbasis as *const Basis as usize;
             let plan = if cache {
                 let cached = ubasis.patterns.lock().unwrap().get(&key).cloned();
@@ -1551,8 +1555,7 @@ pub fn assemble_with(
             }
             let nnz = plan.colidx.len();
             let mut vals = crate::direct::tree::zeros_huge(nnz);
-            let mut hit = if cache { vec![] } else { vec![0u8; nnz] };
-            let (vp, hp) = (SyncPtr(vals.as_mut_ptr()), SyncPtr(hit.as_mut_ptr()));
+            let vp = SyncPtr(vals.as_mut_ptr());
             let plan_ref = &*plan;
             let len = nu * nv;
             part.run(par, |items| {
@@ -1571,13 +1574,6 @@ pub fn assemble_with(
                         for (&p, &x) in pos.iter().zip(k) {
                             *vp.get().add(p) += x;
                         }
-                        if !cache {
-                            for (&p, &x) in pos.iter().zip(k) {
-                                if x != 0.0 {
-                                    *hp.get().add(p) = 1;
-                                }
-                            }
-                        }
                     }
                 });
             });
@@ -1588,25 +1584,7 @@ pub fn assemble_with(
             }
             } else {
                 let plan = Arc::try_unwrap(plan).unwrap();
-                let mut rowptr = plan.rowptr;
-                let mut colidx = plan.colidx;
-                let mut w = 0;
-                let mut s = 0;
-                for i in 0..plan.nrows {
-                    let e = rowptr[i + 1];
-                    for p in s..e {
-                        if hit[p] != 0 {
-                            colidx[w] = colidx[p];
-                            vals[w] = vals[p];
-                            w += 1;
-                        }
-                    }
-                    s = e;
-                    rowptr[i + 1] = w;
-                }
-                colidx.truncate(w);
-                vals.truncate(w);
-                Csr { nrows: plan.nrows, ncols: plan.ncols, rowptr, colidx, vals, reuse: false }
+                Csr { nrows: plan.nrows, ncols: plan.ncols, rowptr: plan.rowptr, colidx: plan.colidx, vals, reuse: false }
             };
             Assembled::Matrix(csc)
         }
