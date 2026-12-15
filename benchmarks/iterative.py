@@ -61,7 +61,7 @@ def worker(case, reps, mode):
     out = {"n": M.shape[0], "nnz": M.nnz}
     if mode == "cg-memory":
         r0 = rss()
-        M.cg(b, None, RTOL)
+        M.krylov("cg", b, None, RTOL, pc="diag")
         out.update(rss_before=r0, rss_after=rss())
     elif mode == "cholesky-memory":
         r0 = rss()
@@ -71,7 +71,7 @@ def worker(case, reps, mode):
         best = float("inf")
         for _ in range(reps):
             t = time.perf_counter()
-            x, its, res, ok = M.cg(b, None, RTOL)
+            x, its, res, ok = M.krylov("cg", b, None, RTOL, pc="diag")
             best = min(best, time.perf_counter() - t)
         out.update(cg=best, iterations=its, converged=ok)
         r = M.bench_cholesky(list(b), None, max(1, reps))

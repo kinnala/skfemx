@@ -3,9 +3,11 @@
 pub mod adaptive;
 pub mod assemble;
 pub mod direct;
+pub mod eigen;
 pub mod element;
 pub mod form;
 pub mod geometry;
+pub mod ilu;
 pub mod io;
 pub mod iterative;
 pub mod mesh;
@@ -838,29 +840,110 @@ impl PySparse {
         let x = py.detach(move || a.solve(&b, &m)).map_err(err)?;
         Ok(x.into_pyarray(py))
     }
-    /// Conjugate gradients (Jacobi-preconditioned unless `jacobi=False`),
-    /// threaded over row blocks: (x, iterations, relative residual, converged).
-    /// `maxiter` defaults to 10 n.
-    #[pyo3(signature = (b, x0=None, rtol=1e-8, atol=0.0, maxiter=None, jacobi=true))]
-    fn cg<'py>(
+    /// krylov(method, b, x0=None, rtol=1e-8, atol=0, maxiter=None,
+    /// restart=20, pc=None) -> (x, iterations, relative residual, converged):
+    /// "cg", "gmres" (maxiter: restart cycles) or "bicgstab", threaded over
+    /// row blocks. `pc`: None, "diag" (Jacobi of this matrix), a
+    /// SparseMatrix (Jacobi of its diagonal) or an Ilu. `maxiter` defaults
+    /// to 10 n.
+    #[pyo3(signature = (method, b, x0=None, rtol=1e-8, atol=0.0, maxiter=None, restart=20, pc=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn krylov<'py>(
         &self,
         py: Python<'py>,
+        method: &str,
         b: PyReadonlyArray1<f64>,
         x0: Option<PyReadonlyArray1<f64>>,
         rtol: f64,
         atol: f64,
         maxiter: Option<usize>,
-        jacobi: bool,
+        restart: usize,
+        pc: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<(Bound<'py, PyArray1<f64>>, usize, f64, bool)> {
+        use iterative::Precond;
+        let a = Arc::clone(&self.inner);
+        let pc = match pc {
+            None => Precond::None,
+            Some(p) if p.extract::<String>().is_ok_and(|s| s == "diag") => {
+                if method == "cg" { Precond::jacobi_spd(&a) } else { Precond::jacobi(&a) }.map_err(err)?
+            }
+            Some(p) => {
+                if let Ok(m) = p.cast::<PySparse>() {
+                    Precond::jacobi(&m.get().inner).map_err(err)?
+                } else if let Ok(f) = p.cast::<PyIlu>() {
+                    Precond::Ilu(Arc::clone(&f.get().inner))
+                } else {
+                    return Err(err("unknown preconditioner: use None, 'diag', a matrix or an Ilu".into()));
+                }
+            }
+        };
         let b = b.as_slice()?.to_vec();
         let x0 = match x0 {
             Some(v) => Some(v.as_slice()?.to_vec()),
             None => None,
         };
-        let a = Arc::clone(&self.inner);
         let maxiter = maxiter.unwrap_or(10 * a.nrows.max(1));
-        let info = py.detach(move || iterative::pcg(&a, &b, x0.as_deref(), rtol, atol, maxiter, jacobi)).map_err(err)?;
+        let m = method.to_string();
+        let info = py
+            .detach(move || match m.as_str() {
+                "cg" => iterative::pcg(&a, &b, x0.as_deref(), rtol, atol, maxiter, &pc),
+                "gmres" => iterative::gmres(&a, &b, x0.as_deref(), rtol, atol, maxiter, restart, &pc),
+                "bicgstab" => iterative::bicgstab(&a, &b, x0.as_deref(), rtol, atol, maxiter, &pc),
+                _ => Err(format!("unknown Krylov method '{m}' (use 'cg', 'gmres' or 'bicgstab')")),
+            })
+            .map_err(err)?;
         Ok((info.x.into_pyarray(py), info.iterations, info.residual, info.converged))
+    }
+    /// ilu(drop_tol=None, fill_factor=None): ILU(0) without arguments, ILUT
+    /// with them (see `src/ilu.rs`).
+    #[pyo3(signature = (drop_tol=None, fill_factor=None))]
+    fn ilu(&self, py: Python<'_>, drop_tol: Option<f64>, fill_factor: Option<f64>) -> PyResult<PyIlu> {
+        let a = Arc::clone(&self.inner);
+        let f = py
+            .detach(move || match (drop_tol, fill_factor) {
+                (None, None) => ilu::Ilu::ilu0(&a),
+                (d, f) => ilu::Ilu::ilut(&a, d.unwrap_or(1e-4), f.unwrap_or(20.0)),
+            })
+            .map_err(err)?;
+        Ok(PyIlu { inner: Arc::new(f) })
+    }
+    /// eigsh(M, k, sigma=None, which="LM", ncv=None, tol=None, maxiter=None)
+    /// -> (eigenvalues (k,), eigenvectors (n, k), converged): this matrix A,
+    /// A x = lambda M x, the k eigenvalues nearest sigma (shift-invert), or
+    /// without sigma those of largest magnitude ("LM") or value ("LA").
+    #[pyo3(signature = (m, k, sigma=None, which="LM", ncv=None, tol=None, maxiter=None))]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn eigsh<'py>(
+        &self,
+        py: Python<'py>,
+        m: &PySparse,
+        k: usize,
+        sigma: Option<f64>,
+        which: &str,
+        ncv: Option<usize>,
+        tol: Option<f64>,
+        maxiter: Option<usize>,
+    ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray2<f64>>, bool)> {
+        let w = match (which, sigma.is_some()) {
+            ("LM", _) => eigen::Which::LargestMagnitude,
+            ("LA", false) => eigen::Which::LargestAlgebraic,
+            _ => {
+                return Err(err(format!(
+                    "which='{which}' is not supported{}: use 'LM' (nearest sigma with a shift), or 'LA' without sigma",
+                    if sigma.is_some() { " with sigma" } else { "" }
+                )))
+            }
+        };
+        let (a, mm) = (Arc::clone(&self.inner), Arc::clone(&m.inner));
+        let e = py.detach(move || eigen::eigsh(&a, &mm, k, sigma, w, ncv, tol, maxiter)).map_err(err)?;
+        let n = self.inner.nrows;
+        let mut x = vec![0.0; n * k];
+        for (j, v) in e.vectors.iter().enumerate() {
+            for i in 0..n {
+                x[i * k + j] = v[i];
+            }
+        }
+        Ok((e.values.into_pyarray(py), to2d(py, n, k, x), e.converged))
     }
     /// (ordering, nnz(L), predicted flops, supernodes) of skfemx's symbolic analysis
     fn symbolic_info(&self) -> (String, usize, f64, usize) {
@@ -967,6 +1050,44 @@ fn evaluate_pointwise<'py>(py: Python<'py>, form: &PyForm, basis: &PyBasis, fiel
     match run(py, form, basis, basis, fields, qdata, false)? {
         Assembled::Points(v) => Ok(numpy::ndarray::Array3::from_shape_vec((form.inner.outputs.len(), ni, nq), v).unwrap().into_pyarray(py)),
         _ => Err(err("not a pointwise form".into())),
+    }
+}
+
+/// An incomplete LU factorization (a preconditioner), see `src/ilu.rs`.
+#[pyclass(name = "Ilu", module = "skfemx._core", frozen)]
+struct PyIlu {
+    inner: Arc<ilu::Ilu>,
+}
+
+#[pymethods]
+impl PyIlu {
+    /// z = (L U)^-1 r
+    fn apply<'py>(&self, py: Python<'py>, r: PyReadonlyArray1<f64>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let r = r.as_slice()?;
+        if r.len() != self.inner.n {
+            return Err(err("apply: vector of the wrong length".into()));
+        }
+        let mut z = vec![0.0; r.len()];
+        self.inner.apply(r, &mut z);
+        Ok(z.into_pyarray(py))
+    }
+    #[getter]
+    fn n(&self) -> usize {
+        self.inner.n
+    }
+    #[getter]
+    fn nnz(&self) -> usize {
+        self.inner.nnz()
+    }
+    /// pivots replaced by the diagonal shift
+    #[getter]
+    fn shifted(&self) -> usize {
+        self.inner.shifted
+    }
+    /// rows with a weak diagonal moved after the others
+    #[getter]
+    fn moved(&self) -> usize {
+        self.inner.moved()
     }
 }
 
@@ -1180,6 +1301,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(assemble_functional, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_pointwise, m)?)?;
     m.add_class::<PyCholesky>()?;
+    m.add_class::<PyIlu>()?;
     m.add_function(wrap_pyfunction!(func_names, m)?)?;
     m.add_function(wrap_pyfunction!(read_mesh, m)?)?;
     m.add_function(wrap_pyfunction!(weld, m)?)?;
