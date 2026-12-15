@@ -125,6 +125,27 @@ class AbstractBasis:
     def doflocs(self):
         return self._core.doflocs()
 
+    @property
+    def nodal_dofs(self):
+        """The DOFs of the vertices, ``(DOFs per vertex, nvertices)``
+        (scikit-fem's ``nodal_dofs``)."""
+        return self._core.entity_dof_array(0)
+
+    @property
+    def edge_dofs(self):
+        """The DOFs of the edges (3D), ``(DOFs per edge, nedges)``."""
+        return self._core.entity_dof_array(1)
+
+    @property
+    def facet_dofs(self):
+        """The DOFs of the facets, ``(DOFs per facet, nfacets)``."""
+        return self._core.entity_dof_array(2)
+
+    @property
+    def interior_dofs(self):
+        """The interior DOFs of the elements, ``(DOFs per element, nelements)``."""
+        return self._core.entity_dof_array(3)
+
     def zeros(self):
         return np.zeros(self.N)
 
@@ -342,7 +363,8 @@ class AbstractBasis:
         elems = self.elem.elems if isinstance(self.elem, ElementComposite) else [self.elem]
         out = []
         for e in elems:
-            vec = isinstance(e, ElementVector)
+            # ElementVector and the vector-valued (Piola) elements
+            vec = isinstance(e, ElementVector) or e.provides != ()
             out.append((vec, e.vdim if vec else 1, e.spec))
         return out
 

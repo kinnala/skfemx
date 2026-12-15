@@ -562,7 +562,8 @@ def sample(obj, x=None, nrefs=None, elements=None, **kwargs):
         else:
             core = b._core
             _, v, g = core.sample(np.ascontiguousarray(arr, dtype=np.float64), X, tl, grads=func is not None)
-            vec = b.elem.spec.startswith("vector(")
+            # ElementVector and the vector-valued (H(div), H(curl)) elements
+            vec = b.elem.spec.startswith("vector(") or getattr(b.elem, "provides", ()) != ()
             gdim = mesh.gdim()
             if vec:
                 vdim = b.elem.vdim

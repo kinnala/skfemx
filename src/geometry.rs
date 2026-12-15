@@ -684,6 +684,107 @@ pub fn push_forward<'a>(
     }
 }
 
+/// Number of derivative slots of the Piola tables: 0 value, 1..=3
+/// gradient, 4 divergence, 5..=7 curl (the `d` of `Term::Arg`).
+pub const PIOLA_SLOTS: usize = 8;
+
+/// The physical values and derivatives of a Piola-mapped vector element
+/// (`ContravariantPiola`, `CovariantPiola`; see [`push_forward`] for the
+/// formulas) from the reference values `ref_vals(r)[(q * ns + s) * vd + b]`
+/// and Jacobians `ref_jac(r)[(q * ns + s) * vd + b][e] = d phi_b / d xi_e`:
+/// `out[(((r * nq + q) * ns + s) * vd + k) * PIOLA_SLOTS + slot]`, the
+/// value of component k (slot 0), its gradient (slots 1..=gdim, with
+/// `grads`: only valid on affine cells, where `J` is constant), and in
+/// component 0 the divergence (slot 4, H(div)) or the curl (slots 5..,
+/// H(curl): one in 2D, three in 3D). Needs `Needs::full`.
+#[allow(clippy::too_many_arguments)]
+pub fn piola_forward<'a>(
+    kind: MapKind,
+    geom: &Geom,
+    nitems: usize,
+    nq: usize,
+    ns: usize,
+    vd: usize,
+    ref_vals: impl Fn(usize) -> &'a [f64],
+    ref_jac: impl Fn(usize) -> &'a [[f64; 3]],
+    grads: bool,
+    out: &mut Vec<f64>,
+) {
+    const S: usize = PIOLA_SLOTS;
+    out.clear();
+    out.resize(nitems * nq * ns * vd * S, 0.0);
+    for r in 0..nitems {
+        let (rv, rj) = (ref_vals(r), ref_jac(r));
+        for q in 0..nq {
+            let p = r * nq + q;
+            let (j, inv, det) = (&geom.jac[p], &geom.invj[p], geom.detj[p]);
+            for s in 0..ns {
+                let base = (q * ns + s) * vd;
+                let o = &mut out[((p * ns + s) * vd) * S..((p * ns + s) * vd + vd) * S];
+                let v = &rv[base..base + vd];
+                let jh = &rj[base..base + vd];
+                match kind {
+                    MapKind::ContravariantPiola => {
+                        for a in 0..vd {
+                            let mut x = 0.0;
+                            for b in 0..vd {
+                                x += j[a][b] * v[b];
+                            }
+                            o[a * S] = x / det;
+                        }
+                        let dv: f64 = jh.iter().enumerate().map(|(b, row)| row[b]).sum();
+                        o[4] = dv / det;
+                        if grads {
+                            for a in 0..vd {
+                                for d in 0..vd {
+                                    let mut x = 0.0;
+                                    for b in 0..vd {
+                                        for e in 0..vd {
+                                            x += j[a][b] * jh[b][e] * inv[e][d];
+                                        }
+                                    }
+                                    o[a * S + 1 + d] = x / det;
+                                }
+                            }
+                        }
+                    }
+                    MapKind::CovariantPiola => {
+                        for a in 0..vd {
+                            let mut x = 0.0;
+                            for b in 0..vd {
+                                x += inv[b][a] * v[b];
+                            }
+                            o[a * S] = x;
+                        }
+                        if vd == 2 {
+                            o[5] = (jh[1][0] - jh[0][1]) / det;
+                        } else {
+                            let c = [jh[2][1] - jh[1][2], jh[0][2] - jh[2][0], jh[1][0] - jh[0][1]];
+                            for a in 0..3 {
+                                o[5 + a] = (j[a][0] * c[0] + j[a][1] * c[1] + j[a][2] * c[2]) / det;
+                            }
+                        }
+                        if grads {
+                            for a in 0..vd {
+                                for d in 0..vd {
+                                    let mut x = 0.0;
+                                    for b in 0..vd {
+                                        for e in 0..vd {
+                                            x += inv[b][a] * jh[b][e] * inv[e][d];
+                                        }
+                                    }
+                                    o[a * S + 1 + d] = x;
+                                }
+                            }
+                        }
+                    }
+                    _ => unreachable!("piola_forward: not a Piola map"),
+                }
+            }
+        }
+    }
+}
+
 #[inline(always)]
 fn identity_grads<'a, const G: usize, const T: usize>(
     geom: &Geom,

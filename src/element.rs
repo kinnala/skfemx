@@ -15,6 +15,7 @@
 //! per element to element matrices, vectors and interpolation coefficients.
 
 use crate::elemdef::ElemDef;
+use crate::vecdef::VecDef;
 use crate::mesh::Mesh;
 use crate::refcell::CellType;
 use std::sync::Arc;
@@ -73,6 +74,11 @@ pub struct ScalarElement {
     /// ElementDG: all DOFs are interior DOFs and the entity
     /// transformations are not applied
     pub dg: bool,
+    /// the vector-valued (Piola-mapped) definition of H(div)/H(curl)
+    /// elements
+    pub vdef: Option<Arc<VecDef>>,
+    /// the number of components of the values (1 for scalar elements)
+    pub value_dim: usize,
 }
 
 impl ScalarElement {
@@ -109,11 +115,13 @@ impl ScalarElement {
             "HexQ1" | "Hex1" => (CellType::Hex, 1),
             "HexQ2" | "Hex2" => (CellType::Hex, 2),
             _ => {
-                let def = match ElemDef::from_spec(name) {
-                    Some(d) => d?,
-                    None => return Err(format!("unknown element '{name}'")),
-                };
-                return Ok(ScalarElement::from_def(def));
+                if let Some(d) = ElemDef::from_spec(name) {
+                    return Ok(ScalarElement::from_def(d?));
+                }
+                if let Some(d) = VecDef::from_spec(name) {
+                    return Ok(ScalarElement::from_vdef(d?));
+                }
+                return Err(format!("unknown element '{name}'"));
             }
         };
         ScalarElement::new(cell, degree)
@@ -132,7 +140,33 @@ impl ScalarElement {
             map: MapKind::Identity,
             def: Some(Arc::new(def)),
             dg: false,
+            vdef: None,
+            value_dim: 1,
         }
+    }
+
+    pub fn from_vdef(def: VecDef) -> Self {
+        ScalarElement {
+            cell: def.cell,
+            degree: def.pdeg,
+            maxdeg: def.maxdeg,
+            counts: def.counts,
+            dofs: def.dofs.clone(),
+            nodes: def.nodes.clone(),
+            names: def.names.clone(),
+            bary: vec![],
+            map: def.map,
+            def: None,
+            dg: false,
+            value_dim: def.vdim,
+            vdef: Some(Arc::new(def)),
+        }
+    }
+
+    /// Values and reference Jacobians of a vector-valued element at many
+    /// points: `vals[(q * nbfun + i) * value_dim + c]`.
+    pub fn tabulate_vec(&self, points: &[[f64; 3]], vals: &mut [f64], jac: &mut [[f64; 3]]) {
+        self.vdef.as_ref().expect("a vector-valued element").tabulate(points, vals, jac)
     }
 
     pub fn new(cell: CellType, degree: usize) -> Result<Self, String> {
@@ -165,7 +199,7 @@ impl ScalarElement {
         }
         let n = dofs.len();
         let maxdeg = if cell.is_simplex() { degree } else { degree * cell.dim() };
-        Ok(ScalarElement { cell, degree, maxdeg, counts, dofs, nodes, names: vec!["u".into(); n], bary, map: MapKind::Identity, def: None, dg: false })
+        Ok(ScalarElement { cell, degree, maxdeg, counts, dofs, nodes, names: vec!["u".into(); n], bary, map: MapKind::Identity, def: None, dg: false, vdef: None, value_dim: 1 })
     }
 
     pub fn nbfun(&self) -> usize {
@@ -174,8 +208,12 @@ impl ScalarElement {
 
     /// The entity transformations of the element (none for DG).
     pub fn transforms(&self) -> &[crate::elemdef::EntityTransform] {
-        match &self.def {
-            Some(d) if !self.dg => &d.transforms,
+        if self.dg {
+            return &[];
+        }
+        match (&self.def, &self.vdef) {
+            (Some(d), _) => &d.transforms,
+            (_, Some(v)) => &v.transforms,
             _ => &[],
         }
     }
@@ -365,16 +403,28 @@ fn lagrange_1d(degree: usize, c: f64, x: f64) -> (f64, f64) {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Component {
     pub scalar: ScalarElement,
-    /// `true` for ElementVector
+    /// `true` for ElementVector and the vector-valued (Piola) elements
     pub vector: bool,
     /// number of vector components (1 for scalar components)
     pub vdim: usize,
     pub sparsity: Sparsity,
+    /// a vector-valued element mapped by a Piola transformation: one set
+    /// of DOFs whose basis functions are nonzero in every component
+    pub piola: bool,
 }
 
 impl Component {
     pub fn map(&self) -> MapKind {
         self.scalar.map
+    }
+
+    /// The copies of the scalar DOFs: `vdim` for ElementVector, 1 otherwise.
+    pub fn copies(&self) -> usize {
+        if self.piola {
+            1
+        } else {
+            self.vdim
+        }
     }
 }
 
@@ -459,8 +509,16 @@ impl Element {
             };
             let scalar = ScalarElement::from_spec(&name)?;
             let cell = scalar.cell;
+            if scalar.vdef.is_some() {
+                if vector || scalar.dg {
+                    return Err(format!("'{name}' is vector-valued: ElementVector and ElementDG take scalar elements"));
+                }
+                let vdim = scalar.value_dim;
+                comps.push(Component { scalar, vector: true, vdim, sparsity: Sparsity::Dense, piola: true });
+                continue;
+            }
             let vdim = if vector { vdim.unwrap_or(cell.dim()) } else { 1 };
-            comps.push(Component { scalar, vector, vdim, sparsity });
+            comps.push(Component { scalar, vector, vdim, sparsity, piola: false });
         }
         let cell = comps[0].scalar.cell;
         if comps.iter().any(|c| c.scalar.cell != cell) {
@@ -470,7 +528,7 @@ impl Element {
         // counts per entity
         let mut counts = [0usize; 4];
         for kind in 0..4 {
-            counts[kind] = comps.iter().map(|c| c.scalar.counts[kind] * c.vdim).sum();
+            counts[kind] = comps.iter().map(|c| c.scalar.counts[kind] * c.copies()).sum();
         }
         // local dofs
         let mut local = vec![];
@@ -482,9 +540,9 @@ impl Element {
                         if sk != kind || se != ent {
                             continue;
                         }
-                        for k in 0..c.vdim {
+                        for k in 0..c.copies() {
                             let mut name = c.scalar.names[s].clone();
-                            if c.vector {
+                            if c.vector && !c.piola {
                                 name = format!("{name}^{}", k + 1);
                             }
                             if composite {
@@ -503,7 +561,7 @@ impl Element {
         for (ci, c) in comps.iter().enumerate() {
             for t in c.scalar.transforms() {
                 let mats = Arc::new(t.mats.clone());
-                for k in 0..c.vdim {
+                for k in 0..c.copies() {
                     let ix = t
                         .ix
                         .iter()

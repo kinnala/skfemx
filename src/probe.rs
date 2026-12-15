@@ -247,8 +247,11 @@ pub type Triplets = (usize, Vec<usize>, Vec<usize>, Vec<f64>);
 pub fn probes(basis: &Basis, pts: &[[f64; 3]]) -> Result<Triplets, String> {
     let mesh = &basis.mesh;
     let elem = &basis.elem;
-    if let Some(c) = elem.comps.iter().find(|c| c.map() != MapKind::Identity) {
+    if let Some(c) = elem.comps.iter().find(|c| !matches!(c.map(), MapKind::Identity | MapKind::ContravariantPiola | MapKind::CovariantPiola)) {
         return Err(format!("the {:?} map is not implemented yet", c.map()));
+    }
+    if elem.comps.iter().any(|c| c.piola) && mesh.gdim != mesh.tdim() {
+        return Err("H(div)/H(curl) elements on curves and surfaces embedded in a higher dimension are not supported".into());
     }
     let loc = locate(mesh, pts)?;
     let np = pts.len();
@@ -262,19 +265,62 @@ pub fn probes(basis: &Basis, pts: &[[f64; 3]]) -> Result<Triplets, String> {
     let (mut rows, mut cols, mut vals) = (vec![], vec![], vec![]);
     let mut tabs: Vec<Vec<f64>> = elem.comps.iter().map(|c| vec![0.0; c.scalar.nbfun()]).collect();
     let mut g = vec![];
+    // columns of the values of each local basis function: one for scalar
+    // components, the vector components of Piola components
+    let w = elem.comps.iter().map(|c| if c.piola { c.vdim } else { 1 }).max().unwrap_or(1);
+    let any_piola = elem.comps.iter().any(|c| c.piola);
+    let mut pv: Vec<Vec<f64>> = vec![vec![]; elem.comps.len()];
+    let mut geom = crate::geometry::Geom::default();
     for (p, (e, xi)) in loc.iter().enumerate() {
         for (c, t) in elem.comps.iter().zip(tabs.iter_mut()) {
+            if c.piola {
+                continue;
+            }
             g.resize(c.scalar.nbfun(), [0.0; 3]);
             c.scalar.eval(xi, t, &mut g);
         }
+        if any_piola {
+            use crate::geometry::{compute, GeoTab, Needs, QTable};
+            let tab = QTable::cell(vec![*xi], vec![1.0]);
+            let gt = GeoTab::new(mesh, &[*xi], false);
+            compute(mesh, 1, |_| (*e, crate::mesh::NONE), &[tab], &[gt], Needs { full: true, ..Default::default() }, &mut geom);
+            for (ci, c) in elem.comps.iter().enumerate() {
+                if !c.piola {
+                    continue;
+                }
+                let (ns, vd) = (c.scalar.nbfun(), c.vdim);
+                let (mut rv, mut rj) = (vec![0.0; ns * vd], vec![[0.0; 3]; ns * vd]);
+                c.scalar.tabulate_vec(std::slice::from_ref(xi), &mut rv, &mut rj);
+                crate::geometry::piola_forward(c.map(), &geom, 1, 1, ns, vd, |_| &rv, |_| &rj, false, &mut pv[ci]);
+            }
+        }
         let ed = &basis.dofs.element_dofs[e * nb..(e + 1) * nb];
         // the values of the (transformed) basis functions of the element
-        let mut v: Vec<f64> = elem.local.iter().map(|ld| tabs[ld.comp][ld.s]).collect();
-        elem.transform_rows(mesh, *e, &mut v, 1);
+        let mut v = vec![0.0; nb * w];
         for (j, ld) in elem.local.iter().enumerate() {
-            rows.push((offset[ld.comp] + ld.k) * np + p);
-            cols.push(ed[j]);
-            vals.push(v[j]);
+            let c = &elem.comps[ld.comp];
+            if c.piola {
+                for k in 0..c.vdim {
+                    v[j * w + k] = pv[ld.comp][(ld.s * c.vdim + k) * crate::geometry::PIOLA_SLOTS];
+                }
+            } else {
+                v[j * w] = tabs[ld.comp][ld.s];
+            }
+        }
+        elem.transform_rows(mesh, *e, &mut v, w);
+        for (j, ld) in elem.local.iter().enumerate() {
+            let c = &elem.comps[ld.comp];
+            if c.piola {
+                for k in 0..c.vdim {
+                    rows.push((offset[ld.comp] + k) * np + p);
+                    cols.push(ed[j]);
+                    vals.push(v[j * w + k]);
+                }
+            } else {
+                rows.push((offset[ld.comp] + ld.k) * np + p);
+                cols.push(ed[j]);
+                vals.push(v[j * w]);
+            }
         }
     }
     Ok((ncomp * np, rows, cols, vals))

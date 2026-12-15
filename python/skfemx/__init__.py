@@ -16,6 +16,9 @@ from .element import (
     ElementDG, ElementLineP1DG, ElementTriP1DG, ElementQuad1DG, ElementHex1DG,
     ElementTriP1B, ElementTriMini, ElementTetMini, ElementLineMini, ElementTriCR, ElementTetCR,
     ElementTriP2B, ElementTriCCR, ElementTetCCR, ElementLineBubble, ElementTriBubble, ElementTetBubble,
+    ElementTriRT, ElementTriBDM, ElementTetRT, ElementTetBDM, ElementQuadRT, ElementHexRT, ElementTriN, ElementTetN, ElementTriNedelec2,
+    ElementTetNedelec2, ElementQuadN, ElementHexN, ElementTriRT1, ElementTetRT1, ElementQuadRT1, ElementHexRT1, ElementTriN1, ElementTetN1,
+    ElementTetN2, ElementQuadN1, ElementHexN1, ElementHexN2, ElementTriRT0, ElementTetRT0, ElementQuadRT0, ElementTetN0, ElementTriRT2, ElementTriBDM1, ElementTriN2, ElementTriN3,
 )
 from .fields import Field, QuadratureField
 from .forms import BilinearForm, Functional, LinearForm, NonlinearForm
@@ -47,6 +50,7 @@ __all__ = [
     "ElementHex1DG", "ElementTriP1B", "ElementTriMini", "ElementTetMini", "ElementLineMini",
     "ElementTriCR", "ElementTetCR", "ElementTriP2B", "ElementTriCCR", "ElementTetCCR",
     "ElementLineBubble", "ElementTriBubble", "ElementTetBubble",
+    "ElementTriRT", "ElementTriBDM", "ElementTetRT", "ElementTetBDM", "ElementQuadRT", "ElementHexRT", "ElementTriN", "ElementTetN", "ElementTriNedelec2", "ElementTetNedelec2", "ElementQuadN", "ElementHexN", "ElementTriRT1", "ElementTetRT1", "ElementQuadRT1", "ElementHexRT1", "ElementTriN1", "ElementTetN1", "ElementTetN2", "ElementQuadN1", "ElementHexN1", "ElementHexN2", "ElementTriRT0", "ElementTetRT0", "ElementQuadRT0", "ElementTetN0", "ElementTriRT2", "ElementTriBDM1", "ElementTriN2", "ElementTriN3",
     "Basis", "CellBasis", "FacetBasis", "InteriorFacetBasis", "EdgeBasis", "DofsView", "Field", "QuadratureField",
     "BilinearForm", "LinearForm", "Functional", "NonlinearForm",
     "bmat", "concatenate", "condense", "enforce", "evaluate", "solve", "helpers",

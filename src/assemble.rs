@@ -277,24 +277,67 @@ fn norm(a: &[f64; 3]) -> f64 {
 
 /// Reference basis tables of an element on a quadrature table.
 struct RefTab {
-    /// per component: vals[q * ns + s], grads[q * ns + s]
+    /// per component: vals[q * ns + s], grads[q * ns + s] (empty for
+    /// Piola components)
     vals: Vec<Vec<f64>>,
     grads: Vec<Vec<[f64; 3]>>,
+    /// Piola components: vvals[(q * ns + s) * vd + b], vjac likewise
+    /// (empty for the others)
+    vvals: Vec<Vec<f64>>,
+    vjac: Vec<Vec<[f64; 3]>>,
 }
 
 fn ref_tables(elem: &Element, tab: &QTable) -> RefTab {
-    let mut vals = vec![];
-    let mut grads = vec![];
+    let mut rt = RefTab { vals: vec![], grads: vec![], vvals: vec![], vjac: vec![] };
     for c in &elem.comps {
         let ns = c.scalar.nbfun();
         let nq = tab.points.len();
+        if c.piola {
+            let vd = c.vdim;
+            let mut v = vec![0.0; nq * ns * vd];
+            let mut g = vec![[0.0; 3]; nq * ns * vd];
+            c.scalar.tabulate_vec(&tab.points, &mut v, &mut g);
+            rt.vals.push(vec![]);
+            rt.grads.push(vec![]);
+            rt.vvals.push(v);
+            rt.vjac.push(g);
+            continue;
+        }
         let mut v = vec![0.0; nq * ns];
         let mut g = vec![[0.0; 3]; nq * ns];
         c.scalar.tabulate(&tab.points, &mut v, &mut g);
-        vals.push(v);
-        grads.push(g);
+        rt.vals.push(v);
+        rt.grads.push(g);
+        rt.vvals.push(vec![]);
+        rt.vjac.push(vec![]);
     }
-    RefTab { vals, grads }
+    rt
+}
+
+/// The Piola tables of the Piola components ([`crate::geometry::piola_forward`]),
+/// empty for the others.
+fn phys_piola(elem: &Element, rt: &[RefTab], basis: &Basis, items: &[usize], geom: &Geom, grads: bool, out: &mut Vec<Vec<f64>>) {
+    let nq = basis.nq();
+    out.resize(elem.comps.len(), vec![]);
+    for (ci, c) in elem.comps.iter().enumerate() {
+        if !c.piola {
+            out[ci].clear();
+            continue;
+        }
+        let ns = c.scalar.nbfun();
+        crate::geometry::piola_forward(
+            c.map(),
+            geom,
+            items.len(),
+            nq,
+            ns,
+            c.vdim,
+            |r| &rt[basis.table(items[r])].vvals[ci],
+            |r| &rt[basis.table(items[r])].vjac[ci],
+            grads,
+            &mut out[ci],
+        );
+    }
 }
 
 /// Physical derivatives of every component: `grads[c][(r * nq + q) * ns + s]`.
@@ -303,6 +346,10 @@ fn phys_grads(elem: &Element, rt: &[RefTab], basis: &Basis, items: &[usize], geo
     let (gdim, tdim) = (basis.mesh.gdim, basis.mesh.tdim());
     out.resize(elem.comps.len(), vec![]);
     for (ci, c) in elem.comps.iter().enumerate() {
+        if c.piola {
+            out[ci].clear();
+            continue;
+        }
         let ns = c.scalar.nbfun();
         push_forward(c.map(), geom, gdim, tdim, items.len(), nq, ns, |r| &rt[basis.table(items[r])].grads[ci], &mut out[ci])?;
     }
@@ -323,6 +370,10 @@ struct Scratch {
     ug: Vec<Vec<[f64; 3]>>,
     vg: Vec<Vec<[f64; 3]>>,
     fg: Vec<Vec<Vec<[f64; 3]>>>,
+    /// Piola tables of the trial, test and field bases
+    up: Vec<Vec<f64>>,
+    vp: Vec<Vec<f64>>,
+    fp: Vec<Vec<Vec<f64>>>,
     regs: Vec<f64>,
     tv: Vec<Vec<f64>>,
     tu: Vec<Vec<f64>>,
@@ -651,6 +702,35 @@ pub fn assemble_with(
     if form.uses(|t| matches!(t, Term::T(_))) && kind != ItemKind::Edge && !(kind == ItemKind::Cell && tdim == 1 && gdim > 1) {
         return Err("w.t is only available on an EdgeBasis and on cell bases of curves in 2D and 3D".into());
     }
+    // the derivative slots a component provides (see `Term::Arg`)
+    let slot_ok = |c: &crate::element::Component, d: usize| -> Result<(), String> {
+        if !c.piola {
+            if d > gdim {
+                return Err("the element does not provide div/curl tables; use the gradient".into());
+            }
+            return Ok(());
+        }
+        let ok = match (c.map(), d) {
+            (_, 0) => true,
+            (_, 1..=3) => {
+                if !mesh.affine() {
+                    return Err("the gradient of H(div)/H(curl) functions is only available on affine cells (straight-sided \
+                                simplices); use div() or curl()"
+                        .into());
+                }
+                d <= gdim
+            }
+            (MapKind::ContravariantPiola, 4) => true,
+            (MapKind::CovariantPiola, 5) => true,
+            (MapKind::CovariantPiola, 6 | 7) => gdim == 3,
+            _ => false,
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("the {:?} element provides no {} (H(div) elements have div, H(curl) elements curl)", c.map(), if d == 4 { "div" } else { "curl" }))
+        }
+    };
     for (role, b) in [(0u8, ubasis), (1u8, vbasis)] {
         for o in &form.outputs {
             let t = if role == 0 { o.trial } else { o.test };
@@ -659,21 +739,27 @@ pub fn assemble_with(
                 if c as usize >= comps.len() || k as usize >= comps[c as usize].vdim {
                     return Err("form arguments do not match the element".into());
                 }
-                if d as usize > gdim {
-                    return Err("the element does not provide div/curl tables; use the gradient".into());
-                }
+                slot_ok(&comps[c as usize], d as usize)?;
             }
         }
         for c in &b.elem.comps {
-            if c.map() != MapKind::Identity {
+            if !matches!(c.map(), MapKind::Identity | MapKind::ContravariantPiola | MapKind::CovariantPiola) {
                 return Err(format!("the {:?} map is not implemented yet", c.map()));
+            }
+            if c.piola && gdim != tdim {
+                return Err("H(div)/H(curl) elements on curves and surfaces embedded in a higher dimension are not supported".into());
             }
         }
     }
     for t in form.terms.iter().map(|x| x.1) {
-        if let Term::Field { d, .. } = t {
-            if d as usize > gdim {
-                return Err("fields provide values and gradients only".into());
+        if let Term::Field { f, c, d, .. } = t {
+            let comps = &fields[f as usize].basis.elem.comps;
+            if c as usize >= comps.len() {
+                return Err("form fields do not match the element".into());
+            }
+            slot_ok(&comps[c as usize], d as usize).map_err(|e| if comps[c as usize].piola { e } else { "fields provide values and gradients only".into() })?;
+            if comps[c as usize].piola && gdim != tdim {
+                return Err("H(div)/H(curl) elements on curves and surfaces embedded in a higher dimension are not supported".into());
             }
         }
     }
@@ -700,7 +786,9 @@ pub fn assemble_with(
         .zip(&fbases)
         .map(|(f, eb)| eb.tables.iter().map(|t| ref_tables(&f.basis.elem, t)).collect())
         .collect();
-    let needs = needs_of(form, &[vbasis, ubasis]);
+    let mut nbases = vec![vbasis, ubasis];
+    nbases.extend(fields.iter().map(|f| f.basis));
+    let needs = needs_of(form, &nbases);
     let prep = Prepared { basis: vbasis, gtabs: geom_tables(vbasis, needs.hess), needs };
     // the other item sets (of the trial basis and of fields): their geometry
     // is computed separately; `other_of[b]` indexes `others`
@@ -712,8 +800,13 @@ pub fn assemble_with(
     let groups = build_groups(form, &ubasis.elem, &vbasis.elem, &ulay, &vlay)?;
     // handwritten kernel of a predefined form (skfemx.models), if it applies
     let kprep = crate::model_kernels::prepare(form, ubasis, vbasis);
-    // derivative slots of the tables: value and the gdim partial derivatives
-    let nd_all = gdim + 1;
+    // derivative slots of the tables: value and the gdim partial derivatives,
+    // or with Piola components the slots of `PIOLA_SLOTS` (div and curl too)
+    let any_piola = nbases.iter().any(|b| b.elem.comps.iter().any(|c| c.piola));
+    let nd_all = if any_piola { crate::geometry::PIOLA_SLOTS } else { gdim + 1 };
+    let ng = nd_all.min(gdim + 1);
+    // gradients of Piola components (affine cells only, checked above)
+    let piola_grads = any_piola && mesh.affine();
 
     let nitems = vbasis.items.len();
 
@@ -730,7 +823,7 @@ pub fn assemble_with(
             }
             return 0.0;
         }
-        let Scratch { geom, ogeom, ug, vg, fg, regs, tv, tu, k, h, kg, cv } = sc;
+        let Scratch { geom, ogeom, ug, vg, fg, up, vp, fp, regs, tv, tu, k, h, kg, cv } = sc;
         geometry(prep.basis, items, &prep.gtabs, prep.needs, geom);
         let geom = &*geom;
         ogeom.resize_with(others.len(), Geom::default);
@@ -753,6 +846,19 @@ pub fn assemble_with(
             phys_grads(&f.basis.elem, rt, fbases[i], items, geom_of(fother[i]), g).unwrap();
         }
         let fg = &*fg;
+        if any_piola {
+            phys_piola(&ubasis.elem, &urt, ubasis, items, geom_of(uother), piola_grads, up);
+            if !std::ptr::eq(ubasis, vbasis) {
+                phys_piola(&vbasis.elem, vrt, vbasis, items, geom, piola_grads, vp);
+            }
+            fp.resize(fields.len(), vec![]);
+            for (i, ((f, rt), p)) in fields.iter().zip(&frt).zip(fp.iter_mut()).enumerate() {
+                phys_piola(&f.basis.elem, rt, fbases[i], items, geom_of(fother[i]), piola_grads, p);
+            }
+        }
+        let up = &*up;
+        let vp = if std::ptr::eq(ubasis, vbasis) { up } else { &*vp };
+        let fp = &*fp;
         let len = items.len() * nq;
         form.eval(len, regs, |t, out| match *t {
             Term::X(i) => {
@@ -799,6 +905,22 @@ pub fn assemble_with(
                         lc.extend(edofs.iter().map(|&g| fx[g]));
                         elem.transform_coefs(&fb.mesh, cell, &mut lc);
                     }
+                    if elem.comps[c as usize].piola {
+                        // every basis function of the component has all components
+                        let vd = elem.comps[c as usize].vdim;
+                        let pt = &fp[f as usize][c as usize];
+                        const S: usize = crate::geometry::PIOLA_SLOTS;
+                        for (j, ld) in elem.local.iter().enumerate() {
+                            if ld.comp != c as usize {
+                                continue;
+                            }
+                            let coef = if transformed { lc[j] } else { fx[edofs[j]] };
+                            for q in 0..nq {
+                                out[r * nq + q] += coef * pt[(((r * nq + q) * ns + ld.s) * vd + k as usize) * S + d as usize];
+                            }
+                        }
+                        continue;
+                    }
                     for (j, ld) in elem.local.iter().enumerate() {
                         if ld.comp != c as usize || ld.k != k as usize {
                             continue;
@@ -841,8 +963,33 @@ pub fn assemble_with(
                 }
             }
         }
-        let tab_test = |elem: &Element, lay: &Layout, rt: &[RefTab], gr: &Vec<Vec<[f64; 3]>>, it: usize, r: usize, t: usize, out: &mut Vec<f64>| {
+        const S: usize = crate::geometry::PIOLA_SLOTS;
+        // the rows of a table of a Piola component: tab[(row, d, q)] of
+        // vector component k
+        let piola_rows = |elem: &Element, lay: &Layout, pt: &Vec<Vec<f64>>, r: usize, t: usize, mut put: &mut dyn FnMut(usize, usize, usize, f64)| {
+            let (c, Some(k), ref rows) = lay.tabs[t] else { unreachable!() };
+            let ns = elem.comps[c].scalar.nbfun();
+            let vd = elem.comps[c].vdim;
+            let p = &pt[c];
+            for (row, &j) in rows.iter().enumerate() {
+                let s = elem.local[j].s;
+                for q in 0..nq {
+                    let b = (((r * nq + q) * ns + s) * vd + k) * S;
+                    for d in 0..S {
+                        put(row, d, q, p[b + d]);
+                    }
+                }
+            }
+            let _ = &mut put;
+        };
+        let tab_test = |elem: &Element, lay: &Layout, rt: &[RefTab], gr: &Vec<Vec<[f64; 3]>>, pt: &Vec<Vec<f64>>, it: usize, r: usize, t: usize, out: &mut Vec<f64>| {
             let (c, ns, nrows, _) = entry(elem, lay, it, t);
+            if elem.comps[c].piola {
+                out.clear();
+                out.resize(nrows * nd_all * nq, 0.0);
+                piola_rows(elem, lay, pt, r, t, &mut |row, d, q, x| out[(row * nd_all + d) * nq + q] = x);
+                return;
+            }
             let rv = &rt[vbasis.table(it)].vals[c][..nq * ns];
             let g = &gr[c][r * nq * ns..(r + 1) * nq * ns];
             let dense = lay.tabs[t].1.is_some();
@@ -859,21 +1006,27 @@ pub fn assemble_with(
                 for q in 0..nq {
                     o[q] = rv[q * ns + s];
                 }
-                for d in 1..nd_all {
+                for d in 1..ng {
                     for q in 0..nq {
                         o[d * nq + q] = g[q * ns + s][d - 1];
                     }
                 }
             }
         };
-        let tab_trial = |elem: &Element, lay: &Layout, rt: &[RefTab], gr: &Vec<Vec<[f64; 3]>>, it: usize, r: usize, t: usize, out: &mut Vec<f64>| {
+        let tab_trial = |elem: &Element, lay: &Layout, rt: &[RefTab], gr: &Vec<Vec<[f64; 3]>>, pt: &Vec<Vec<f64>>, it: usize, r: usize, t: usize, out: &mut Vec<f64>| {
             let (c, ns, nrows, _) = entry(elem, lay, it, t);
+            if elem.comps[c].piola {
+                out.clear();
+                out.resize(nd_all * nq * nrows, 0.0);
+                piola_rows(elem, lay, pt, r, t, &mut |row, d, q, x| out[(d * nq + q) * nrows + row] = x);
+                return;
+            }
             let rv = &rt[ubasis.table(it)].vals[c][..nq * ns];
             let g = &gr[c][r * nq * ns..(r + 1) * nq * ns];
             out.resize(nd_all * nq * nrows, 0.0);
             if lay.tabs[t].1.is_none() {
                 out[..nq * ns].copy_from_slice(&rv[..nq * ns]);
-                for d in 1..nd_all {
+                for d in 1..ng {
                     let o = &mut out[d * nq * ns..(d + 1) * nq * ns];
                     for (oi, gi) in o.iter_mut().zip(g) {
                         *oi = gi[d - 1];
@@ -889,7 +1042,7 @@ pub fn assemble_with(
                 }
                 for q in 0..nq {
                     out[q * nrows + row] = rv[q * ns + s];
-                    for d in 1..nd_all {
+                    for d in 1..ng {
                         out[(d * nq + q) * nrows + row] = g[q * ns + s][d - 1];
                     }
                 }
@@ -906,12 +1059,12 @@ pub fn assemble_with(
                 for (r, &it) in items.iter().enumerate() {
                     for t in 0..tv.len() {
                         if groups.vused[t] {
-                            tab_test(&vbasis.elem, &vlay, vrt, vg, it, r, t, &mut tv[t]);
+                            tab_test(&vbasis.elem, &vlay, vrt, vg, vp, it, r, t, &mut tv[t]);
                         }
                     }
                     for t in 0..tu.len() {
                         if groups.uused[t] {
-                            tab_trial(&ubasis.elem, &ulay, &urt, &ug, it, r, t, &mut tu[t]);
+                            tab_trial(&ubasis.elem, &ulay, &urt, ug, up, it, r, t, &mut tu[t]);
                         }
                     }
                     let w = w_of(r);
@@ -969,7 +1122,7 @@ pub fn assemble_with(
                 for (r, &it) in items.iter().enumerate() {
                     for t in 0..tv.len() {
                         if groups.vused[t] {
-                            tab_test(&vbasis.elem, &vlay, vrt, vg, it, r, t, &mut tv[t]);
+                            tab_test(&vbasis.elem, &vlay, vrt, vg, vp, it, r, t, &mut tv[t]);
                         }
                     }
                     let w = w_of(r);

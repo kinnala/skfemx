@@ -20,7 +20,7 @@ import hashlib, json, sys
 import numpy as np
 import skfemx as fx
 from skfemx import _core
-from skfemx.helpers import ddot, div, dot, grad, sym_grad, trace
+from skfemx.helpers import curl, ddot, div, dot, grad, sym_grad, trace
 
 def h(*arrays):
     m = hashlib.sha256()
@@ -127,6 +127,14 @@ out["TetP(4) field functional"] = h(np.asarray([float(fx.Functional(lambda w: w.
 out["TetP(4) solution"] = h(np.asarray(fx.solve(*fx.condense(Ah, load.assemble(bh), D=bh.get_dofs()))))
 bq3 = fx.Basis(fx.MeshQuad().refined(5), fx.ElementQuadP(5))
 out["QuadP(5) matrix"] = mat(laplace.assemble(bq3).evaluate())
+# H(div) / H(curl): Piola maps, face moments of higher order, mixed Poisson
+bm = fx.Basis(fx.MeshTet.init_tensor(xt, xt, xt), fx.ElementTetRT(2) * fx.ElementDG(fx.ElementTetP(1)))
+mp = fx.BilinearForm(lambda s, u, t, v, w: dot(s, t) + u * div(t) + div(s) * v)
+Am = mp.assemble(bm).evaluate()
+out["TetRT(2) x DG mixed matrix"] = mat(Am)
+out["TetRT(2) x DG mixed solution"] = h(np.asarray(fx.solve(Am, fx.LinearForm(lambda t, v, w: np.sin(w.x[0]) * v).assemble(bm))))
+bn = fx.Basis(fx.MeshHex().refined(3), fx.ElementHexN(2))
+out["HexN(2) curl-curl matrix"] = mat(fx.BilinearForm(lambda u, v, w: dot(curl(u), curl(v)) + dot(u, v)).assemble(bn).evaluate())
 print("RESULT " + json.dumps(out))
 '''
 
