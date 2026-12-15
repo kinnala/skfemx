@@ -4,7 +4,9 @@
 computed by skfemx before line, quadratic and manifold meshes were added
 (``python tests/bitwise_cases.py --write`` regenerates it); the
 constant-coefficient forms on simplices (elasticity, Stokes) were recorded
-again when they moved to the reference-tensor path of affine cells. The forms use
+again when they moved to the reference-tensor path of affine cells, and the
+cases with explicit zeros when the assembled pattern became structural
+(the full element blocks, also without ``cache=True``). The forms use
 polynomial coefficients only, so the hashes do not depend on the platform's
 libm, and ``test_bitwise.py`` checks them on every build, CPython and Pyodide.
 """

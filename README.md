@@ -560,7 +560,8 @@ also be forced explicitly with `.evaluate()`, `np.asarray(...)`, `float(...)`
   (`|K_ij| <= 8 eps sum |C| |R|`, couplings that vanish by symmetry on
   structured meshes) are set to exact zeros, which the per-point path left
   as noise of ~1e-17 (17k such entries in a P2-P1 Stokes matrix on
-  `MeshTri().refined(4)`; their LU fill was 15% larger). The results agree
+  `MeshTri().refined(4)`); they stay in the pattern, which is structural
+  (below). The results agree
   with the per-point path to rounding, not bitwise (`tests/test_bitwise.py`
   recorded them again); everything else (variable coefficients, facets,
   quads and hexes, curved meshes) keeps the per-point path. Against
@@ -809,10 +810,17 @@ coefficients second derivatives. It reproduces scikit-fem master's dual-number
 `NonlinearForm` (ex45, ex54 and the hyperelastic energy of ex51: same iteration
 counts, solutions equal to 1e-9) and is 1.2 to 2.6 times faster.
 
-`assemble(..., cache=True)` (on `NonlinearForm` and `BilinearForm`) keeps the
-full element blocks, explicit zeros included, so the sparsity pattern does not
-depend on the values. The CSR pattern and the position of every element entry
-are cached per basis pair, and solves
+The assembled sparsity pattern is structural: the full element blocks,
+explicit zeros included, with or without `cache=True`, as in scikit-fem. It
+never depends on the values, so entries that vanish by symmetry or by
+rounding, a coefficient that is zero somewhere, the scale of the form or the
+position of the mesh do not change it (`tests/test_csr.py`). (skfemx used to
+drop the positions that received only exact zeros: the stored pattern then
+followed rounding noise, and a sparser pattern made the LU of Taylor-Hood
+Stokes on 150k unknowns delay 136k pivots and take 75 s instead of 3.3 s.)
+`assemble(..., cache=True)` (on `NonlinearForm` and `BilinearForm`) also
+keeps the CSR pattern and the position of every element entry per basis
+pair, and solves
 of such matrices, including after `+`, scaling, `.T` and `condense` with the
 same dofs, reuse the symbolic LU (or Cholesky) analysis.
 `skfemx._core.solver_stats()` reports (symbolic built, symbolic reused, numeric
