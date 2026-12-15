@@ -268,10 +268,13 @@ pub fn probes(basis: &Basis, pts: &[[f64; 3]]) -> Result<Triplets, String> {
             c.scalar.eval(xi, t, &mut g);
         }
         let ed = &basis.dofs.element_dofs[e * nb..(e + 1) * nb];
+        // the values of the (transformed) basis functions of the element
+        let mut v: Vec<f64> = elem.local.iter().map(|ld| tabs[ld.comp][ld.s]).collect();
+        elem.transform_rows(mesh, *e, &mut v, 1);
         for (j, ld) in elem.local.iter().enumerate() {
             rows.push((offset[ld.comp] + ld.k) * np + p);
             cols.push(ed[j]);
-            vals.push(tabs[ld.comp][ld.s]);
+            vals.push(v[j]);
         }
     }
     Ok((ncomp * np, rows, cols, vals))

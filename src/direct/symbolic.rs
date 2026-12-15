@@ -765,7 +765,9 @@ impl Symbolic {
                 fstart.push(j);
             }
         }
-        fstart.push(n);
+        if n > 0 {
+            fstart.push(n);
+        }
         let nf = fstart.len() - 1;
         let mut fsuper = vec![0usize; n];
         for s in 0..nf {

@@ -42,9 +42,9 @@ same numbers (see `tests/test_vs_skfem.py`).
 | Tags | `with_defaults`, `with_boundaries`, `with_subdomains` (predicates, index arrays, boolean masks, oriented facets), `with_paths` (named sets of edges of 3D meshes; predicates, index arrays, oriented with `edges_satisfying(..., tangent=...)`); `m.boundaries`, `m.subdomains`, `m.paths`, `boundary_tags()`, `subdomain_tags()`; tags survive `refined()` (index sets through the child-to-parent maps of the refinement, keeping orientations) |
 | Mesh files | `Mesh.load` / `Mesh.save`, `skfemx.io`: Gmsh `.msh` 2.2 and 4.1, legacy `.vtk`, `.vtu` (read and write, in Rust); see [Mesh files](#mesh-files-gmsh-vtk) |
 | Plotting | `skfemx.visuals.web`: `plot`, `plot3`, `draw`, `m.draw()`, `basis.plot(x)`; see [Plotting](#plotting) |
-| Elements | `ElementLineP0/P1/P2`, `ElementTriP0/P1/P2`, `ElementQuad0/1/2`, `ElementTetP0/P1/P2`, `ElementHex0/1/2` |
+| Elements | `ElementLineP0/P1/P2`, `ElementTriP0/P1/P2`, `ElementQuad0/1/2`, `ElementTetP0/P1/P2`, `ElementHex0/1/2`; high order: `ElementTriP3`, `ElementTriP4`, `ElementTriP(p)`, `ElementTetP(p)`, `ElementLinePp(p)`, `ElementQuadP(p)`, `ElementHexP(p)` (skfemx only); `ElementDG(e)`, `ElementLineP1DG`, `ElementTriP1DG`, `ElementQuad1DG`, `ElementHex1DG`; `ElementTriMini` (`ElementTriP1B`), `ElementTetMini`, `ElementLineMini`, `ElementTriCR`, `ElementTetCR`, `ElementTriCCR` (`ElementTriP2B`), `ElementTetCCR`, `ElementLineBubble`, `ElementTriBubble`, `ElementTetBubble`; see [Elements](#elements) |
 | Vector/mixed | `ElementVector(e)`, `ElementVector(e, dim)` (e.g. 3 components on curves and surfaces in 3D), `ElementComposite(e1, e2, ...)` and `e1 * e2` |
-| Bases | `Basis`/`CellBasis` (`basis.boundary(facets)`, `probes(x)`, `interpolator(y)`), `FacetBasis` (boundary or any facet set; `w.n`; end points of 1D meshes and curves; `find`), `InteriorFacetBasis` (all interior facets by default; `side=0`/`side=1` take the traces of `f2t[0]`/`f2t[1]` at the same points, with the normal of `f2t[0]`, as in scikit-fem), `EdgeBasis` (edges of 3D meshes, e.g. along a path: `w.t`, `w.h` = edge length), `intorder=`; `b0 @ b1` (same DOFs, forms `(u1, u2, v1, v2, w)`, e.g. both sides of the interior facets) and `b0 * b1` (stacked DOFs) |
+| Bases | `Basis`/`CellBasis` (`basis.boundary(facets)`, `probes(x)`, `interpolator(y)`), `FacetBasis` (boundary or any facet set; `w.n`; end points of 1D meshes and curves; `find`), `InteriorFacetBasis` (all interior facets by default; `side=0`/`side=1` take the traces of `f2t[0]`/`f2t[1]` at the same points, with the normal of `f2t[0]`, as in scikit-fem; `f2t` is ordered as scikit-fem's: side 0 is the element where the facet comes first in the local-facet-major order of `t2f`), `EdgeBasis` (edges of 3D meshes, e.g. along a path: `w.t`, `w.h` = edge length), `intorder=`; `b0 @ b1` (same DOFs, forms `(u1, u2, v1, v2, w)`, e.g. both sides of the interior facets) and `b0 * b1` (stacked DOFs) |
 | Nonlinear | `NonlinearForm`, imported from `skfemx` and used with the ordinary helpers (scikit-fem master has it in `skfem.autodiff`): residual `form(u, v, w)` or energy `form(u, w)` with `hessian=True`; `assemble(basis, x=..., cache=True)` returns the lazy pair `(J, -F)` |
 | Forms | `BilinearForm`, `LinearForm`, `Functional`; composite signatures `a(u, p, v, q, w)`; `form.assemble(basis)`, two-basis assembly `form.assemble(ubasis, vbasis)` (scikit-fem's `asm` is not provided: assemble repeated combinations of bases one by one and add the results) |
 | `w` | `w.x`, `w.n`, `w.h`, `w.t` (curves and edge bases), constants, dof vectors / `basis.interpolate(x)` as fields (`w['u']`, `w.u`, `grad(w['u'])`), arrays of shape `(..., nelems, nqp)` and `QuadratureField`s, expression fields `basis.interpolate(f, **w)`; see [Working with quadrature-point data](#working-with-quadrature-point-data) |
@@ -346,6 +346,68 @@ repeated
 projections cost one right-hand-side assembly and two triangular solves.
 scikit-fem's deprecated `skfem.projection` is not provided.
 
+### Elements
+
+The Lagrange elements up to degree 2 are evaluated in closed form (their
+matrices are unchanged). Every other element is a generic definition
+(`src/elemdef.rs`): its basis functions are coefficients in an orthonormal
+polynomial set of the cell (`src/polyset.rs`: Legendre products on lines,
+quads and hexes, Dubiner polynomials on triangles and tetrahedra, values,
+gradients and Hessians by three-term recurrences on second-order jets),
+obtained
+
+* from the dual matrix of the DOFs: the nodal `ElementTriP3`/`P4` (scikit-fem's
+  nodes and node order), `ElementTriCR`, `ElementTetCR`, `ElementTetCCR`;
+* or by projecting scikit-fem's explicit basis functions with exact
+  quadrature: the hierarchical `ElementTriP(p)`, `ElementTetP(p)`,
+  `ElementLinePp(p)`, `ElementQuadP(p)` (scaled integrated Legendre and
+  Jacobi polynomials; only the vertex DOFs are nodal, `doflocs` is NaN for
+  the others, as in scikit-fem), the Mini, CCR and bubble elements.
+
+The bases agree with scikit-fem's to rounding: mass and stiffness matrices to
+~1e-14 on meshes with randomly numbered vertices (every orientation of the
+edges and faces), the same `doflocs`, DOF names (`'NA'` for the Mini bubble)
+and default integration orders (`2 * maxdeg`; `ElementQuadP(p)` has
+scikit-fem's `maxdeg = p ** 2`).
+
+**Orientation.** The DOFs of an edge or face that depend on the order of its
+vertices (point values along an edge, moments against Legendre polynomials,
+the face functions of `ElementTetP`) are oriented as in scikit-fem's
+`element_transforms`: per element, the functions of such an entity are
+combined by a matrix `T` of the entity's orientation (a permutation for the
+nodal P3/P4 edges, signs for the hierarchical edges, general matrices for
+the faces of `ElementTetP` and `ElementHexP`), computed once from the DOF
+functionals. skfemx applies `T` to element matrices, element vectors and the
+coefficients of interpolated fields, so the tabulated reference tables stay
+shared by all elements; elements without such DOFs (all of P0-P2/Q0-Q2,
+Mini, CR) pay nothing.
+
+`ElementHexP(p)` (scikit-fem has no hexahedral analogue of `ElementQuadP`):
+trilinear vertex functions, on each edge the `ElementLinePp` functions of
+the parameter from its first vertex times a bilinear blending, on each face
+(vertices in a cycle a, b, c, d) products `L_i(u) L_j(v)` of the parameters
+from a towards b and d, in the interior `L_i(x) L_j(y) L_k(z)`; `maxdeg =
+3p`. Its mass matrix is a signed permutation of the Kronecker cube of
+`ElementLinePp`'s.
+
+`ElementDG(e)` makes every DOF an interior DOF with the names and the basis
+of `e` (no orientation of the entity DOFs), as in scikit-fem.
+
+Checked (`tests/test_generic_elements.py`): agreement with scikit-fem
+(matrices, load vectors, probes, interpolation in forms, boundary DOFs,
+`doflocs`, DG on interior facets, vector and Taylor-Hood composite elements
+with orientation), continuity of the traces across every interior facet in
+random orientations (including `ElementHexP`), reproduction of P_p/Q_p,
+L2 rates p + 1 of a smooth Poisson problem up to p = 8 on lines, triangles
+and quads, p = 6 on tetrahedra and p = 5 on hexahedra in the test suite
+(p = 8 on all cells in `benchmarks/convergence.py`), and the condition
+numbers of the reference mass matrices equal to scikit-fem's.
+
+Cost: tabulating a definition is one matrix product per quadrature table,
+and element matrices are dense products of the tables, so high orders on
+hexahedra are expensive (`ElementHexP(8)`: 729 functions, about 0.5 s per
+element for a Laplacian at `intorder=18`; there is no sum factorization).
+
 ### Differences from scikit-fem
 
 * `Field` is lazy and is not an `ndarray` (scikit-fem's `DiscreteField` is):
@@ -440,24 +502,30 @@ also be forced explicitly with `.evaluate()`, `np.asarray(...)`, `float(...)`
   same code serves assembly and the viewer's sampling. Reference basis data
   become physical through `push_forward` with the element's `MapKind`
   (identity for all current elements; the Piola maps and element transforms
-  are declared for the H(div), H(curl) and C¹ elements to come), and the
+  are declared for the H(div), H(curl) and C¹ elements to come), the entity
+  orientation matrices of the generic elements act on element matrices,
+  vectors and field coefficients, and the
   full Jacobian, its signed determinant, facet orientation signs and the
   second derivatives of the map are computed on request.
 * **Linear algebra (`src/sparse.rs`).** A small CSR type handles sums,
   transposes, submatrices (condensation) and block matrices; `solve` hands the
   matrix to skfemx's sparse LU or Cholesky (`src/direct/`).
-* **Quadrature.** Gauss–Legendre tensor rules on quads and hexes, and collapsed
-  (Duffy) Gauss rules of any order on simplices. Default orders follow
-  scikit-fem (`2 * maxdeg`, with total degree on tensor-product elements).
+* **Quadrature.** Gauss–Legendre tensor rules on quads and hexes; on
+  simplices tabulated rules up to degree 5 (triangles) and 4 (tets), then
+  Stroud's conical products of Gauss–Jacobi rules ((p/2 + 1)^2 and
+  (p/2 + 1)^3 points for degree p, exact to degree 30 and beyond). Default
+  orders follow scikit-fem (`2 * maxdeg`, with total degree on
+  tensor-product elements).
 
 ## Verification
 
-`pytest tests` (433 tests natively with SciPy, scikit-fem master and meshio;
-346 in Pyodide with SciPy and scikit-fem; 260 in Pyodide with NumPy only):
+`pytest tests` (734 tests natively with SciPy, scikit-fem master and meshio;
+641 in Pyodide with SciPy and scikit-fem; 443 in Pyodide with NumPy only):
 
 * agreement with scikit-fem to ~1e-12 on identical meshes for all 8 elements,
   with and without facet terms;
-* optimal L2 convergence rates (P1/Q1: 2, P2/Q2: 3) for all 8 elements;
+* optimal L2 convergence rates (P1/Q1: 2, P2/Q2: 3) for all 8 elements, and
+  p + 1 for the high-order elements (see [Elements](#elements));
 * divergence theorem on facets, linear-displacement patch tests for
   `ElementVector`, Taylor–Hood Stokes via `ElementComposite` equal to the `bmat`
   formulation, Newton for a nonlinear problem with fields (quadratic
@@ -724,7 +792,8 @@ included in the wheels.
 
 ## Known limitations
 
-* No second derivatives (`dd`, `hessian`), no H(div)/H(curl) elements, no
+* No second derivatives in forms (`dd`, `hessian`; the generic elements
+  provide reference Hessians), no H(div)/H(curl) elements, no
   C¹ elements (so no Kirchhoff plates or shells), no complex forms, no
   adaptive refinement of quadrilaterals and hexahedra (scikit-fem has none
   either). Geometry is P1/Q1 or P2/Q2 (no cubic meshes).
@@ -733,8 +802,12 @@ included in the wheels.
   refinement followed by adaptive ones gives the same mesh numbered
   differently. Unlike scikit-fem, adaptive refinement of line meshes keeps
   the subdomains.
-* No `ElementLineHermite`, `ElementLinePp` or `ElementLineMini`, and no
-  `MeshLine` of quadratic order (scikit-fem has none either).
+* No `ElementLineHermite`, and no `MeshLine` of quadratic order (scikit-fem
+  has none either). No Rannacher–Turek element. The DG meshes
+  (`MeshTri1DG`, ...) are not provided.
+* scikit-fem's high-order Lagrange elements are hierarchical (only the
+  vertex DOFs are nodal), so there is no `nodes="gll"` option: the
+  orthonormal sets keep the definitions well conditioned at high degree.
 * `b0 @ b1` assembles each pair of bases separately and adds the results
   (four passes over the facets for two sides). `b0 * b1` needs bases on the
   same mesh (no mortar coupling of two meshes).
@@ -745,8 +818,8 @@ included in the wheels.
   and Newton's method on the geometry map; meshes of curves and surfaces
   embedded in a higher dimension are not supported.
 * Simplices use tabulated rules up to degree 5 (triangles) and 4 (tets),
-  then collapsed Gauss rules, which need more points than optimal tabulated
-  rules of the same degree.
+  then Stroud's conical Gauss–Jacobi products, which need more points than
+  optimal symmetric rules of the same degree.
 * Tetrahedral `refined()` splits the inner octahedron along its shortest
   diagonal, so the meshes differ from scikit-fem's (and keep a better minimum
   quality). Pass scikit-fem's `p, t` to get identical meshes.
@@ -777,7 +850,8 @@ included in the wheels.
 * H(div), H(curl) and C¹ element families (Raviart–Thomas, BDM, Nédélec,
   HHJ, Hermite, Morley, Argyris) on the prepared pipeline: `MapKind` and
   `push_forward` (`src/geometry.rs`), dense component tables, div/curl
-  table requests, orientation codes, the DOF permutation hook and the
+  table requests, the generic definitions with their entity orientation
+  matrices (`src/elemdef.rs`, moment DOFs and value shapes to add) and the
   opt-in second derivatives of the geometry map.
 * `skfemx.io` for XDMF (light data plus HDF5 through h5py where available)
   and mixed-cell meshes.

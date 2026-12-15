@@ -1,6 +1,6 @@
 //! Meshes, topology (edges/facets) and global dof numbering.
 
-use crate::element::{DofPerm, Element, ScalarElement};
+use crate::element::{Element, ScalarElement};
 use crate::refcell::CellType;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -63,6 +63,9 @@ pub struct Topology {
     pub nvf: usize,
     pub facets: Vec<usize>,
     pub t2f: Vec<usize>,
+    /// the elements of each facet (`NONE` on the boundary); as scikit-fem's
+    /// `f2t`, side 0 is the element where the facet comes first in the
+    /// local-facet-major order of `t2f` (the smaller (local facet, element))
     pub f2t: Vec<[usize; 2]>,
     pub f2t_local: Vec<[usize; 2]>,
     /// edges (3D only)
@@ -394,6 +397,12 @@ impl Mesh {
                 f2t_local[id][side] = lf;
             }
         }
+        for id in 0..f2t.len() {
+            if f2t[id][1] != NONE && (f2t_local[id][1], f2t[id][1]) < (f2t_local[id][0], f2t[id][0]) {
+                f2t[id].swap(0, 1);
+                f2t_local[id].swap(0, 1);
+            }
+        }
         let mut edges = vec![];
         let nec = cell.nedges();
         let mut t2e = vec![0; ne * nec];
@@ -655,8 +664,15 @@ impl Mesh {
             // each facet f writes only its own entries
             crate::numbering::for_chunks(nf, par, move |lo, hi| {
                 for f in lo..hi {
-                    let (s0, s1) = (num.first[f], num.last[f]);
+                    let (mut s0, mut s1) = (num.first[f], num.last[f]);
                     let k = fkey(s0);
+                    // side 0 is the element where the facet comes first in
+                    // the local-facet-major order (scikit-fem's
+                    // `build_inverse` of `t2f`): the smaller (local facet,
+                    // element)
+                    if s1 != NONE && (s1 % nfc, s1 / nfc) < (s0 % nfc, s0 / nfc) {
+                        std::mem::swap(&mut s0, &mut s1);
+                    }
                     unsafe {
                         for i in 0..nvf {
                             fp.write(f * nvf + i, k[i]);
@@ -1164,64 +1180,39 @@ impl Dofs {
         let nb = elem.nbfun();
         let ne = mesh.nelems();
         let mut element_dofs = vec![0; ne * nb];
-        if elem.perm == DofPerm::Identity {
-            for e in 0..ne {
-                for (j, ld) in elem.local.iter().enumerate() {
-                    let g = mesh.entity(e, ld.kind, ld.ent);
-                    element_dofs[e * nb + j] = offsets[ld.kind] + g * elem.counts[ld.kind] + ld.slot;
-                }
-            }
-            return Dofs { n, nbfun: nb, offsets, element_dofs };
-        }
-        // the permutation hook: the slot of every local DOF on an entity in
-        // each orientation of the entity
-        let perm = Dofs::entity_permutation(mesh.cell, elem);
-        let ori = mesh.orientations();
-        let (nec, nfc) = (mesh.cell.nedges(), mesh.cell.nfacets());
         for e in 0..ne {
             for (j, ld) in elem.local.iter().enumerate() {
                 let g = mesh.entity(e, ld.kind, ld.ent);
-                let code = match ld.kind {
-                    1 => ori.t2e[e * nec + ld.ent],
-                    2 => ori.t2f[e * nfc + ld.ent],
-                    _ => 0,
-                };
-                element_dofs[e * nb + j] = offsets[ld.kind] + g * elem.counts[ld.kind] + perm[j][code as usize];
+                element_dofs[e * nb + j] = offsets[ld.kind] + g * elem.counts[ld.kind] + ld.slot;
             }
         }
         Dofs { n, nbfun: nb, offsets, element_dofs }
     }
 
-    /// `perm[j][code]`: the slot on its entity of local DOF `j` when the
-    /// entity has orientation `code` (see [`Orientations`]), for elements
-    /// whose `perm` is not the identity.
-    pub fn entity_permutation(cell: CellType, elem: &Element) -> Vec<Vec<usize>> {
-        let two_vertex = |kind: usize| kind == 1 || (kind == 2 && cell.dim() == 2);
-        elem.local
-            .iter()
-            .map(|ld| {
-                let mut out = vec![ld.slot; 8];
-                if elem.perm == DofPerm::ReverseOnReversedEdges && two_vertex(ld.kind) {
-                    // the DOFs of the same component on this entity, in order
-                    let same: Vec<&crate::element::LocalDof> = elem
-                        .local
-                        .iter()
-                        .filter(|o| o.kind == ld.kind && o.ent == ld.ent && o.comp == ld.comp && o.k == ld.k)
-                        .collect();
-                    let i = same.iter().position(|o| o.slot == ld.slot).unwrap();
-                    out[1] = same[same.len() - 1 - i].slot;
-                }
-                out
-            })
-            .collect()
-    }
-
-    /// Physical location of each global dof.
+    /// Physical location of each global dof (NaN for DOFs that are not point
+    /// values). Where an entity transformation permutes the basis functions
+    /// (point values along an edge), a DOF is at the node of the function it
+    /// takes (scikit-fem's `dof_sources`).
     pub fn doflocs(&self, mesh: &Mesh, elem: &Element) -> Vec<f64> {
         let dim = mesh.gdim;
         let mut out = vec![0.0; self.n * dim];
+        let nb = elem.nbfun();
+        let mut src: Vec<usize> = (0..nb).collect();
         for e in 0..mesh.nelems() {
-            for (j, ld) in elem.local.iter().enumerate() {
+            if !elem.transforms.is_empty() {
+                src.iter_mut().enumerate().for_each(|(j, s)| *s = j);
+                elem.for_each_transform(mesh, e, |ix, t| {
+                    let n = ix.len();
+                    for j in 0..n {
+                        let nz: Vec<usize> = (0..n).filter(|&m| t[j * n + m].abs() > 1e-10).collect();
+                        if nz.len() == 1 {
+                            src[ix[j]] = ix[nz[0]];
+                        }
+                    }
+                });
+            }
+            for (j, &sj) in src.iter().enumerate() {
+                let ld = &elem.local[sj];
                 let xi = elem.comps[ld.comp].scalar.nodes[ld.s];
                 let x = mesh.map_point(e, &xi);
                 let g = self.element_dofs[e * self.nbfun + j];
@@ -1404,60 +1395,5 @@ mod topology_tests {
         assert_eq!(orientation_code(&[1, 4, 3, 2]), 1);
         assert_eq!(orientation_code(&[4, 1, 2, 3]), 2);
         assert_eq!(orientation_code(&[2, 1, 4, 3]), 3);
-    }
-
-    /// The DOF permutation hook: a synthetic element with two DOFs per edge
-    /// at 1/3 and 2/3 of the local edge direction gets the same physical
-    /// location for every global DOF from both neighbours.
-    #[test]
-    fn dof_permutation_hook() {
-        use crate::element::LocalDof;
-        let mut m = base(CellType::Tri);
-        for _ in 0..3 {
-            m = m.refined();
-        }
-        let tet = base(CellType::Tet).refined();
-        for mesh in [m, tet] {
-            let cell = mesh.cell;
-            let (kind, ents): (usize, Vec<[usize; 2]>) = if cell.dim() == 2 {
-                (2, cell.facets().iter().map(|f| [f[0], f[1]]).collect())
-            } else {
-                (1, cell.edges().to_vec())
-            };
-            let mut local = vec![];
-            for (ent, _) in ents.iter().enumerate() {
-                for slot in 0..2 {
-                    local.push(LocalDof { comp: 0, k: 0, s: local.len(), kind, ent, slot, name: "u".into() });
-                }
-            }
-            let mut counts = [0; 4];
-            counts[kind] = 2;
-            let base_el = Element::parse(if cell.dim() == 2 { "TriP1" } else { "TetP1" }).unwrap();
-            let mut elem = Element { local, counts, ..base_el };
-            let mismatches = |elem: &Element| {
-                let dofs = Dofs::new(&mesh, elem);
-                let mut loc = vec![[f64::NAN; 3]; dofs.n];
-                let mut bad = 0;
-                for e in 0..mesh.nelems() {
-                    let tv = mesh.cell_vertices(e);
-                    for (j, ld) in elem.local.iter().enumerate() {
-                        let [a, b] = ents[ld.ent];
-                        let (xa, xb) = (mesh.vertex(tv[a]), mesh.vertex(tv[b]));
-                        let s = (ld.slot + 1) as f64 / 3.0;
-                        let x = [0, 1, 2].map(|d| xa[d] + s * (xb[d] - xa[d]));
-                        let g = dofs.element_dofs[e * elem.nbfun() + j];
-                        if loc[g][0].is_nan() {
-                            loc[g] = x;
-                        } else if (0..3).any(|d| (loc[g][d] - x[d]).abs() > 1e-12) {
-                            bad += 1;
-                        }
-                    }
-                }
-                bad
-            };
-            assert!(mismatches(&elem) > 0, "{cell:?}: without the hook the neighbours disagree");
-            elem.perm = DofPerm::ReverseOnReversedEdges;
-            assert_eq!(mismatches(&elem), 0, "{cell:?}");
-        }
     }
 }

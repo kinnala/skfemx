@@ -76,11 +76,8 @@ impl Basis {
                 mesh.cell.name()
             ));
         }
-        // skfem convention: maxdeg is the total degree (degree * dim on quads/hexes)
-        let tdeg = |c: &crate::element::Component| {
-            if c.scalar.cell.is_simplex() { c.scalar.degree } else { c.scalar.degree * c.scalar.cell.dim() }
-        };
-        let maxdeg = elem.comps.iter().map(tdeg).max().unwrap();
+        // scikit-fem's maxdeg (degree * dim for Lagrange on quads/hexes)
+        let maxdeg = elem.comps.iter().map(|c| c.scalar.maxdeg).max().unwrap();
         Ok((order.unwrap_or(2 * maxdeg), Arc::new(Dofs::new(mesh, elem))))
     }
 
@@ -293,9 +290,7 @@ fn ref_tables(elem: &Element, tab: &QTable) -> RefTab {
         let nq = tab.points.len();
         let mut v = vec![0.0; nq * ns];
         let mut g = vec![[0.0; 3]; nq * ns];
-        for (q, x) in tab.points.iter().enumerate() {
-            c.scalar.eval(x, &mut v[q * ns..(q + 1) * ns], &mut g[q * ns..(q + 1) * ns]);
-        }
+        c.scalar.tabulate(&tab.points, &mut v, &mut g);
         vals.push(v);
         grads.push(g);
     }
@@ -686,7 +681,13 @@ pub fn assemble_with(
     let nq = vbasis.nq();
     // reference tables per quadrature table
     let urt: Vec<RefTab> = ubasis.tables.iter().map(|t| ref_tables(&ubasis.elem, t)).collect();
-    let vrt: Vec<RefTab> = vbasis.tables.iter().map(|t| ref_tables(&vbasis.elem, t)).collect();
+    let vrt_own: Vec<RefTab>;
+    let vrt: &[RefTab] = if std::ptr::eq(ubasis, vbasis) {
+        &urt
+    } else {
+        vrt_own = vbasis.tables.iter().map(|t| ref_tables(&vbasis.elem, t)).collect();
+        &vrt_own
+    };
     // A field is evaluated on its own basis' items if that basis has the
     // same points as the test basis (e.g. the other side of the facets),
     // otherwise on the items of the test basis (traces of cell fields).
@@ -744,7 +745,7 @@ pub fn assemble_with(
         let vg = if std::ptr::eq(ubasis, vbasis) {
             ug
         } else {
-            phys_grads(&vbasis.elem, &vrt, vbasis, items, geom, vg).unwrap();
+            phys_grads(&vbasis.elem, vrt, vbasis, items, geom, vg).unwrap();
             &*vg
         };
         fg.resize(fields.len(), vec![]);
@@ -786,15 +787,23 @@ pub fn assemble_with(
                 let nb = fb.dofs.nbfun;
                 out.fill(0.0);
                 let eb = fbases[f as usize];
+                let mut lc = vec![];
                 for (r, &it) in items.iter().enumerate() {
                     let cell = eb.items[it].0;
                     let edofs = &fb.dofs.element_dofs[cell * nb..(cell + 1) * nb];
                     let rv = &frt[f as usize][eb.table(it)].vals[c as usize];
+                    // the coefficients of the untransformed basis functions
+                    let transformed = !elem.transforms.is_empty();
+                    if transformed {
+                        lc.clear();
+                        lc.extend(edofs.iter().map(|&g| fx[g]));
+                        elem.transform_coefs(&fb.mesh, cell, &mut lc);
+                    }
                     for (j, ld) in elem.local.iter().enumerate() {
                         if ld.comp != c as usize || ld.k != k as usize {
                             continue;
                         }
-                        let coef = fx[edofs[j]];
+                        let coef = if transformed { lc[j] } else { fx[edofs[j]] };
                         for q in 0..nq {
                             let phi = if d == 0 {
                                 rv[q * ns + ld.s]
@@ -897,7 +906,7 @@ pub fn assemble_with(
                 for (r, &it) in items.iter().enumerate() {
                     for t in 0..tv.len() {
                         if groups.vused[t] {
-                            tab_test(&vbasis.elem, &vlay, &vrt, vg, it, r, t, &mut tv[t]);
+                            tab_test(&vbasis.elem, &vlay, vrt, vg, it, r, t, &mut tv[t]);
                         }
                     }
                     for t in 0..tu.len() {
@@ -945,6 +954,9 @@ pub fn assemble_with(
                             }
                         }
                     }
+                    // the entity transformations of the test and trial bases
+                    vbasis.elem.transform_rows(&vbasis.mesh, vbasis.items[it].0, k, nu);
+                    ubasis.elem.transform_cols(&ubasis.mesh, ubasis.items[it].0, k, nv);
                     sink(it, &k);
                 }
                 0.0
@@ -957,7 +969,7 @@ pub fn assemble_with(
                 for (r, &it) in items.iter().enumerate() {
                     for t in 0..tv.len() {
                         if groups.vused[t] {
-                            tab_test(&vbasis.elem, &vlay, &vrt, vg, it, r, t, &mut tv[t]);
+                            tab_test(&vbasis.elem, &vlay, vrt, vg, it, r, t, &mut tv[t]);
                         }
                     }
                     let w = w_of(r);
@@ -982,6 +994,7 @@ pub fn assemble_with(
                             b[i] += acc;
                         }
                     }
+                    vbasis.elem.transform_rows(&vbasis.mesh, vbasis.items[it].0, b, 1);
                     sink(it, &b);
                 }
                 0.0

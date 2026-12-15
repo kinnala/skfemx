@@ -91,8 +91,14 @@ pub fn sample(basis: &Basis, x: Option<&[f64]>, xi: &[[f64; 3]], elems: &[usize]
     let mut values = vec![0.0; ncomp * npts];
     let mut gout = if grads { vec![0.0; ncomp * gdim * npts] } else { vec![] };
     let nb = elem.nbfun();
+    let mut lc = vec![0.0; nb];
     for (ie, &e) in elems.iter().enumerate() {
         let ed = &basis.dofs.element_dofs[e * nb..(e + 1) * nb];
+        // the coefficients of the untransformed basis functions
+        for (c, &g) in lc.iter_mut().zip(ed) {
+            *c = x[g];
+        }
+        elem.transform_coefs(mesh, e, &mut lc);
         for q in 0..nloc {
             let pt = ie * nloc + q;
             for (jl, ld) in elem.local.iter().enumerate() {
@@ -100,7 +106,7 @@ pub fn sample(basis: &Basis, x: Option<&[f64]>, xi: &[[f64; 3]], elems: &[usize]
                 let snb = c.scalar.nbfun();
                 let tv_ = &tabs[ld.comp].0;
                 let comp = offset[ld.comp] + ld.k;
-                let coef = x[ed[jl]];
+                let coef = lc[jl];
                 values[comp * npts + pt] += coef * tv_[q * snb + ld.s];
                 if grads {
                     let g = pg[ld.comp][pt * snb + ld.s];
