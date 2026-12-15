@@ -399,8 +399,6 @@ def condense(A, b=None, x=None, I=None, D=None, expand=True):
     """Eliminate dofs lazily. Returns ``(A_II, b_I, x, I)`` (as scikit-fem with
     ``expand=True``) so that ``solve(*condense(A, b, D=D))`` works."""
     A = as_lazy_matrix(A)
-    if b is not None and isinstance(b, LazyMatrix):
-        raise NotImplementedError("generalized eigenvalue problems are not supported")
     if (I is None) == (D is None):
         raise ValueError("give exactly one of I and D")
     if D is not None:
@@ -410,6 +408,10 @@ def condense(A, b=None, x=None, I=None, D=None, expand=True):
         I = as_lazy_dofs(I)
     xl = Zeros(A) if x is None else x
     AII = CondensedMatrix(A, I)
+    if b is not None and _is_matrix_like(b):
+        # generalized eigenvalue problem: the matrix b is condensed as A
+        MII = CondensedMatrix(as_lazy_matrix(b), I)
+        return (AII, MII, xl, I) if expand else (AII, MII)
     if b is None and x is not None:
         b = Zeros(A)   # as scikit-fem: condense(A, x=x, D=D) has a zero load
     if b is None:
@@ -420,34 +422,63 @@ def condense(A, b=None, x=None, I=None, D=None, expand=True):
     return AII, bI
 
 
-def solve(A, b, x=None, I=None, solver=None, **kwargs):
-    """Assemble everything that is still lazy and solve it with skfemx's
-    sparse direct solvers.
+def _is_matrix_like(b):
+    """A matrix (lazy, skfemx's, SciPy sparse) rather than a vector."""
+    if isinstance(b, (LazyMatrix, _core.SparseMatrix)):
+        return True
+    return getattr(b, "ndim", None) == 2 and hasattr(b, "tocsr")
 
-    ``solver``: ``None``/``"auto"`` (Cholesky if the matrix is symmetric, LU
-    if it is unsymmetric or not positive definite), ``"lu"``, ``"cholesky"``,
-    ``"cg"`` or ``solver_iter_pcg(...)`` (conjugate gradients in Rust; the
-    condensed form starts from ``x`` on the free dofs), or a callable
-    ``solver(scipy_matrix, b)``.
+
+def solve(A, b, x=None, I=None, solver=None, **kwargs):
+    """Assemble everything that is still lazy and solve.
+
+    Linear systems: ``solver`` is ``None``/``"auto"`` (Cholesky if the
+    matrix is symmetric, LU if it is unsymmetric or not positive definite),
+    ``"lu"``, ``"cholesky"``, ``"cg"``, ``"gmres"``, ``"bicgstab"`` or
+    ``solver_iter_pcg(...)``/``solver_iter_krylov(...)`` (in Rust; the
+    condensed form starts from ``x`` on the free dofs; ``kwargs`` such as
+    ``M=`` override their settings), or a callable ``solver(scipy_matrix,
+    b, **kwargs)``. With ``A`` a SciPy ``LinearOperator`` the solver must be
+    a ``solver_iter_krylov`` of a SciPy function.
+
+    Eigenvalue problems: ``b`` a matrix (``solve(*condense(K, M, D=D))``)
+    returns ``(L, X)``, see :func:`skfemx.eigen.solve_eigen`.
     """
     from .iterative import IterativeSolver
-    A = as_lazy_matrix(A)
-    Am = A.evaluate()
+    if _is_matrix_like(b):
+        from .eigen import solve_eigen
+        return solve_eigen(A, b, x, I, solver, **kwargs)
+    if isinstance(solver, str) and solver in ("cg", "gmres", "bicgstab"):
+        solver = IterativeSolver(solver)
     bv = np.ascontiguousarray(evaluate(b), dtype=np.float64)
-    if isinstance(solver, str) and solver == "cg":
-        solver = IterativeSolver()
-    if isinstance(solver, IterativeSolver):
-        y = solver._run(Am, bv, solver._initial_guess(Am.shape[0], x, I))
-    elif callable(solver):
-        y = np.asarray(solver(A.to_scipy(), bv))
+    if isinstance(solver, IterativeSolver) and not solver._in_rust and not _matrix_or_lazy(A):
+        # a matrix-free operator (SciPy LinearOperator)
+        y = solver(A, bv, **kwargs)
     else:
-        y = Am.solve(bv, solver or "auto")
+        A = as_lazy_matrix(A)
+        Am = A.evaluate()
+        if isinstance(solver, IterativeSolver):
+            y = solver._run(Am, bv, solver._initial_guess(Am.shape[0], x, I), **kwargs)
+        elif callable(solver):
+            y = np.asarray(solver(A.to_scipy(), bv, **kwargs))
+        else:
+            y = Am.solve(bv, solver or "auto")
     if I is None:
         return y
     Iv = np.asarray(evaluate(as_lazy_dofs(I)))
     xv = np.array(evaluate(x), dtype=np.float64, copy=True)
     xv[Iv] = y
     return xv
+
+
+def _matrix_or_lazy(A):
+    if isinstance(A, (LazyMatrix, _core.SparseMatrix)):
+        return True
+    try:
+        import scipy.sparse as sp
+        return sp.issparse(A)
+    except ImportError:
+        return False
 
 
 class EnforcedMatrix(LazyMatrix):

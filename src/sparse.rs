@@ -416,6 +416,17 @@ impl Csr {
         crate::direct::CholFactor::factor(sym, &self.rowptr, &self.colidx, &self.vals)
     }
 
+    /// An LU factorization kept for repeated solves (shift-invert
+    /// eigenproblems); the analysis comes from the symbolic cache.
+    pub fn lu(&self) -> Result<crate::direct::LuFactor, String> {
+        if self.nrows != self.ncols {
+            return Err("lu: matrix must be square".into());
+        }
+        let sym = self.direct_symbolic();
+        NUMERIC_FACTORIZATIONS.fetch_add(1, Ordering::Relaxed);
+        crate::direct::LuFactor::factor_csr(sym, &self.rowptr, &self.colidx, &self.vals)
+    }
+
     fn direct_solve(&self, b: &[f64], chol: bool) -> Result<Vec<f64>, String> {
         if self.nrows != self.ncols {
             return Err("solve: matrix must be square".into());

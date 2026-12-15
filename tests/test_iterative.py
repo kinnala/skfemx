@@ -51,7 +51,7 @@ def test_jacobi_helps_with_strongly_varying_coefficients():
     sys_ = fx.condense(jump.assemble(b), load.assemble(b), D=b.get_dofs())
     its = {}
     for pc in ("diag", None):
-        sv = fx.solver_iter_pcg(pc=pc, rtol=1e-8)
+        sv = fx.solver_iter_pcg(M=pc, rtol=1e-8)
         fx.solve(*sys_, solver=sv)
         assert sv.last_info["converged"]
         its[pc] = sv.last_info["iterations"]
@@ -112,7 +112,7 @@ def test_errors_and_non_convergence():
     A, f = laplace.assemble(b), load.assemble(b)
     neg = fx.condense(-1.0 * A, f, D=b.get_dofs())
     with pytest.raises(ValueError, match="breakdown.*not symmetric positive definite"):
-        fx.solve(*neg, solver=fx.solver_iter_pcg(pc=None))
+        fx.solve(*neg, solver=fx.solver_iter_pcg(M=None))
     Z = _core.SparseMatrix.from_triplets(2, 2, [0, 1, 1], [1, 0, 1], [1.0, 1.0, 2.0])
     with pytest.raises(ValueError, match="diagonal entry A\\[0,0\\]"):
         fx.solve(Z, np.ones(2), solver="cg")
@@ -135,7 +135,9 @@ def test_scikit_fem_callable_form():
     b = fx.Basis(fx.MeshTri().refined(5), fx.ElementTriP2())
     A, f = laplace.assemble(b), load.assemble(b)
     D = b.get_dofs()
-    x = fx.solve(*fx.condense(A, f, D=D), solver=fx.solver_iter_pcg(pc=fx.build_pc_diag(A)))
+    # the preconditioner of the system that is solved (the condensed one), as in scikit-fem
+    AII = fx.condense(A, D=D)
+    x = fx.solve(*fx.condense(A, f, D=D), solver=fx.solver_iter_pcg(M=fx.build_pc_diag(AII)))
     xd = fx.solve(*fx.condense(A, f, D=D))
     assert np.linalg.norm(x - xd) <= 1e-6 * np.linalg.norm(xd)
     # called directly on a scipy matrix, as scikit-fem calls its solvers

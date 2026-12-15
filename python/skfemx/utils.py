@@ -2,7 +2,8 @@
 
 import numpy as np
 
-from .iterative import build_pc_diag, solver_iter_pcg
+from .eigen import solve_eigen, solver_eigen, solver_eigen_sym
+from .iterative import build_pc_diag, build_pc_ilu, solver_iter_krylov, solver_iter_pcg
 from .lazy import bmat, condense, enforce, solve
 
 
@@ -15,4 +16,5 @@ def adaptive_theta(est, theta=0.5, max=None):
     return np.nonzero(theta * max < est)[0].astype(np.int32)
 
 
-__all__ = ["solve", "condense", "enforce", "bmat", "solver_iter_pcg", "build_pc_diag", "adaptive_theta"]
+__all__ = ["solve", "condense", "enforce", "bmat", "solver_iter_pcg", "solver_iter_krylov", "build_pc_diag",
+           "build_pc_ilu", "adaptive_theta", "solve_eigen", "solver_eigen", "solver_eigen_sym"]

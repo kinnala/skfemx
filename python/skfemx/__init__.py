@@ -21,7 +21,8 @@ from .helpers import (
     curl, cross, dd, ddot, dddot, ddddot, det, div, dot, eye, grad, hessian, identity, inner, inv, laplacian, mag,
     mul, prod, sym_grad, trace, transpose,
 )
-from .iterative import IterativeSolver, build_pc_diag, solver_iter_pcg
+from .eigen import solve_eigen, solver_eigen, solver_eigen_sym
+from .iterative import IterativeSolver, build_pc_diag, build_pc_ilu, solver_iter_krylov, solver_iter_pcg
 from .lazy import bmat, concatenate, condense, enforce, evaluate, solve
 from .utils import adaptive_theta
 from .mesh import (
@@ -41,7 +42,8 @@ __all__ = [
     "Basis", "CellBasis", "FacetBasis", "InteriorFacetBasis", "EdgeBasis", "DofsView", "Field", "QuadratureField",
     "BilinearForm", "LinearForm", "Functional", "NonlinearForm",
     "bmat", "concatenate", "condense", "enforce", "evaluate", "solve", "helpers",
-    "solver_iter_pcg", "build_pc_diag", "IterativeSolver", "adaptive_theta",
+    "solver_iter_pcg", "solver_iter_krylov", "build_pc_diag", "build_pc_ilu", "IterativeSolver", "adaptive_theta",
+    "solve_eigen", "solver_eigen", "solver_eigen_sym",
     "grad", "div", "curl", "sym_grad", "dot", "ddot", "dddot", "ddddot", "mul", "prod", "trace", "transpose", "eye",
     "identity", "det", "inv", "cross", "mag", "dd", "hessian", "laplacian", "inner",
 ]

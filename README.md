@@ -51,7 +51,7 @@ same numbers (see `tests/test_vs_skfem.py`).
 | Quadrature points | `Field` (lazy, `.value`, `.grad`), `QuadratureField`, `basis.global_coordinates()`, `mesh_parameters()`, `dx`, `normals`, `zero_w()`, `default_parameters()`, `X`, `W`, `Functional.elemental`, `basis.project`; see [Projection](#projection) |
 | Models | `skfemx.models` (`laplace`, `mass`, `unit_load`, `vector_laplace`, `linear_elasticity`, `divergence`, ...), as `skfem.models`; `laplace`, `mass`, `vector_laplace` and `linear_elasticity` have handwritten kernels on straight-sided simplices (see [Predefined forms](#predefined-forms-skfemxmodels)) |
 | Helpers | `grad, d, div, curl, sym_grad, dot, ddot, mul, prod, trace, transpose, eye, identity, det, inv, cross, mag, dd`, in `skfemx.helpers` (as in scikit-fem) and at the top level (`from skfemx import *` includes them, except the alias `d`); numpy ufuncs (`np.sin`, `np.exp`, `np.sqrt`, …) inside forms |
-| Linear algebra | lazy `A + B`, `c * A`, `A.T`, `A @ x`, `bmat`, `concatenate`, `condense`, `enforce`, `solve(..., solver="lu" \| "cholesky" \| "cg" \| solver_iter_pcg(...) \| callable)`, `.to_scipy()`, `.toarray()`; `adaptive_theta` |
+| Linear algebra | lazy `A + B`, `c * A`, `A.T`, `A @ x`, `bmat`, `concatenate`, `condense`, `enforce`, `solve(..., solver="lu" \| "cholesky" \| "cg" \| "gmres" \| "bicgstab" \| solver_iter_pcg(...) \| solver_iter_krylov(...) \| callable)`, `build_pc_diag`, `build_pc_ilu`; eigenproblems `solve(*condense(K, M, D=D), solver=solver_eigen_sym(k=6, sigma=0.0))`, `solve_eigen`; `.to_scipy()`, `.toarray()`; `adaptive_theta` |
 | Dofs | `get_dofs()`, `get_dofs(name \| {names} \| predicate \| facet indices)`, `get_dofs(elements=...)`, `get_dofs(nodes=...)`, `get_dofs(edges=...)` (3D: a path name, predicate or edge indices; the DOFs of the edges and their vertices), `skip=`, `.all(["u^1^1", ...])` (skfem dof names), `basis.split(x)`, `doflocs`, `element_dofs` |
 
 Reference cells (vertex, edge and facet orderings) follow scikit-fem, so `p`/`t`
@@ -518,11 +518,11 @@ Rough timings on a 2-core sandbox (assembly / solve, in seconds):
   Robust for any nonsingular matrix and fast for 2D and moderate 3D problems;
   see the next section.
 * **Conjugate gradients**: `solver="cg"`, or `solver_iter_pcg(rtol=1e-8,
-  atol=0.0, maxiter=None, pc="diag", x0=None, verbose=False)` for settings
-  (names as in scikit-fem; `pc=build_pc_diag(A)` and the callable form
-  `solver(scipy_matrix, b)` work too). Diagonally (Jacobi) preconditioned CG
-  in Rust, threaded over matrix rows with results identical for any number
-  of threads, and without scipy. With `condense(A, b, x=x, D=D)` it starts
+  atol=0.0, maxiter=None, M="diag", x0=None, verbose=False)` for settings
+  (names as in scikit-fem; `M=build_pc_diag(A)`, `M=build_pc_ilu(A)` and the
+  callable form `solver(scipy_matrix, b)` work too). Preconditioned CG in
+  Rust, threaded over matrix rows with results identical for any number of
+  threads, and without scipy. With `condense(A, b, x=x, D=D)` it starts
   from `x` on the free dofs, so Newton iterations and time stepping that
   pass the previous state get a warm start. `solver.last_info` holds the
   iteration count, the relative residual and whether it converged; not
@@ -534,8 +534,44 @@ Use CG for large symmetric positive definite 3D problems, when memory is
 tight, or when a good initial guess is at hand. Jacobi-preconditioned CG
 needs many iterations on fine meshes (the count grows like 1/h), so it does
 not replace the direct solver on small, 2D or ill-conditioned problems.
-Stronger preconditioners (incomplete factorizations, algebraic multigrid)
-are not implemented yet.
+* **Unsymmetric and indefinite systems**: `solver="gmres"`/`"bicgstab"`, or
+  `solver_iter_krylov(krylov="gmres", M=build_pc_ilu(A), rtol=..., atol=...,
+  maxiter=..., restart=20)`. GMRES(m) is restarted and right-preconditioned
+  (the residual it monitors is the true one; `maxiter` counts restart
+  cycles, as in SciPy), BiCGStab is right-preconditioned; both run in Rust
+  with the same deterministic reductions as CG. scikit-fem passes a SciPy
+  function as `krylov`: `scipy.sparse.linalg.cg`, `gmres` and `bicgstab`
+  run in Rust, any other (`minres`, ...) and systems given as a SciPy
+  `LinearOperator` in SciPy, with skfemx's preconditioners as operators.
+  Solve-time keywords override the settings: `solve(A, b,
+  solver=solver_iter_krylov(...), M=...)`.
+* **Preconditioners**: `build_pc_diag(A)` (the inverse diagonal of `A`; of
+  the system matrix without `A`) and `build_pc_ilu(A, drop_tol=1e-4,
+  fill_factor=20)`: ILUT (Saad), or ILU(0) with `drop_tol=None,
+  fill_factor=None`, factored in Rust. Rows with a zero (or tiny) diagonal,
+  such as the pressure block of a saddle-point system, are factored last,
+  so that their pivots come from the elimination of the rows they couple
+  to; remaining tiny pivots are replaced by a small multiple of their row
+  (`.shifted` counts them). scikit-fem's `build_pc_ilu` calls SciPy's
+  `spilu` (SuperLU's ILUTP, with a column ordering and pivoting): the
+  factors differ. On convection-diffusion GMRES needs about as many
+  iterations as with `spilu`; on Taylor-Hood Stokes about 2-4 times as many
+  (`spilu` keeps more fill).
+* **Eigenvalue problems**: `solve(*condense(K, M, D=D),
+  solver=solver_eigen_sym(k=6, sigma=0.0))` returns `(L, X)`, the `k`
+  eigenvalues nearest `sigma` (default `sigma=10, k=5`) in increasing order
+  and the M-orthonormal eigenvectors, expanded to all DOFs. `A` symmetric,
+  `M` symmetric positive definite: Lanczos in the M-inner product with thick
+  restart, on `(A - sigma M)^-1 M` with `A - sigma M` factored once (or
+  `M^-1 A` with `sigma=None`, `which="LM"`/`"LA"`), in Rust.
+  `solver_eigen_sym` factors `A - sigma M` with Cholesky, which needs
+  `sigma` below the smallest eigenvalue; for a shift inside the spectrum it
+  falls back to LU (`solver.last_info["factorization"]`). `solver_eigen`
+  always uses LU. Unsymmetric problems are not supported. These replace
+  scikit-fem's `solver_eigen_scipy_sym` / `solver_eigen_scipy`. Each
+  eigenvector's sign is fixed (its largest component positive).
+
+Algebraic multigrid is not implemented yet.
 
 Time to rtol = 1e-8 in ms (`benchmarks/iterative.py`, 4-core x86-64 VM, 1 / 4
 threads; Cholesky one-shot includes the analysis):
@@ -747,5 +783,6 @@ included in the wheels.
   and mixed-cell meshes.
 * Streaming VTU output for very large results.
 * Workbench: a file tree for outputs, and opening VTU results in the viewer.
-* Stronger preconditioners for `solver_iter_pcg`: incomplete Cholesky / ILU
-  and algebraic multigrid.
+* Algebraic multigrid preconditioning, MINRES with block-diagonal
+  preconditioners for saddle-point systems, and pivoting (ILUTP) in the
+  incomplete factorization.

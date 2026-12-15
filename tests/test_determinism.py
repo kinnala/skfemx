@@ -103,6 +103,20 @@ out["edge basis matrix"] = mat(fx.BilinearForm(lambda u, v, w: dot(grad(u), w.t)
 ma = fx.MeshTet.init_tensor(xg, xg, xg).with_defaults().with_paths({"diag": lambda x: np.isclose(x[0], x[1])})
 ra = ma.refined(np.arange(0, ma.nelements, 5)).refined(np.arange(0, 400))
 out["adaptive tet"] = h(ra.p, ra.t, *ra.boundaries.values(), *ra.paths.values())
+# Krylov solvers with ILU on an unsymmetric system, and an eigenproblem
+bc = fx.Basis(fx.MeshTri().refined(8), fx.ElementTriP1())
+cd = fx.BilinearForm(lambda u, v, w: 1e-2 * dot(grad(u), grad(v)) + grad(u)[0] * v)
+Ac, fc = fx.condense(cd.assemble(bc), load.assemble(bc), D=bc.get_dofs(), expand=False)
+Ac = Ac.evaluate()
+for meth in ("gmres", "bicgstab"):
+    sv = fx.solver_iter_krylov(meth, M=fx.build_pc_ilu(Ac), rtol=1e-10)
+    out[f"{meth} ilu solution"] = h(np.asarray(fx.solve(Ac, fc, solver=sv)))
+    out[f"{meth} ilu iterations"] = sv.last_info["iterations"]
+be = fx.Basis(fx.MeshTet.init_tensor(xg, xg, xg), fx.ElementTetP2())
+Ke = fx.BilinearForm(lambda u, v, w: dot(grad(u), grad(v))).assemble(be)
+Me = fx.BilinearForm(lambda u, v, w: u * v).assemble(be)
+L, Xe = fx.solve(*fx.condense(Ke, Me, D=be.get_dofs()), solver=fx.solver_eigen_sym(k=4, sigma=0.0))
+out["eigen"] = h(L, Xe)
 print("RESULT " + json.dumps(out))
 '''
 
