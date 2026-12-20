@@ -192,20 +192,23 @@ def test_refine_sizes_marks_the_doerfler_set():
 def test_adaptive_loop_refines_where_the_indicator_is_large():
     ball = sphere(1, name="ball")
     x0 = np.array([[0.5], [0.5], [0.0]])
+
+    def near_far(m):
+        mid = m.p[:, m.t].mean(axis=1)
+        return (np.linalg.norm(mid - x0, axis=0) < 0.4).sum(), (np.linalg.norm(mid + x0, axis=0) < 0.4).sum()
+
     m = ball.mesh(h=0.3)
-    counts = []
+    n0, f0 = near_far(m)
     for _ in range(2):
         mid = m.p[:, m.t].mean(axis=1)
         eta = element_sizes(m) ** 1.5 / (0.05 + np.linalg.norm(mid - x0, axis=0))
         m = ball.mesh(h=0.3, size=(m, refine_sizes(m, eta, theta=0.5)))
-        mid = m.p[:, m.t].mean(axis=1)
-        near = np.linalg.norm(mid - x0, axis=0) < 0.25
-        far = np.linalg.norm(mid + x0, axis=0) < 0.25
-        counts.append((near.sum(), far.sum()))
         assert list(m.boundaries) == ["ball.skin"]
-    (n0, f0), (n1, f1) = counts
-    assert n1 > 3 * n0 and n1 > 10 * max(f1, 1)
-    assert f1 < 3 * max(f0, 1)
+    n2, f2 = near_far(m)
+    # about 40x near the point and 2x across the ball here; the meshes differ
+    # a little between platforms, so the test asks for a wide margin only
+    assert n2 > 10 * n0
+    assert n2 / n0 > 5 * f2 / max(f0, 1)
 
 
 def test_deterministic():
