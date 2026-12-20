@@ -235,9 +235,13 @@ q = ball.snap(MeshTet2.from_mesh(m))      # isoparametric P2 on the exact geomet
   balls). Its mesh edges are the path `m.paths["a|b"]`, named after the two
   faces. Boundary triangles never straddle two CAD faces, so a box meshes
   with its exact volume and the plate above with every face tagged.
+* Slivers are removed after refinement. Edge removal, 2-3 flips and
+  smoothing (boundary vertices sliding on their faces) raise the smallest
+  dihedral angle from about 1° to 30° on smooth shapes, and to 13–15° on
+  parts with sharp edges, whose edge vertices stay put. The boundary
+  triangulation and its tags are kept. `optimize=0` skips it;
+  `m.mesh_stats["dihedral"]` is the range of dihedral angles.
 * Not done yet:
-  * Slivers are not removed: the smallest dihedral angles are near 0°, in
-    about 0.4 % of the angles under 10°.
   * Assemblies (several materials) and quadratic `MeshTet2` geometry are not
     meshed yet.
 * The core is a deterministic regular (weighted Delaunay) triangulation with

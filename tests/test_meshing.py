@@ -289,3 +289,40 @@ def test_snap_puts_rim_nodes_on_cad_edges():
     with pytest.raises(ValueError):
         from skfemx import MeshTet2
         cyl.snap(MeshTet2.from_mesh(cyl.mesh(h=0.5)), smooth=1)
+
+
+# ---- slivers out (M5) ----
+
+def _dihedral_min(m):
+    p, t = np.asarray(m.p), np.asarray(m.t)
+    out = []
+    for a, b, c, d in ((0, 1, 2, 3), (0, 2, 1, 3), (0, 3, 1, 2), (1, 2, 0, 3), (1, 3, 0, 2), (2, 3, 0, 1)):
+        e = p[:, t[b]] - p[:, t[a]]
+        n1 = np.cross(e, p[:, t[c]] - p[:, t[a]], axis=0)
+        n2 = np.cross(e, p[:, t[d]] - p[:, t[a]], axis=0)
+        cos = (n1 * n2).sum(0) / np.linalg.norm(n1, axis=0) / np.linalg.norm(n2, axis=0)
+        out.append(np.degrees(np.arccos(np.clip(cos, -1, 1))))
+    return np.concatenate(out).min()
+
+
+def test_optimisation_removes_slivers():
+    ball = sphere(1, name="ball")
+    raw = ball.mesh(h=0.15, optimize=0)
+    m = ball.mesh(h=0.15)
+    assert _dihedral_min(raw) < 5 and _dihedral_min(m) > 25
+    assert m.mesh_stats["dihedral"][0] == pytest.approx(_dihedral_min(m))
+    assert m.mesh_stats["edge_removals"] > 0 and m.mesh_stats["smoothed"] > 0
+    # the boundary is the same: same facets on the sphere, same tags
+    assert np.allclose(np.linalg.norm(m.p[:, boundary_vertices(m, "ball.skin")], axis=0), 1.0, atol=1e-9)
+    assert len(m.boundaries["ball.skin"]) == len(raw.boundaries["ball.skin"])
+    # parts with sharp features: at least 10 degrees, faces still exact
+    plate = extrude(rect(60, 40), 8, name="plate")
+    bore = extrude(circle(12), 10, plane=XY.offset(-1), name="bore")
+    part = (plate - bore).fillet(("plate.end", "bore.side"), 1.5, name="round")
+    m = part.mesh(h=3.0)
+    assert _dihedral_min(m) > 10
+    assert np.allclose(m.p[2, m.facets[:, m.boundaries["plate.end"]]], 8.0, atol=1e-12)
+    f = np.unique(m.facets[:, m.boundaries["bore.side"]])
+    assert np.allclose(np.hypot(m.p[0, f], m.p[1, f]), 6.0, atol=1e-9)
+    assert (volumes(m) > 0).all()
+

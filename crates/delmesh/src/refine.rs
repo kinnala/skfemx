@@ -46,11 +46,22 @@ pub struct Criteria {
     pub radius_edge: f64,
     /// An error, not a hang, past this many vertices.
     pub max_vertices: usize,
+    /// Improve the mesh afterwards (flips and smoothing) where dihedral
+    /// angles are below this many degrees; 0 to leave it as refined.
+    pub optimize: f64,
+    pub optimize_passes: usize,
 }
 
 impl Default for Criteria {
     fn default() -> Criteria {
-        Criteria { facet_angle: 25.0, facet_distance: f64::INFINITY, radius_edge: 2.0, max_vertices: 2_000_000 }
+        Criteria {
+            facet_angle: 25.0,
+            facet_distance: f64::INFINITY,
+            radius_edge: 2.0,
+            max_vertices: 2_000_000,
+            optimize: 30.0,
+            optimize_passes: 8,
+        }
     }
 }
 
@@ -137,6 +148,8 @@ pub struct Stats {
     pub bad_topology: usize,
     /// The scale of the protection that worked (1, 1/2, 1/4).
     pub protection_scale: f64,
+    /// What the improvement after refinement did.
+    pub optimized: crate::optimize::OptStats,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -765,7 +778,13 @@ pub fn mesh<D: Domain>(dom: &D, size: &SizeField, crit: &Criteria) -> Result<Tet
     let mut last = None;
     for scale in [1.0, 0.5, MIN_SCALE] {
         match Mesher::new(dom, size, crit, scale).run() {
-            Ok(m) => return Ok(compact(m)),
+            Ok(m) => {
+                let mut m = compact(m);
+                if crit.optimize > 0.0 {
+                    m.stats.optimized = crate::optimize::optimize(&mut m, dom, crit.optimize, crit.optimize_passes);
+                }
+                return Ok(m);
+            }
             Err(e @ MeshError::Protection(_)) => last = Some(e),
             Err(e) => return Err(e),
         }
@@ -923,6 +942,29 @@ mod tests {
                 assert!(!matches!(m.point_kind[v as usize], Kind::Volume | Kind::Bound));
             }
         }
+    }
+
+    #[test]
+    fn optimisation_removes_slivers() {
+        use crate::domain::BoxDomain;
+        use crate::optimize::dihedral_range;
+        let raw = Criteria { optimize: 0.0, ..Criteria::default() };
+        let dom = ball([0.0; 3], 1.0);
+        let a = mesh(&dom, &SizeField::uniform(0.15), &raw).unwrap();
+        let b = mesh(&dom, &SizeField::uniform(0.15), &Criteria::default()).unwrap();
+        assert!(dihedral_range(&a.points, &a.tets)[0] < 5.0, "refinement alone leaves slivers");
+        let r = dihedral_range(&b.points, &b.tets);
+        assert!(r[0] > 25.0 && r[1] < 155.0, "{r:?}");
+        check_closed(&b);
+        assert_eq!(a.faces, b.faces, "the boundary triangulation is kept");
+        // surface vertices slide along the sphere: the polyhedron changes a little
+        assert!((volume(&a) - volume(&b)).abs() < 1e-3 * volume(&a));
+        // with sharp features: the edge and corner vertices stay, the volume is exact
+        let dom = BoxDomain { lo: [0.0; 3], hi: [2.0, 1.0, 0.5] };
+        let m = mesh(&dom, &SizeField::uniform(0.15), &Criteria::default()).unwrap();
+        check_closed_features(&m);
+        assert!((volume(&m) - 1.0).abs() < 1e-12);
+        assert!(dihedral_range(&m.points, &m.tets)[0] > 10.0);
     }
 
     #[test]

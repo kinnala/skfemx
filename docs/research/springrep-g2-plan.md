@@ -20,7 +20,8 @@ Measurements are on springrep 2.5.0, 4 cores, Linux x86_64.
 | M3 G2 on smooth domains, adaptive sizes | done: see [M3 results](#m3-results) |
 | M3b Bisect and snap | done: see [M3b results](#m3b-results) |
 | M4 Sharp features | done: see [M4 results](#m4-results) |
-| M5–M7 | not started |
+| M5 Optimisation | done: see [M5 results](#m5-results) |
+| M6–M7 | not started |
 
 ### M0 results
 
@@ -388,6 +389,62 @@ skfemx. It was written from the papers cited in each module.
 * **Open for M5.** Slivers: the flanged tube's smallest tet has volume
   3.6e-14. Optimisation (§3.7) must keep curve and corner vertices on their
   features (`point_kind`).
+
+### M5 results
+
+* **`delmesh::optimize`** (Klingner and Shewchuk 2007; Shewchuk 2002;
+  Freitag and Ollivier-Gooch 1997). Quality is the smallest sine of the
+  dihedral angles, from 3V|e| / (2 A₁A₂), negative when inverted. Passes
+  repeat (8 at most) until nothing improves. In each pass:
+  * every tet below the target (30° by default) tries 2-3 flips on its
+    faces, then edge removal on its edges;
+  * the vertices of tets still below it are smoothed.
+
+  An operation is kept only if it raises the worst quality it touches.
+  Boundary faces and the edges on them are never flipped, so the boundary
+  triangulation and its tags stay. Curve and corner vertices stay put.
+* **Edge removal.** The ring around an interior edge (3–7 tets) is oriented
+  so that `[a, b, r_i, r_i+1]` is positive. Each ring triangle (i < j < k)
+  gives the tets `[a, r_i, r_j, r_k]` and `[b, r_k, r_j, r_i]`. Dynamic
+  programming over the polygon's triangulations maximises the worst of
+  them. 3-2 flips are its case n = 3.
+* **Smoothing.** Interior vertices try the neighbours' centroid (full, half,
+  quarter) and gradient steps on the worst quality. Boundary vertices do the
+  same among their boundary neighbours, projected back with the new
+  `Domain::project`.
+  * Implemented for: the implicit domains (Newton on f), `BoxDomain`
+    (planes), and springrep (`Surface::project`, then `eval`, on each face of
+    the patch, untrimmed, the nearest kept).
+  * Untrimmed is enough: a vertex leaving its face would invert a tet of its
+    boundary fan, which the quality check refuses.
+  * The first version projected with `distance::Nearest` on the trimmed
+    faces. It was exact and gave the same quality, but cost up to 5 s.
+* **Suite** (native; the dihedral range as refined → optimised, and the
+  meshing time without → with optimisation):
+
+  | | tets | dihedral | time |
+  |---|---|---|---|
+  | ball, h = 0.1 | 17 759 | 1.0–178.5° → 30.0–145.1° | 0.32 → 0.39 s |
+  | torus, h = 0.1 | 13 083 | 1.1–178.1° → 30.0–145.7° | 0.34 → 0.43 s |
+  | cylinder, h = 0.15 | 7 996 | 1.1–178.1° → 29.8–144.1° | 0.07 → 0.13 s |
+  | cone, h = 0.12 | 5 138 | 1.0–178.5° → 30.1–138.2° | 0.04 → 0.07 s |
+  | box | 1 424 | 1.1–178.3° → 13.5–142.0° | 0.04 → 0.06 s |
+  | plate, filleted bore | 3 133 | 0.6–178.2° → 14.8–147.7° | 0.11 → 0.17 s |
+  | block with a round | 2 344 | 0.8–178.7° → 13.4–145.1° | 0.05 → 0.09 s |
+  | open box, wall 0.5 | 8 795 | 1.0–178.2° → 14.7–157.6° | 0.17 → 0.64 s |
+  | crossing cylinders | 6 639 | 0.7–178.7° → 22.0–144.8° | 0.88 → 1.16 s |
+  | flanged tube | 5 581 | 0.0–180.0° → 15.1–158.0° | 0.64 → 1.04 s |
+
+  The exit criteria (≥ 10° on the suite, ≥ 15° on smooth shapes) are met.
+  On parts with sharp edges, the remaining low angles sit next to the fixed
+  curve and corner vertices. Letting them slide along their curves is the
+  next lever, if needed.
+* **Tests.**
+  * Rust: the quality of known shapes; 2-3 flips and 3-2 by edge removal on
+    configurations where each is better; the ball from below 5° to above
+    25° with its boundary kept; the box at ≥ 10° and still exact.
+  * Python: `optimize=0` against the default on the ball; the plate at
+    ≥ 10° with its faces exact.
 ---
 
 ## 1. What to copy

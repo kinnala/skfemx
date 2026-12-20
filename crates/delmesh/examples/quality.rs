@@ -39,6 +39,7 @@ fn report<D: Domain>(name: &str, dom: &D, exact: f64, h: f64) {
     let mut d = dihedrals(&m);
     d.sort_by(f64::total_cmp);
     let below = |x: f64| d.iter().filter(|&&a| a < x).count() as f64 / d.len() as f64 * 100.0;
+    println!("  optimized: {:?}", m.stats.optimized);
     println!("{name} h={h}: {} tets, {} points, {} boundary faces in {:.2}s; volume error {:.2e}; dihedral min {:.1} max {:.1}, <5deg {:.2}%, <10deg {:.2}%; {:?}",
         m.tets.len(), m.points.len(), m.faces.len(), dt, (vol - exact).abs() / exact, d[0], d[d.len() - 1], below(5.0), below(10.0), m.stats);
 }
@@ -49,4 +50,5 @@ fn main() {
         report("ball", &ball([0.0; 3], 1.0), 4.0 / 3.0 * pi, h);
     }
     report("torus", &torus(1.0, 0.4), 2.0 * pi * pi * 0.16, 0.08);
+    report("box", &delmesh::domain::BoxDomain { lo: [0.0; 3], hi: [2.0, 1.0, 0.5] }, 1.0, 0.1);
 }

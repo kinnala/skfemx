@@ -45,6 +45,11 @@ pub trait Domain {
     fn distance_to_patches(&self, _p: &P3, _exclude: &[u32]) -> f64 {
         f64::INFINITY
     }
+    /// The nearest point of `patch` to `p` (a point near it), for moving a
+    /// boundary vertex along its patch; `None` keeps such vertices in place.
+    fn project(&self, _p: &P3, _patch: u32) -> Option<P3> {
+        None
+    }
 }
 
 /// A corner of the boundary.
@@ -178,6 +183,34 @@ impl<F: Fn(&P3) -> f64> Domain for Implicit<F> {
 
     fn patch_near(&self, _p: &P3) -> u32 {
         0
+    }
+
+    fn project(&self, p: &P3, _patch: u32) -> Option<P3> {
+        // Newton steps along the numerical gradient, onto f = 0
+        let mut x = *p;
+        let h = 1e-7 * (0..3).map(|k| self.hi[k] - self.lo[k]).fold(0.0, f64::max).max(1e-300);
+        for _ in 0..8 {
+            let f = (self.f)(&x);
+            let g: Vec<f64> = (0..3)
+                .map(|k| {
+                    let (mut a, mut b) = (x, x);
+                    a[k] += h;
+                    b[k] -= h;
+                    ((self.f)(&a) - (self.f)(&b)) / (2.0 * h)
+                })
+                .collect();
+            let g2: f64 = g.iter().map(|v| v * v).sum();
+            if g2 == 0.0 {
+                return None;
+            }
+            for k in 0..3 {
+                x[k] -= f * g[k] / g2;
+            }
+            if f.abs() < 1e-14 * h.max(1e-300) / 1e-7 {
+                break;
+            }
+        }
+        x.iter().all(|v| v.is_finite()).then_some(x)
     }
 
     fn seeds(&self, spacing: f64) -> Vec<(P3, u32)> {
@@ -346,6 +379,18 @@ impl Domain for BoxDomain {
         let (i, j) = self.edges()[c as usize];
         let (a, b) = (self.corner(i), self.corner(j));
         [0, 1, 2].map(|k| a[k] + f * (b[k] - a[k]))
+    }
+
+    fn project(&self, p: &P3, patch: u32) -> Option<P3> {
+        let (a, side) = (patch as usize / 2, patch % 2);
+        let mut q = *p;
+        q[a] = if side == 0 { self.lo[a] } else { self.hi[a] };
+        for k in 0..3 {
+            if k != a {
+                q[k] = q[k].clamp(self.lo[k], self.hi[k]);
+            }
+        }
+        Some(q)
     }
 
     fn distance_to_patches(&self, p: &P3, exclude: &[u32]) -> f64 {

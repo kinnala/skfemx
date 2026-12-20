@@ -549,7 +549,7 @@ class Shape:
 
     # -- tetrahedral meshing -------------------------------------------------
     def mesh(self, h=None, size=None, facet_angle=25.0, facet_distance=None, radius_edge=2.0, gradation=0.3,
-             max_vertices=2_000_000):
+             max_vertices=2_000_000, optimize=30.0):
         """A tetrahedral mesh (:class:`~skfemx.MeshTet`) of the solid, by
         Delaunay refinement on the exact geometry. Boundary vertices lie on
         the faces, and ``m.boundaries[name]`` holds the facets on the faces
@@ -574,6 +574,12 @@ class Shape:
             Background sizes grow by at most this much per unit length.
         max_vertices
             An error, not a hang, past this many vertices.
+        optimize
+            After refinement, improve the tetrahedra with dihedral angles below
+            this many degrees (edge removal, 2-3 flips, smoothing; boundary
+            triangles, tags and feature vertices kept); ``0`` keeps the mesh
+            as refined, slivers included. ``m.mesh_stats["dihedral"]`` is the
+            resulting range of dihedral angles.
 
         Sharp edges and corners are kept: edges between faces of different
         names, and creases, are protected (Delaunay refinement with protecting
@@ -590,7 +596,7 @@ class Shape:
             background = _background(*size)
         d = _cached("cad_mesh", self, h, float(facet_angle), None if facet_distance is None else float(facet_distance),
                     float(radius_edge), int(max_vertices), grid, background,
-                    None if background is None else float(gradation))
+                    None if background is None else float(gradation), float(optimize))
         m = MeshTet(np.ascontiguousarray(d["points"].T), np.ascontiguousarray(d["tets"].T))
         faces, patch = d["faces"], d["face_patch"]
         names = self.face_names

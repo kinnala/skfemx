@@ -687,6 +687,25 @@ impl delmesh::domain::Domain for CadDomain<'_> {
         ed.curve.as_ref().expect("not degenerate").eval(t).to_array()
     }
 
+    fn project(&self, p: &[f64; 3], patch: u32) -> Option<[f64; 3]> {
+        // onto the patch's untrimmed surfaces, the nearest: a smoothed vertex
+        // cannot leave its face, since crossing the edge of its fan of boundary
+        // triangles would invert a tetrahedron, which the optimisation refuses
+        let q = v3(*p);
+        let face_ids: Vec<FaceId> = self.b.face_ids().collect();
+        let mut best: Option<(f64, [f64; 3])> = None;
+        for &f in &self.patch_faces[patch as usize] {
+            let s = &self.b.face(face_ids[f]).surface;
+            let uv = s.project(q);
+            let x = s.eval(uv.x, uv.y);
+            let d = (x - q).norm();
+            if d.is_finite() && best.is_none_or(|b| d < b.0) {
+                best = Some((d, x.to_array()));
+            }
+        }
+        best.map(|b| b.1)
+    }
+
     fn distance_to_patches(&self, p: &[f64; 3], exclude: &[u32]) -> f64 {
         let mut key: Vec<u32> = exclude.to_vec();
         key.sort_unstable();
@@ -753,7 +772,7 @@ impl delmesh::domain::Domain for CadDomain<'_> {
 /// `gradation` when given).
 #[pyfunction]
 #[pyo3(signature = (b, h, facet_angle=25.0, facet_distance=None, radius_edge=2.0, max_vertices=2_000_000,
-                    grid=None, background=None, gradation=None))]
+                    grid=None, background=None, gradation=None, optimize=30.0))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn cad_mesh<'py>(
     py: Python<'py>,
@@ -766,6 +785,7 @@ fn cad_mesh<'py>(
     grid: Option<([f64; 3], [f64; 3], [usize; 3], PyReadonlyArray1<'py, f64>)>,
     background: Option<(PyReadonlyArray2<'py, f64>, PyReadonlyArray2<'py, i64>, PyReadonlyArray1<'py, f64>)>,
     gradation: Option<f64>,
+    optimize: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
     use delmesh::size::{graded, Background, Grid, SizeField};
     if !(h > 0.0) {
@@ -806,6 +826,8 @@ fn cad_mesh<'py>(
         facet_distance: facet_distance.unwrap_or(f64::INFINITY),
         radius_edge,
         max_vertices,
+        optimize,
+        optimize_passes: 8,
     };
     let dom = CadDomain::new(&b.b)?;
     let m = delmesh::refine::mesh(&dom, &size, &crit).map_err(|e| CadError::new_err(format!("meshing: {e}")))?;
@@ -840,6 +862,12 @@ fn cad_mesh<'py>(
     st.set_item("near_vertex", m.stats.near_vertex)?;
     st.set_item("bad_topology", m.stats.bad_topology)?;
     st.set_item("protection_scale", m.stats.protection_scale)?;
+    let o = &m.stats.optimized;
+    st.set_item("dihedral_before", o.before.to_vec())?;
+    st.set_item("dihedral", if optimize > 0.0 { o.after.to_vec() } else { o.before.to_vec() })?;
+    st.set_item("flips", o.flips23)?;
+    st.set_item("edge_removals", o.edge_removals)?;
+    st.set_item("smoothed", o.smoothed)?;
     d.set_item("stats", st)?;
     Ok(d)
 }

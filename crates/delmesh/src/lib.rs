@@ -19,6 +19,7 @@
 pub mod domain;
 pub mod expansion;
 pub mod hilbert;
+pub mod optimize;
 pub mod predicates;
 pub mod protect;
 pub mod refine;
