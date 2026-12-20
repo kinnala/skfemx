@@ -848,8 +848,11 @@ CI:
 * `.github/workflows/tests.yml` runs pytest on Linux, macOS and Windows
   (Python 3.10 and 3.13) with only NumPy and pytest installed. It adds a
   comparison environment (SciPy, scikit-fem master, meshio), the serial build
-  that Pyodide uses (`--no-default-features --features metis`), and
-  `cargo test`.
+  that Pyodide uses (`--no-default-features --features metis,cad`), and
+  `cargo test`. Its `springrep` job checks that `crates/springrep` is the
+  crates.io release plus `crates/springrep/patches/`, file for file
+  (`scripts/vendor_springrep.py --check`), builds the kernel with Pyodide's
+  Rust 1.93 and runs its unit tests and the carried integration tests.
 * `.github/workflows/wheels.yml` builds:
   * native wheels on Linux, macOS and Windows;
   * the Pyodide wheel, tested with NumPy only and with scikit-fem;
@@ -864,6 +867,19 @@ Wheel sizes:
 | Pyodide (`pyemscripten_2026_0_wasm32`) | 375 049 B | 561 915 B | 466 060 B |
 | Linux x86-64 (CPython 3.13) | 1 276 439 B | 1 541 834 B | 942 335 B |
 
+With the springrep kernel (Cargo feature `cad`, on by default), measured on
+Linux x86-64 for the same source tree with and without the feature:
+
+| Wheel | without `cad` | with `cad` |
+|---|---|---|
+| Pyodide (`pyemscripten_2026_0_wasm32`) | 754 561 B | 2 837 251 B |
+| Linux x86-64 (CPython 3.13) | 1 475 508 B | 5 009 098 B |
+
+In Pyodide 314 under Node the larger wheel installs in about 130 ms instead
+of 60 ms, and `import skfemx` takes about 450 ms with either. To build
+without the kernel, turn the feature off:
+`maturin build --release --no-default-features --features parallel,metis`.
+
 ## License
 
 skfemx is a prototype without a license file of its own yet.
@@ -873,8 +889,11 @@ license text is in `LICENSES/scikit-fem-BSD-3-Clause.txt`. The AMD ordering
 in `src/direct/amd.rs` is a port of the AMD module of faer 0.24 (MIT,
 `LICENSES/faer-MIT.txt`), itself a port of SuiteSparse AMD by Timothy A.
 Davis, Patrick R. Amestoy and Iain S. Duff (BSD-3-Clause,
-`LICENSES/SuiteSparse-AMD-BSD-3-Clause.txt`). All files under `LICENSES/` are
-included in the wheels.
+`LICENSES/SuiteSparse-AMD-BSD-3-Clause.txt`). `crates/springrep` is the
+springrep B-rep kernel by Springcraft, Inc. (MIT OR Apache-2.0; skfemx uses
+it under MIT, `LICENSES/springrep-MIT.txt`), vendored from crates.io with the
+patches listed in `crates/springrep/VENDORED.md`. All files under `LICENSES/`
+are included in the wheels.
 
 ## Known limitations
 

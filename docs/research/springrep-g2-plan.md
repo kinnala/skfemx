@@ -10,6 +10,51 @@ names.
 
 Measurements are on springrep 2.5.0, 4 cores, Linux x86_64.
 
+## Progress
+
+| Milestone | Status |
+|---|---|
+| M0 Vendor | done: see [M0 results](#m0-results) |
+| M1–M7 | not started |
+
+### M0 results
+
+* **Layout as planned.** `crates/springrep` is a workspace member with the
+  2.5.0 sources verbatim plus `patches/0001-rust-1.93.patch` (3 sites).
+  `scripts/vendor_springrep.py` writes it, and `--check` proves the copy is
+  the release plus the patches, file for file. skfemx links the kernel
+  under the default Cargo feature `cad`. `src/cad.rs` holds the smoke
+  binding `_core.cad_smoke` and `_core.springrep_version`, tested in
+  `tests/test_cad.py`.
+* **Tests.** With the patch: 1373 unit tests and the 104 tests of the six
+  carried integration files pass. A cold run takes 6 min 43 s in the dev
+  profile (opt-level 1) and 8 min 15 s with `--release`, because the root's
+  thin LTO makes the release build slower; CI uses the dev profile. The
+  skfemx suite passes natively (521 passed) and in Pyodide 314.0.8 under
+  Node (507 passed), with the CAD tests included in both.
+* **Pyodide works.** On `wasm32-unknown-emscripten`, booleans, fillets,
+  `Rays::holds` and tessellation all run on the single thread, with no
+  change beyond the patch.
+* **Size and startup.**
+  * Pyodide wheel: 754 561 → 2 837 251 B (+2.08 MB).
+  * Native Linux wheel: 1.48 → 5.01 MB. Stripping would save about 1.4 MB
+    of the 11.5 MB `.so`, so it is not worth doing.
+  * Install in Pyodide takes about 130 ms instead of 60 ms; `import skfemx`
+    is unchanged at about 450 ms.
+* **Speed.** `cad_smoke` builds the plate, fillets it, classifies 1000
+  points and tessellates: 2.6 ms natively and 5.7 ms in Pyodide at
+  `linear=0.05`; 7.2 ms and 16.1 ms at `linear=0.005`. That is a factor of
+  about 2.2 for wasm.
+* **Platform determinism.** At `linear=0.005` the tessellation has 3598
+  triangles natively, on 1 CPU and on 4 alike, but 3586 in Pyodide. Thread
+  count is not the cause; the platform is, most likely the math library
+  (Emscripten's musl against glibc). Volumes agree to rounding.
+  Consequences: tests must not compare springrep-derived meshes across
+  platforms bit for bit, and G2's determinism promise is per platform
+  (§3.3).
+* **Left for M1.** No Python API beyond the smoke call, and the Workbench
+  is unchanged.
+
 ---
 
 ## 1. What to copy
@@ -313,10 +358,13 @@ Algorithms:
   When the sign is uncertain, evaluate exactly with expansion arithmetic
   (Shewchuk 1997). The power test is the 5×5 lifted determinant with
   `|p|² − w`.
-* **Determinism.** Same input, same mesh, on every platform. Insertion order
-  is fixed, priority ties break on an insertion counter, and iteration never
-  depends on a `HashMap`. This follows skfemx's and springrep's
-  bitwise-reproducibility rule.
+* **Determinism.** Same input, same mesh, on any number of threads.
+  Insertion order is fixed, priority ties break on an insertion counter, and
+  iteration never depends on a `HashMap`. This follows skfemx's and
+  springrep's bitwise-reproducibility rule. Across platforms it holds only
+  for the mesher's own arithmetic: M0 showed that springrep's answers differ
+  between native builds and Pyodide (§M0 results), so a mesh built on
+  springrep geometry can differ too.
 
 Tests:
 
