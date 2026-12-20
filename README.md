@@ -195,7 +195,10 @@ asm = assembly(steel=part, rubber=gasket)   # conformal contact faces between pa
 * Results are cached on the contents of their inputs, so re-running a script
   (as the Workbench does) rebuilds only what changed. `Shape`s pickle.
 * Tetrahedral meshes of shapes, with boundaries tagged by face names, are
-  being developed (`docs/research/springrep-g2-plan.md`).
+  being developed (`docs/research/springrep-g2-plan.md`). Their core,
+  `crates/delmesh`, has exact predicates and a deterministic regular
+  (weighted Delaunay) triangulation: 10⁶ points in about 5 s natively and
+  7 s in Pyodide, with the same cells in both.
 
 ## Line, curved and embedded meshes
 

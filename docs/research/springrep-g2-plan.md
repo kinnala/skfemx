@@ -16,7 +16,8 @@ Measurements are on springrep 2.5.0, 4 cores, Linux x86_64.
 |---|---|
 | M0 Vendor | done: see [M0 results](#m0-results) |
 | M1 CAD API and tab | done: see [M1 results](#m1-results) |
-| M2–M7 | not started |
+| M2 Delaunay core | done: see [M2 results](#m2-results) |
+| M3–M7 | not started |
 
 ### M0 results
 
@@ -109,6 +110,73 @@ Measurements are on springrep 2.5.0, 4 cores, Linux x86_64.
   * Cancel long kernel operations (Stop still restarts the worker).
   * A size-aware default for `surface()`; it is display quality only.
 
+
+### M2 results
+
+`crates/delmesh` is a workspace crate with no dependencies, linked into
+skfemx. It was written from the papers cited in each module.
+
+* **`expansion`.** Shewchuk's error-free transformations (Veltkamp
+  splitting, no fused multiply-add) and expansion sums, scales and
+  products. Two forms: allocating ones for the raw-coordinate fallback, and
+  ones on stack buffers for the fast exact stage.
+* **`predicates`.** `orient3d` and the power test. Each is a
+  floating-point filter, then an exact stage on translated coordinates when
+  the differences are exact (grids, nearby points), then an exact
+  evaluation from the raw coordinates for anything else. The power test is
+  made total by perturbing the weights symbolically, ranked by
+  lexicographic order (Devillers and Teillaud 2011). There is also
+  `orthocenter`.
+* **`hilbert`.** Skilling's Hilbert key (21 bits per axis) and BRIO rounds,
+  using a fixed-seed xorshift generator.
+* **`triangulation`.** Bowyer–Watson over a power-test conflict region,
+  with a stochastic visibility walk and hidden points (redundant
+  insertions, and vertices that a heavy point swallows). Storage is flat:
+  cells, neighbours, generation stamps and a free list. New cells are
+  paired across their facets by sorting. `validate()` checks mutual
+  neighbours, orientations, regularity of every facet and redundancy of
+  every hidden point.
+* **Difference from the plan.** One enclosing tetrahedron, holding a ball
+  of ten times the input's radius, instead of 8 box corners: the corners
+  are co-spherical and would need the degeneracy handling being built.
+  Cells near the input's hull can differ from those of the hull's own
+  Delaunay triangulation; inside, they agree with scipy's (Qhull).
+* **Tests.**
+  * 16 Rust tests: expansions; filter against exact; translated against
+    raw; perturbation antisymmetry; orthocentres; the Hilbert curve's
+    continuity; random points; an 8³ lattice (fully degenerate);
+    independence from insertion order on a lattice; points on a sphere;
+    duplicates and hidden points; weighted protecting balls along a segment
+    keeping their edges; determinism.
+  * `tests/test_delaunay.py` checks:
+    * empty circumspheres;
+    * scipy's interior edges are ours;
+    * volume equal to the enclosing tetrahedron's;
+    * the 4³-cell grid filled;
+    * independence from order;
+    * weights, duplicates and hidden points;
+    * determinism.
+  * CI runs `cargo test -p delmesh` and the benchmark.
+* **Speed.**
+
+  | | native (4 cores, one used) | Pyodide 314 under Node |
+  |---|---|---|
+  | 10⁶ random points | 5.1 s | 7.1 s |
+  | 10⁶ weighted random points | 5.0 s | — |
+  | 50³ lattice (every test degenerate) | 1.9 s | 2.6 s |
+  | 100³ lattice | 17.6 s | — |
+
+  Before the stack-buffer exact stage, the 100³ lattice took 113 s. A power
+  test costs about 33 ns, and point location about 1.3 µs in BRIO order.
+* **Determinism across platforms.** The cells are bit-for-bit identical
+  natively and in Pyodide (SHA-256 of the cell arrays, for random, weighted
+  and lattice inputs). Unlike springrep, the triangulation uses no
+  math-library functions, so §3.3's determinism holds for the triangulation
+  on every platform. Meshes of springrep geometry can still differ, through
+  the kernel's answers.
+* **Binding.** `skfemx._core.regular_triangulation(points, weights=None)`
+  is private, for tests and benchmarks. The mesher (M3) will use the crate
+  from Rust.
 ---
 
 ## 1. What to copy
