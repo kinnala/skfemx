@@ -42,6 +42,7 @@ same numbers (see `tests/test_vs_skfem.py`).
 | Tags | `with_defaults`, `with_boundaries`, `with_subdomains` (predicates, index arrays, boolean masks, oriented facets), `with_paths` (named sets of edges of 3D meshes; predicates, index arrays, oriented with `edges_satisfying(..., tangent=...)`); `m.boundaries`, `m.subdomains`, `m.paths`, `boundary_tags()`, `subdomain_tags()`; tags survive `refined()` (index sets through the child-to-parent maps of the refinement, keeping orientations) |
 | Mesh files | `Mesh.load` / `Mesh.save`, `skfemx.io`: Gmsh `.msh` 2.2 and 4.1, legacy `.vtk`, `.vtu` (read and write, in Rust); see [Mesh files](#mesh-files-gmsh-vtk) |
 | Plotting | `skfemx.visuals.web`: `plot`, `plot3`, `draw`, `m.draw()`, `basis.plot(x)`; see [Plotting](#plotting) |
+| CAD | `skfemx.cad` on the vendored springrep B-rep kernel: profiles, `extrude`, `revolve`, `loft`, primitives, booleans (`+`, `-`, `&`), `fillet`, `chamfer`, `shell`, `offset`, `draft`, rigid and similarity maps, STEP in and out, exact measures, `assembly` (imprinted contacts), faces named by history; see [Programmable CAD](#programmable-cad-skfemxcad) |
 | Elements | `ElementLineP0/P1/P2`, `ElementTriP0/P1/P2`, `ElementQuad0/1/2`, `ElementTetP0/P1/P2`, `ElementHex0/1/2`; high order: `ElementTriP3`, `ElementTriP4`, `ElementTriP(p)`, `ElementTetP(p)`, `ElementLinePp(p)`, `ElementQuadP(p)`, `ElementHexP(p)` (skfemx only); `ElementDG(e)`, `ElementLineP1DG`, `ElementTriP1DG`, `ElementQuad1DG`, `ElementHex1DG`; `ElementTriMini` (`ElementTriP1B`), `ElementTetMini`, `ElementLineMini`, `ElementTriCR`, `ElementTetCR`, `ElementTriCCR` (`ElementTriP2B`), `ElementTetCCR`, `ElementLineBubble`, `ElementTriBubble`, `ElementTetBubble`; H(div)/H(curl) at any order: `ElementTriRT(p)`, `ElementTriBDM(p)`, `ElementTetRT(p)`, `ElementTetBDM(p)`, `ElementQuadRT(p)`, `ElementHexRT(p)`, `ElementTriN(p)`, `ElementTetN(p)`, `ElementTriNedelec2(p)`, `ElementTetNedelec2(p)`, `ElementQuadN(p)`, `ElementHexN(p)`, and scikit-fem's `ElementTriRT1`/`RT2`, `ElementTriBDM1`, `ElementTriN1`/`N2`/`N3`, `ElementTetRT1`, `ElementTetN1`/`N2`, `ElementQuadRT1`, `ElementQuadN1`, `ElementHexRT1`, `ElementHexN1`/`N2` (and the `RT0`/`TetN0` aliases); see [H(div) and H(curl)](#hdiv-and-hcurl-elements) |
 | Vector/mixed | `ElementVector(e)`, `ElementVector(e, dim)` (e.g. 3 components on curves and surfaces in 3D), `ElementComposite(e1, e2, ...)` and `e1 * e2` |
 | Bases | `Basis`/`CellBasis` (`basis.boundary(facets)`, `probes(x)`, `interpolator(y)`), `FacetBasis` (boundary or any facet set; `w.n`; end points of 1D meshes and curves; `find`), `InteriorFacetBasis` (all interior facets by default; `side=0`/`side=1` take the traces of `f2t[0]`/`f2t[1]` at the same points, with the normal of `f2t[0]`, as in scikit-fem; `f2t` is ordered as scikit-fem's: side 0 is the element where the facet comes first in the local-facet-major order of `t2f`), `EdgeBasis` (edges of 3D meshes, e.g. along a path: `w.t`, `w.h` = edge length), `intorder=`; `b0 @ b1` (same DOFs, forms `(u1, u2, v1, v2, w)`, e.g. both sides of the interior facets) and `b0 * b1` (stacked DOFs) |
@@ -154,6 +155,47 @@ plot(*m.boundary_tags())                  # boundaries by tag (3D: facets)
   and exact clipping in 3D.
 * `skfemx.visuals.data.sample(...)` returns the sampled `VisData`, which can
   be saved as VTU (`.save`) or turned into a mesh (`.to_mesh()`).
+
+## Programmable CAD (`skfemx.cad`)
+
+`skfemx.cad` builds exact solids (boundary representations) with the
+[springrep](https://github.com/springcraft-ai/springrep) kernel, which is
+vendored in `crates/springrep` and compiled into skfemx (Cargo feature `cad`,
+on by default; also in Pyodide). Every face carries the names of the
+operations that made it, `"feature.face"`, and later operations pick faces
+and edges by these names.
+
+```python
+from skfemx.cad import *
+
+plate = extrude(rect(60, 40), 8, name="plate")              # faces plate.start/end/u_min/…
+bore = extrude(circle(12), 10, plane=XY.offset(-1), name="bore")
+part = (plate - bore).fillet(("plate.end", "bore.side"), 1.5, name="round")
+
+part.volume, part.area, part.centroid, part.inertia          # exact, from the geometry
+part.names()            # ['bore.side', 'plate.end', …, 'round.round_0']
+part.faces("plate.v_*") # face indices by name (fnmatch patterns)
+part.save("part.step"); read_step("part.step")
+part.surface()          # MeshTri in 3D; subdomains are the face names
+part.show()             # coloured by face; hover shows the names
+asm = assembly(steel=part, rubber=gasket)   # conformal contact faces between parts
+```
+
+* Profiles: `rect`, `circle`, `polygon`, `spline`, `Profile.from_segments`
+  with `line` and `arc`; `outline - hole` adds holes. Planes: `XY`, `YZ`,
+  `XZ`, `Plane(origin, normal, xdir)`, `.offset(d)`.
+* Solids: `extrude`, `revolve`, `loft`, `box`, `cylinder`, `sphere`,
+  `cone`, `torus`, `ellipsoid`; `union`, `difference`, `intersection` (also
+  `+`, `-`, `&`); `fillet`, `chamfer`, `shell`, `offset`, `draft`; `moved`,
+  `rotated`, `mirrored`, `scaled`.
+* Angles are in degrees. Lengths are in model units; the kernel's
+  tolerances suit parts from millimetres to metres in size.
+* Failures raise `CadError` with the kernel's message; every result is a
+  valid solid (`check()` lists the validity checker's findings).
+* Results are cached on the contents of their inputs, so re-running a script
+  (as the Workbench does) rebuilds only what changed. `Shape`s pickle.
+* Tetrahedral meshes of shapes, with boundaries tagged by face names, are
+  being developed (`docs/research/springrep-g2-plan.md`).
 
 ## Line, curved and embedded meshes
 
@@ -488,12 +530,21 @@ python -m skfemx.workbench                  # serve it and open the browser
 ```
 
 * At startup only Pyodide, NumPy and the skfemx wheel are downloaded:
-  17.7 MB, measured in Chromium. The previous version (`skfemx-demo`) also
+  21.5 MB, measured in Chromium with `web/workbench/e2e.mjs` (17.7 MB before
+  the CAD kernel was linked in). The previous version (`skfemx-demo`) also
   loaded SciPy, scikit-fem and meshio for the viewer and mesh I/O, about
   33.5 MB.
 * Mesh files can be uploaded or dropped on the page and read with
   `Mesh.load`. Files that scripts write are listed for download.
 * Examples include two that read bundled Gmsh meshes and write VTU and VTK.
+* **Geometry and Analysis tabs.** The Geometry tab holds a CAD script
+  (`skfemx.cad`); Run there executes it alone and shows the shapes it
+  leaves, coloured by face. From the Analysis tab, Run executes the Geometry
+  script first, then the Analysis script, in one namespace. Clicking a face
+  inserts its name at the cursor. A script with `# %% geometry` and
+  `# %% analysis` lines (as the CAD examples have) fills both tabs when
+  opened; as a file it runs unchanged. STEP files can be uploaded and read
+  with `read_step`.
 * `plot(...).show()` displays the plot in the viewer pane.
 * A script that imports `skfem` installs SciPy and scikit-fem on demand.
 

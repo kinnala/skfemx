@@ -15,7 +15,8 @@ Measurements are on springrep 2.5.0, 4 cores, Linux x86_64.
 | Milestone | Status |
 |---|---|
 | M0 Vendor | done: see [M0 results](#m0-results) |
-| M1–M7 | not started |
+| M1 CAD API and tab | done: see [M1 results](#m1-results) |
+| M2–M7 | not started |
 
 ### M0 results
 
@@ -54,6 +55,59 @@ Measurements are on springrep 2.5.0, 4 cores, Linux x86_64.
   (§3.3).
 * **Left for M1.** No Python API beyond the smoke call, and the Workbench
   is unchanged.
+
+### M1 results
+
+* **Bindings** (`src/cad.rs`). They differ from the plan in two ways:
+  * There are no `PyProfile` or `PyFrame` classes. Profiles cross as plain
+    data (loops of `(kind, numbers, name)`) and planes as
+    `(origin, normal, xdir)`, which keeps the Python side hashable for the
+    cache.
+  * One `Brep` class holds the solid. It provides names, measures, the
+    checker, tessellation, edge polylines, point classification, rigid and
+    similarity maps, STEP, springrep's codec (pickling) and a digest.
+
+  Thin `cad_*` functions cover sweeps, loft, primitives, booleans, blends,
+  shell, offset, draft, imprint and STEP read. Kernel errors raise
+  `skfemx.cad.CadError`.
+* **Python API** (`skfemx.cad`, README "Programmable CAD"):
+  * Planes (`XY`, `YZ`, `XZ`) and profiles (`rect`, `circle`, `polygon`,
+    `spline`, `line`/`arc` segments; `a - b` adds a hole).
+  * `Shape`, with operators, `faces(pattern)`, features, placement,
+    `surface()`, `plot()` and `show()`.
+  * `assembly()`.
+  * An LRU cache keyed on the contents of the inputs.
+  * Angles are in degrees.
+* **Viewer** (`viewer.js`). `meta.labels` turns a field's values into names
+  in the hover readout and the info box, `meta.summary` replaces the element
+  count, and `options.onpick` reports a click that does not drag.
+* **Workbench.** These parts follow the plan:
+  * Geometry and Analysis tabs over one editor and one namespace. Run
+    executes Geometry alone in its tab, and Geometry then Analysis from
+    Analysis.
+  * CAD shapes and assemblies in the plot menu; the last one is shown in the
+    Geometry tab.
+  * Clicking a face inserts its first name, quoted, at the cursor.
+  * Errors switch to their tab.
+  * Cells: `# %% geometry` and `# %% analysis` lines split an opened script.
+  * STEP uploads, read with `read_step`.
+  * Examples `10_cad_bracket`, `11_cad_flanged_tube` and `12_cad_assembly`.
+* **Tests.**
+  * `tests/test_cad.py`: 26 tests. They compare volumes with closed forms
+    (offset box, shell, washer, booleans, primitives, slot), check names
+    after booleans, fillets and chamfers, the STEP round trip, imprint
+    contacts and splits, the surface's tags and watertightness, area per
+    face, the cache, pickling and errors.
+  * `tests/test_workbench.py`: the CAD examples split into two tabs, and
+    errors name their tab.
+  * `e2e.mjs` covers the tabs, the run modes, picking and the error routing
+    in headless Chromium. All of these pass natively and in Pyodide.
+* **Size.** The bindings pull in more of the kernel (loft, edit, STEP
+  read): the Pyodide wheel grows from 2.84 MB at M0 to 3.46 MB.
+* **Not done.**
+  * Draw feature edges in the viewer (`Shape.edges()` returns them).
+  * Cancel long kernel operations (Stop still restarts the worker).
+  * A size-aware default for `surface()`; it is display quality only.
 
 ---
 
