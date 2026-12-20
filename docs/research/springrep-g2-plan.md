@@ -1,0 +1,537 @@
+# Plan: vendored springrep and a Delaunay-refinement tet mesher (G2)
+
+This is the follow-up to [springrep-cad-meshing.md](springrep-cad-meshing.md).
+The decisions it builds on are: copy springrep into this repository, offer
+programmable CAD from Python and in the Workbench, and turn B-reps into
+`MeshTet`/`MeshTet2` meshes with G2. G2 is a clean-room Delaunay refinement
+mesher. It asks the exact geometry questions directly, protects sharp
+features with weighted points (protecting balls), and gets tags from face
+names.
+
+Measurements are on springrep 2.5.0, 4 cores, Linux x86_64.
+
+---
+
+## 1. What to copy
+
+### 1.1 springrep's modules depend on each other heavily
+
+Ignoring test code, `src/` is 156k lines. The main modules all import from
+each other:
+
+| module | lines | imports from |
+|---|---|---|
+| blend | 44.6k | boolean, check, distance, edit, geom, loft, measure, mesh, pick, primitive, profile, rays, sew, step, sweep, topo |
+| sweep | 21.7k | blend, boolean, check, geom, loft, measure, mesh, primitive, profile, rays, sew, step, topo |
+| boolean | 19.5k | check, codec, edit, geom, measure, mesh, profile, rays, sweep, topo |
+| step | 12.6k | boolean, check, edit, geom, measure, mesh, primitive, sew, topo |
+| edit | 12.5k | blend, boolean, check, geom, loft, measure, mesh, pick, primitive, profile, rays, sheet, step, sweep, topo |
+| geom | 12.0k | loft, mesh, profile, sweep |
+| topo | 3.6k | boolean, check, codec, distance, edit, geom, measure, mesh, rays, step |
+| mesh, rays, distance, measure, check, … | 2–5k each | most of the above |
+
+I tried removing modules and compiling what was left:
+
+| removed | result |
+|---|---|
+| `draw`, `overlap`, `probe` | builds cleanly (about 2.6k lines saved) |
+| plus `sheet` | 2 unresolved imports (`measure::section` builds sections by thickening a sheet) |
+| plus `step` | 4 (`edit::affine`, `sew`, `step` types used in `topo`) |
+| plus `blend` | 10, then more type errors behind them (`edit` draft and rounded, `pick`, `sweep::solid`) |
+
+Cutting out fillets, STEP or edit operations means rewriting code across
+the kernel. These are also features users of a CAD tab will expect. So
+**the relevant part is all of `src/`**. Every edit to the copy is one more
+local patch to maintain against upstream.
+
+### 1.2 Recommendation
+
+Copy `src/` and `build.rs` verbatim, including the unit tests (`tests.rs`
+files and inline `#[cfg(test)]` modules, about 26k lines, plus the 244 kB of
+STEP fixtures under `src/step/fixtures`). Also copy `README.md`, because
+`lib.rs` includes it as the crate's docs, plus `clippy.toml` and both licence
+files. Skip the integration tests (`tests/`: 47k lines and 2.9 MB of
+fixtures), except a small selected subset (§1.5).
+
+On this machine the unit tests ran as **1373 passed, 3 ignored, in 116 s**,
+or 3 min 55 s including the release test build. That is affordable in CI and
+is the safety net for the local patches.
+
+Optionally drop `draw` and `overlap`, which nothing else imports: delete one
+line each from `lib.rs` and `ctx/mod.rs`. This saves little and adds a patch,
+so I'd keep them.
+
+### 1.3 Layout: a Cargo workspace
+
+The root crate stays `skfemx` (the PyO3 `_core`), with two new crates
+beside it.
+
+```text
+Cargo.toml                      [workspace] members = ["crates/*"]; skfemx gains feature "cad"
+crates/
+  springrep/                    vendored kernel, edition 2024, no dependencies
+    Cargo.toml                  name = "springrep", version = "2.5.0", license = "MIT OR Apache-2.0"
+    build.rs  src/  README.md  clippy.toml  LICENSE-MIT  LICENSE-APACHE
+    VENDORED.md                 upstream version, crates.io sha256, list of patches
+    patches/0001-rust-1.93.patch
+  delmesh/                      the G2 mesher (pure Rust, no PyO3)
+    Cargo.toml                  deps: springrep (optional feature "springrep", default on)
+    src/…                       see §3.1
+src/cad.rs                      PyO3 bindings: Shape, Profile, assembly, mesh()
+python/skfemx/cad/__init__.py   the Python API
+LICENSES/springrep-MIT.txt
+scripts/vendor_springrep.py     download, check, extract, patch, test
+```
+
+Why separate crates rather than files under `src/`:
+
+* springrep uses edition 2024 and its own clippy rules (it bans
+  `std::collections::HashMap` because iteration order would break its
+  determinism).
+* The kernel compiles once and is cached: its release build takes about
+  1.5 min, and edits to skfemx do not rebuild it.
+* `cargo test -p springrep` and `cargo test -p delmesh` run without
+  Python.
+* Keeping the kernel in its own directory makes diffing against upstream
+  easy.
+
+In the root `Cargo.toml`:
+
+```toml
+[features]
+default = ["parallel", "metis", "cad"]
+cad = ["dep:springrep", "dep:delmesh"]
+
+[dependencies]
+springrep = { path = "crates/springrep", optional = true }
+delmesh   = { path = "crates/delmesh", optional = true }
+```
+
+The CI "serial" job builds with `--no-default-features --features metis`, so
+it needs `,cad` added to keep the CAD tests running there.
+
+### 1.4 Patches
+
+`0001-rust-1.93.patch` rewrites the three constructs that keep the crate off
+Pyodide 314's Rust 1.93:
+
+| file | construct | rewrite |
+|---|---|---|
+| `src/edit/near.rs:999` | `if let` guard in a `match` | nested `if let` inside the arm |
+| `src/edit/near.rs:1075` | `slice::array_windows` | `windows(2)` with `[a, b]` destructuring |
+| `src/ctx/context.rs:135` | `AtomicU64::try_update` | `fetch_update` (stable for a long time) |
+
+Run `cargo +1.93.0 check -p springrep` in CI so new upstream code using
+newer features gets caught at upgrade time.
+
+Nothing else is patched at the start. The mesher uses springrep's **public**
+API only (§3.2), so no `pub(crate)` items need opening up. The one possible exception is the face test `Outline::locate`, if fast projections need it.
+
+### 1.5 Sync policy
+
+`scripts/vendor_springrep.py VERSION` does the following:
+
+1. Downloads `springrep-VERSION.crate` from crates.io and checks its sha256
+   against the crates.io index.
+2. Replaces `crates/springrep/{src,build.rs,README.md,clippy.toml,LICENSE-*}`.
+3. Applies `patches/*.patch` and rewrites `VENDORED.md`.
+4. Runs `cargo test -p springrep --release`, `cargo +1.93.0 check -p springrep`
+   and the CAD tests.
+
+Upstream released 12 versions in 31 days, with API changes. Upgrade
+deliberately (for a needed fix or feature), never automatically. Each upgrade
+is one PR containing only the vendoring diff.
+
+Integration tests worth carrying, as `crates/springrep/tests/` with their
+fixtures: `imprint`, `classify`, `nearest`, `distance`, `booleans`,
+`history`. These cover exactly the APIs the mesher and the tags rely on.
+
+### 1.6 Checks before anything else
+
+* **Emscripten target.** `wasm32-unknown-unknown` checks cleanly, but
+  `wasm32-unknown-emscripten` (what Pyodide uses) has never been tried. With
+  no threads, `available_parallelism()` should fail on Emscripten, so
+  `threads::spread` would use one thread and never spawn. Confirm that with
+  a real Pyodide build that runs a boolean, a fillet, `Rays::holds` and
+  `tessellate`.
+* **Wheel size and startup.** Linking the kernel adds an estimated
+  2.5–3 MB gzipped to every Workbench start (17.7 MB today). Measure it.
+  If it is too much, the same crates can later produce a second wheel. The
+  code layout above does not change for that.
+
+---
+
+## 2. The Python API and the Workbench (before the mesher)
+
+This work runs in parallel with §3. Bindings in `src/cad.rs`:
+
+* `PyShape` holds an `Arc<springrep::topo::Brep>` and is immutable.
+* `PyProfile` and `PyFrame`.
+* Free functions for profiles, sweeps, primitives, booleans, blends,
+  `shell`, `draft`, `imprint`, STEP, `measure`, `tessellate`.
+* Every springrep `Error` becomes a Python exception carrying springrep's
+  message.
+
+Python side (`python/skfemx/cad/__init__.py`):
+
+```python
+from skfemx.cad import *
+
+plate = extrude(rect(60, 40), 8, name="plate")
+bore  = extrude(circle(d=12), 10, at=(0, 0, -1), name="bore")
+part  = (plate - bore).fillet(("plate.end", "bore.side"), 1.5, name="round")
+part.volume, part.area, part.bbox, part.names()     # ['bore.side', 'plate.end', …]
+part.save("part.step"); Shape.load("part.step")
+part.surface()          # MeshTri with 3 coordinates, subdomains = face names (for viewing)
+part.show()             # plot in the viewer, coloured by face
+
+asm = assembly(steel=part, rubber=gasket)           # boolean.imprint, conformal contacts
+```
+
+* **Memo cache.** Each operation is memoised in the worker on a hash of its
+  inputs and arguments, so re-running an edited Geometry script only
+  recomputes what changed.
+* **Geometry tab.** Two editors share one Pyodide namespace: the *Geometry*
+  editor publishes `model`, and the *Analysis* editor uses it.
+* **Picking.** The viewer already picks (`pick(px, py)` in
+  `visuals/web/viewer.js`). Extend it to return the picked cell, map that to
+  its face names, and send a message that inserts `"bore.side"` at the
+  Analysis editor's cursor.
+* **STEP files.** Add `.step`/`.stp` to the existing upload and drop flow.
+
+Exit criteria:
+
+* `tests/test_cad.py` passes: volumes against closed forms, names after
+  booleans and fillets, a STEP round trip, imprint contacts.
+* The bracket example runs in the Workbench.
+
+---
+
+## 3. G2: Delaunay refinement driven by the exact geometry
+
+### 3.1 `crates/delmesh` modules
+
+```text
+predicates.rs   orient3d, insphere, power test (orient4d of lifted points), each with a float
+                filter and an exact fallback on Shewchuk's expansion arithmetic (public domain)
+triangulation.rs  3D regular (weighted Delaunay) triangulation: flat arrays, Bowyer-Watson, walks,
+                hidden points, symbolic perturbation
+domain.rs       trait Domain: the questions the mesher asks about the geometry
+cad.rs          impl Domain for springrep (feature "springrep")
+implicit.rs     impl Domain for analytic shapes (ball, torus, box, unions): tests and references
+features.rs     feature graph: patches, curves, corners; protecting balls
+complex.rs      which cells are in the domain (with labels), restricted facets with their patch,
+                each vertex's dimension and index
+refine.rs       the refinement loop: queues, criteria, encroachment, caps, cancellation
+extract.rs      plain tet mesh: p, t, boundary triangles and patches, feature segments, labels
+optimize.rs     quality measures, boundary-constrained smoothing, flips, edge removal
+curved.rs       P2 nodes on the exact geometry, Jacobian checks
+report.rs       counts, quality histogram, timings
+```
+
+### 3.2 The `Domain` trait and the springrep implementation
+
+```rust
+pub trait Domain {
+    fn bbox(&self) -> Aabb;
+    /// Subdomain label of p: 0 outside, 1..=n for the parts.
+    fn label(&self, p: [f64; 3]) -> u32;
+    /// Crossings of the segment a→b with the boundary: (point, patch).
+    fn crossings(&self, a: [f64; 3], b: [f64; 3], out: &mut Vec<Crossing>);
+    /// Patches (surface pieces), curves (feature edges), corners, and how they meet.
+    fn features(&self) -> &FeatureGraph;
+    fn curve_eval(&self, c: CurveId, t: f64) -> ([f64; 3], [f64; 3]);   // point, tangent
+    fn curve_project(&self, c: CurveId, p: [f64; 3], hint: f64) -> f64;
+    fn patch_project(&self, s: PatchId, p: [f64; 3], hint: Option<[f64; 2]>) -> ([f64; 3], [f64; 2], [f64; 3]);
+    fn seeds(&self, s: PatchId, out: &mut Vec<[f64; 3]>);              // a few points on each patch
+}
+```
+
+Each method maps onto springrep's public API (all checked in 2.5.0):
+
+| trait method | springrep |
+|---|---|
+| `label` | `rays::Rays::holds(p)` for each part of an imprinted assembly (one `Rays` per part, built once per `mesh()` call). Natively about 2.4 µs per point. |
+| `crossings` | `Rays::cast(o, d, range)` returns a `Hit { t, point, face, normal, on_edge }`. Map `face` to its patch. For `on_edge`, use the incident patches. |
+| `features` | built from `Brep::face_ids`, `edge_ids`, `vertex_ids`, `edge(e).{curve, range, start, end}`, `edge_uses(e)` → `coedge_face`, and `face(f).names` |
+| `curve_*` | `Curve::d1`, `Curve::project(p, t0, t1)` |
+| `patch_project` | Exact: `distance::Nearest::of(b, &Selection::faces(patch faces)).to(p)` gives the closest point on the trimmed faces. Fast path: `Surface::project_near_at(p, hint)` → (uv, point, normal) for points well inside a face. The face test springrep uses internally (`Outline::locate`) is private; making it public would be the first candidate for a local patch, if the fast path needs it. |
+| `seeds` | vertices of `mesh::tessellate` (coarse), per face |
+| sizes and curvature | `measure::curvature(b, p)`, `measure::bbox`, `probe::thin_places` (optional) |
+
+`Rays<'a>` borrows the `Brep` and is not `Send`, so the springrep domain lives
+inside the `mesh()` call and the mesher is single-threaded. That is the only
+option on Pyodide anyway. Native parallelism would come later, with
+one `Rays` per thread.
+
+**Patches and features.**
+
+1. **Patches.** Merge faces into *patches* across edges that are neither
+   name boundaries nor creases. Two faces join when they carry the same set
+   of names **and** meet smoothly (dihedral turn below `feature_angle`,
+   default 15°). This avoids protecting edges between pieces of one surface,
+   for example where a boolean split a face.
+2. **Feature curves.** Every edge between different patches is a feature
+   curve, and so is every edge with more than two faces (imprint contacts).
+   Seams (a face meeting itself) and poles (edges with no curve) are not
+   features.
+3. **Corners.** Endpoints of feature curves where the curve is not continued
+   smoothly by exactly one other feature curve.
+
+Patch names are the face names. A face with no name gets `face<id>`.
+
+### 3.3 The weighted Delaunay core
+
+Data layout:
+
+* `cells: Vec<[u32; 4]>` (positively oriented), `nbr: Vec<[u32; 4]>` (the
+  neighbour opposite each vertex).
+* `gen: Vec<u32>`: generation stamps that let queue entries detect dead
+  cells.
+* A free list for dead cells.
+* Per vertex: `point`, `weight`, `vcell`, `dim` (0 corner, 1 curve,
+  2 patch, 3 volume) and `index` (`CornerId`, `CurveId` or `PatchId`).
+* **No infinite vertex.** Eight weight-0 points on a box five times the
+  domain's diameter enclose everything, so every facet has a finite dual
+  segment. Cells touching them are outside the domain (label 0).
+
+Algorithms:
+
+* **Insertion.** Bowyer–Watson. Locate the point with a remembering
+  stochastic visibility walk (Devillers, Pion and Teillaud 2002) from a
+  hint cell. Grow the conflict region by power tests with a breadth-first
+  search, then re-star it. If the point lies inside an existing ball with
+  more power, it is *hidden*: record it and do not insert.
+* **Degeneracies.** Symbolic perturbation of the power test by vertex index
+  (Devillers and Teillaud 2011, *Perturbations for Delaunay and weighted
+  Delaunay 3D triangulations*), so co-spherical inputs such as lattices,
+  boxes and symmetric CAD always give a valid triangulation.
+* **Order.** Batch insertions (protecting balls, seeds) go in BRIO order
+  with a Hilbert sort inside each round (Amenta, Choi and Rote 2003).
+  Refinement points use the offending cell as the walk hint.
+* **Predicates.** Float evaluation with a static or semi-static error bound.
+  When the sign is uncertain, evaluate exactly with expansion arithmetic
+  (Shewchuk 1997). The power test is the 5×5 lifted determinant with
+  `|p|² − w`.
+* **Determinism.** Same input, same mesh, on every platform. Insertion order
+  is fixed, priority ties break on an insertion counter, and iteration never
+  depends on a `HashMap`. This follows skfemx's and springrep's
+  bitwise-reproducibility rule.
+
+Tests:
+
+* random points, lattices, points on a sphere, coincident points (hidden);
+* checks of local regularity on every facet, Euler characteristic, and
+  total volume equal to the bounding hull;
+* a benchmark of 10⁶ random points natively and in Pyodide.
+
+### 3.4 Protecting balls along features
+
+Specification, from Cheng, Dey and Shewchuk 2012 (*Delaunay Mesh
+Generation*, the chapters on piecewise smooth complexes), Dey and Levine
+2009 (DelPSC) and Jamin et al. 2015 (CGALmesh). Only the papers are used,
+not CGAL's code.
+
+1. **Corners.** Radius `r_v = min(size(v), ½·d(v, non-incident features), ⅓·length of each incident curve)`.
+   The distance comes from `distance::Nearest` over the non-incident edges.
+2. **Curves.** Walk each curve by arc length from corner ball to corner
+   ball. Place centres on the curve with `r = min(size(x), local feature size)`
+   so that:
+   * consecutive balls overlap;
+   * the arc between two consecutive centres stays inside their union;
+   * no centre lies inside another ball.
+
+   The length comes from integrating `|Curve::d1|` with Gauss rules.
+3. **Disjointness.** A box tree over all balls finds non-adjacent pairs that
+   intersect, whether on the same curve or on different ones. Shrink and
+   split the larger ball of each such pair, and repeat until none are left.
+4. **Insertion.** Insert every ball as a weighted point with `w = r²`,
+   `dim` 0 or 1. Then insert the seeds as patch points (`dim` 2, weight 0).
+5. **Check after refinement.** Every pair of consecutive centres must be a
+   Delaunay edge. If one is not, split the balls of that pair and resume
+   refinement locally. The chains of these edges become the mesh's feature
+   segments, and later `m.paths`.
+
+### 3.5 Refinement
+
+A facet is **restricted** if its dual segment (between the orthocentres of
+its two cells) crosses the boundary, or joins cells with different labels.
+The crossing point `c` is its *surface centre*, and `c` lies on a patch `s`.
+Results are cached per `(cell, facet)` with generation stamps, so a facet is
+tested once while it lives.
+
+Two queues are processed until empty, facets before cells:
+
+| | Criterion (user parameter, default) | Action |
+|---|---|---|
+| **Facet** | topology: every vertex lies on `s` or on a curve or corner of `s` | insert `c` |
+| | several crossings on different patches | insert the crossing farthest from the vertices |
+| | size: surface ball radius `> facet_size(s)` (default `h`) | insert `c` |
+| | shape: smallest angle `< facet_angle` (default 25°) | insert `c` |
+| | approximation: facet circumcentre farther than `facet_distance` from `c` (default `h/10`) | insert `c` |
+| | manifold: an edge with ≠ 2 restricted facets on its patch, or a vertex whose restricted facets do not form a disc | insert `c` of the largest such facet |
+| **Cell** (label ≠ 0) | radius–edge ratio `> radius_edge` (default 2) | insert the orthocentre `o` |
+| | circumradius `> cell_size(label)` (default `h`) | insert the orthocentre `o` |
+
+Rules for the cell action:
+
+* **Encroachment.** If `o` lies inside a restricted facet's surface ball,
+  refine that facet instead (Oudot, Rineau and Yvinec 2005).
+* **Protecting balls.** If `o` or `c` falls inside a protecting ball, do not
+  insert it. If the triggering criterion is topology or manifold, split that
+  ball instead. Otherwise accept the element. Quality near features at small
+  input angles is not guaranteed by the theory either.
+
+Safeguards:
+
+* A vertex cap (default 2·10⁶) and a minimum size (1e-6 of the diameter)
+  turn into a clear error, never a hang.
+* A cancellation closure is polled every N insertions. The Workbench uses it
+  through a `SharedArrayBuffer` when the page is cross-origin isolated, and
+  otherwise terminates the worker.
+
+Sizes are per patch (`facet_size={"bore.side": 0.4}`), per subdomain
+(`cell_size={"rubber": 1.0}`) and global (`h`). Curvature comes for free from
+the approximation criterion, and Delaunay refinement grades the sizes on its
+own. A smooth size field `h(x)` (curvature and thickness from springrep,
+Lipschitz gradation) can be added later behind the same queues.
+
+Expected cost: each new cell or facet costs one `label` or one `crossings`
+query. Mesh size and the oracle dominate: about 3 µs per query natively and
+perhaps 2–4× that in wasm. Real numbers come in M3.
+
+### 3.6 Extraction and tags
+
+* **Tetrahedra.** Cells with label ≠ 0, renumbered, oriented positively. The
+  orthocentre's label is the subdomain.
+* **Boundary.** Restricted facets give triangles, each with its patch.
+  Facets between labels `a` and `b` are interfaces, tagged `"a|b"`. Check
+  that the boundary of the extracted tets is exactly the set of restricted
+  facets. A mismatch is a refinement bug, so assert it in tests.
+* **skfemx tags.** Build `MeshTet(p, t)`. Turn the triangles into facet
+  indices with the existing `find_facets` (`src/lib.rs:242`), then call
+  `with_boundaries({name: facets for every name of the patch})`. A facet
+  can be in several boundaries, because a face can carry several names.
+  Call `with_subdomains({part name: elements})`. The feature segments become
+  edge indices through `find_edges` (`src/lib.rs:226`), named
+  `"plate.end|bore.side"`, and go to `with_paths`.
+
+### 3.7 Optimisation of the extracted mesh
+
+The extracted mesh is no longer Delaunay. Improve it with operations that
+need neither weights nor vertex removal from a weighted triangulation
+(Klingner and Shewchuk 2007, *Aggressive tetrahedral mesh improvement*;
+Shewchuk 2002 on edge removal; Freitag and Ollivier-Gooch 1997):
+
+* **Quality measure.** The smallest sine of the dihedral angles, or the mean
+  ratio (Liu and Joe 1994). The objective is to raise the worst element in
+  each cavity.
+* **Smoothing.** Interior vertices move freely (a nonsmooth max–min
+  optimisation, or ODT as in Chen and Xu 2004). Patch vertices move in the
+  tangent plane and are projected back with `patch_project`. Curve
+  vertices slide with `curve_project`. Corners stay fixed.
+* **Topology.** 2-3 and 3-2 flips, edge removal and multi-face removal, never
+  across a boundary or interface facet.
+* **Determinism.** Passes run in a fixed order and stop when the worst
+  quality no longer improves.
+* **Report.** Minimum and maximum dihedral angle, a histogram, counts per
+  tag, and timings, attached to the mesh as `m.mesh_report`.
+
+### 3.8 P2 geometry (`MeshTet2`)
+
+1. **Midpoints.**
+   * An edge whose two vertices lie on patch `s` (including that patch's
+     curves and corners) and that belongs to a boundary facet of `s`:
+     project its midpoint onto `s`, using hint uv values stored on the
+     vertices.
+   * An edge along a feature: project onto the curve.
+   * An interior edge: straight midpoint.
+2. **Validity.** Check the Jacobian determinant of each curved tet with
+   Bernstein coefficients (Johnen, Remacle and Geuzaine 2013), which bounds
+   it from below over the whole element. Where it is not positive, first
+   reduce that element's boundary displacement, then try the optional
+   relaxation. The relaxation solves a P2 linear-elasticity problem with
+   skfemx itself, with the boundary displacement as Dirichlet data
+   (Persson and Peraire 2009). It is written in Python on top of the mesh.
+3. **Output.** 10-node connectivity in skfemx's local P2 order, then
+   `MeshTet2(doflocs, t10)`, which `_QuadraticMesh` already accepts. The
+   tags are shared with the linear mesh.
+
+### 3.9 The Python API
+
+```python
+m = part.mesh(h=2.0)                                  # MeshTet (lazy, like every skfemx mesh)
+m = part.mesh(h=2.0, order=2,                         # MeshTet2 on the exact geometry
+              facet_size={"bore.side": 0.4}, facet_distance=0.05,
+              facet_angle=25, radius_edge=2.0, feature_angle=15,
+              optimize=True, max_vertices=2_000_000)
+m.boundaries["bore.side"], m.boundaries["plate.start"]
+m.paths["plate.end|bore.side"]
+asm.mesh(h=1.0).subdomains["steel"], .boundaries["steel|rubber"]
+m.mesh_report                                        # quality, counts, timings
+```
+
+For tests, `delmesh` also exposes analytic domains with the same options:
+`MeshTet.init_implicit("ball" | "torus" | …, h=…)`.
+
+---
+
+## 4. Milestones
+
+| | What | Exit criteria | Estimate |
+|---|---|---|---|
+| **M0** Vendor | workspace, `crates/springrep` with the Rust 1.93 patch, licences, `vendor_springrep.py`, CI (`cargo test -p springrep --release`, `cargo +1.93.0 check`), Pyodide build | Native and Pyodide wheels build. A PyO3 smoke call (extrude, fillet, `Rays::holds`, `tessellate`) passes in CPython and in `scripts/pyodide_test.mjs`. Wheel size and startup measured. | 2–4 days |
+| **M1** CAD API and tab | §2 | `tests/test_cad.py`; bracket and flanged-tube examples in the Workbench; face picking inserts names | 1–2 weeks |
+| **M2** Delaunay core | §3.3 | regularity and Euler checks on random, lattice and spherical sets; 10⁶ points benchmarked natively and in Pyodide; deterministic | 2–3 weeks |
+| **M3** G2 on smooth domains | `Domain`, implicit and springrep sphere and torus, §3.5 without features, §3.6 | ball: boundary is a closed manifold, volume error O(h²) against 4π/3, `MeshTet.init_ball` as reference; springrep sphere and torus; Poisson on the ball converges at the P1 rate | 2 weeks |
+| **M4** Features | §3.2 patches, curves and corners; §3.4; facet topology criterion; paths | box, plate with filleted bore, bracket, flanged tube, cone apex, a thin wall: every face name present; area per tag equals `measure::area(face)` to O(h²); a P1 patch test on each part | 2–3 weeks |
+| **M5** Optimisation | §3.7 | min dihedral ≥ 10° on the whole suite and ≥ 15° on smooth parts; histograms in the report | 1–2 weeks |
+| **M6** Assemblies and P2 | imprint labels, interfaces, §3.8 | two-material conductivity with a known interface solution; P2 on the ball: L2 error O(h³), against O(h²) with straight sides; no negative Jacobians on the suite | 1–2 weeks |
+| **M7** Workbench meshing | Mesh button, preview with clipping, quality histogram, cancellation, timings in Pyodide | end-to-end CAD → mesh → elasticity example in the Workbench | 1 week |
+
+The total is about 3–4 months of focused work. Each milestone fits in one or
+two PRs.
+
+M2 and M3 depend only on the implicit domains, so they can start before M1
+is finished.
+
+### Test suite
+
+`crates/delmesh/tests/` and `tests/test_meshgen.py`:
+
+* **Invariants on every mesh.** Positive volumes; a watertight, manifold
+  boundary; boundary = restricted facets; every tag non-empty; total volume
+  ≈ `measure::volume` (or the closed form); determinism (two runs give
+  identical bytes).
+* **Geometry suite.** Ball, torus, box, cylinder, cone (apex),
+  bored-and-filleted plate, bracket, flanged tube, a thin-walled shell, a
+  two-part imprint, and one imported STEP part.
+* **Convergence.** P1 and P2 Poisson and elasticity on the ball and the
+  plate, run through skfemx.
+* **Reference.** Optionally, Gmsh as a black-box comparison (quality
+  histograms only), in the `compare` CI job.
+
+---
+
+## 5. Risks
+
+| Risk | Mitigation |
+|---|---|
+| Robustness of weighted Delaunay (predicates, degeneracies, hidden points) | Exact fallback and symbolic perturbation from the start; adversarial tests in M2 before any meshing |
+| Protection at small input angles and at imprint contacts with four faces | Ball-splitting loop, the facet topology criterion, and accepting lower quality near such features; cone apex and contact cases in the suite |
+| Oracle consistency (a crossing exactly on an edge, grazing rays, `holds` near the surface) | Use `on_edge` patch sets. If the labels differ but no crossing is found, bisect with `label` and take the patch from `distance::Nearest` |
+| Oracle cost in Pyodide | Per-facet result cache; skip casts for facets whose dual segment's box is far from the boundary box tree; measure in M3 |
+| Upstream churn and a diverging copy | Verbatim copy with one small patch; deliberate upgrades through the script; carried integration tests |
+| Startup size | Measure in M0; split into a second wheel if needed, keeping the crates |
+| Clean room | Work from the papers and books in §3 only. Do not open CGAL, TetGen, Gmsh or Netgen sources. Give an LLM the papers and this specification, not "do it like X". List the sources in each module header |
+
+---
+
+## 6. Licences
+
+* springrep is MIT OR Apache-2.0: choose MIT. Keep both licence files in
+  `crates/springrep/` and add `LICENSES/springrep-MIT.txt`, so the wheel
+  ships it through `license-files`.
+* Shewchuk's predicates and expansion arithmetic are public domain. Credit
+  them in `predicates.rs`.
+* Everything else in `delmesh` is new code under skfemx's licence.
