@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use crate::domain::{bisect_crossing, Domain};
 use crate::predicates::{orthocenter, P3};
+use crate::protect::{protect, Feature, Protection};
 use crate::size::SizeField;
 use crate::triangulation::{Error, Inserted, Triangulation, NONE};
 
@@ -62,11 +63,18 @@ pub enum Kind {
     Surface(u32),
     /// Inside or outside, away from the boundary.
     Volume,
+    /// The centre of a protecting ball on this feature curve.
+    Curve(u32),
+    /// The centre of a corner's protecting ball.
+    Corner(u32),
 }
 
 #[derive(Debug)]
 pub enum MeshError {
     TooManyVertices(usize, Box<Stats>),
+    /// Consecutive protecting balls on a curve ended up not joined by a
+    /// boundary edge, even with the finest protection tried.
+    Protection(usize),
     Triangulation(Error),
     NoSeeds,
 }
@@ -78,6 +86,7 @@ impl std::fmt::Display for MeshError {
                 write!(f, "the mesh passed {n} vertices; ask for larger elements or raise max_vertices ({s:?})")
             }
             MeshError::Triangulation(e) => write!(f, "triangulation: {e}"),
+            MeshError::Protection(n) => write!(f, "{n} feature edges were not recovered; ask for smaller elements"),
             MeshError::NoSeeds => write!(f, "found no point on the boundary to start from"),
         }
     }
@@ -99,6 +108,10 @@ pub struct TetMesh {
     pub face_labels: Vec<[u32; 2]>,
     /// For each point, its patch when it lies on the boundary.
     pub point_patch: Vec<Option<u32>>,
+    /// Where each point lies.
+    pub point_kind: Vec<Kind>,
+    /// The mesh edges along each feature curve: (vertices, curve).
+    pub curve_edges: Vec<([u32; 2], u32)>,
     pub stats: Stats,
 }
 
@@ -114,6 +127,16 @@ pub struct Stats {
     pub facet_reasons: [usize; 4],
     /// Cells refined for their shape, and for their size.
     pub cell_reasons: [usize; 2],
+    /// Protecting balls, and refinement points not inserted for lying in one.
+    pub balls: usize,
+    pub in_ball: usize,
+    /// Refinement points not inserted for lying on top of a vertex.
+    pub near_vertex: usize,
+    /// Boundary faces left with a vertex off the boundary (none unless even
+    /// the finest protection could not resolve a feature).
+    pub bad_topology: usize,
+    /// The scale of the protection that worked (1, 1/2, 1/4).
+    pub protection_scale: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -144,6 +167,9 @@ impl Ord for Entry {
         self.0.total_cmp(&o.0).then(o.1.cmp(&self.1)).then(o.2.cmp(&self.2))
     }
 }
+
+/// The finest protection tried, relative to the size asked.
+const MIN_SCALE: f64 = 0.25;
 
 const OUTWARD: [[usize; 3]; 4] = [[1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1]];
 
@@ -201,14 +227,25 @@ pub struct Mesher<'a, D: Domain> {
     forced: BTreeSet<[u32; 3]>,
     min_size: f64,
     stats: Stats,
+    prot: Protection,
+    /// The vertex of each protecting ball.
+    ball_vertex: Vec<u32>,
+    ball_grid: std::collections::HashMap<[i64; 3], Vec<usize>>,
+    ball_cell: f64,
 }
 
 impl<'a, D: Domain> Mesher<'a, D> {
-    pub fn new(dom: &'a D, size: &'a SizeField, crit: &'a Criteria) -> Mesher<'a, D> {
+    pub fn new(dom: &'a D, size: &'a SizeField, crit: &'a Criteria, scale: f64) -> Mesher<'a, D> {
         let (lo, hi) = dom.bbox();
         let diag = dist2(&lo, &hi).sqrt();
         let pad = 0.02 * diag;
         let tri = Triangulation::new(lo.map(|x| x - pad), hi.map(|x| x + pad));
+        let prot = protect(dom, size, scale);
+        let ball_cell = 2.0 * prot.balls.iter().map(|b| b.r).fold(1e-12 * diag, f64::max);
+        let mut ball_grid: std::collections::HashMap<[i64; 3], Vec<usize>> = std::collections::HashMap::new();
+        for (i, b) in prot.balls.iter().enumerate() {
+            ball_grid.entry(b.c.map(|x| (x / ball_cell).floor() as i64)).or_default().push(i);
+        }
         Mesher {
             dom,
             size,
@@ -221,7 +258,44 @@ impl<'a, D: Domain> Mesher<'a, D> {
             cq: BinaryHeap::new(),
             forced: BTreeSet::new(),
             min_size: size.floor.max(1e-6 * diag),
-            stats: Stats::default(),
+            stats: Stats { protection_scale: scale, ..Stats::default() },
+            prot,
+            ball_vertex: Vec::new(),
+            ball_grid,
+            ball_cell,
+        }
+    }
+
+    /// Whether `p` lies inside a protecting ball.
+    fn inside_ball(&self, p: &P3) -> bool {
+        if self.prot.balls.is_empty() {
+            return false;
+        }
+        let k = p.map(|x| (x / self.ball_cell).floor() as i64);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(v) = self.ball_grid.get(&[k[0] + dx, k[1] + dy, k[2] + dz]) {
+                        for &i in v {
+                            let b = &self.prot.balls[i];
+                            if dist2(p, &b.c) < b.r * b.r {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether vertex `v` may be a vertex of a boundary facet on `patch`.
+    fn on_patch(&self, v: u32, patch: u32) -> bool {
+        match self.kind[v as usize] {
+            Kind::Surface(q) => q == patch,
+            Kind::Curve(c) => self.prot.curve_patches[c as usize].contains(&patch),
+            Kind::Corner(c) => self.prot.corner_patches[c as usize].contains(&patch),
+            _ => false,
         }
     }
 
@@ -278,7 +352,8 @@ impl<'a, D: Domain> Mesher<'a, D> {
                 f.boundary = true;
                 f.s = s;
                 f.patch = patch;
-                f.r2 = dist2(&s, &self.tri.points[v0 as usize]);
+                // the surface ball is orthogonal to the facet's weighted vertices
+                f.r2 = (dist2(&s, &self.tri.points[v0 as usize]) - self.tri.weights[v0 as usize]).max(0.0);
             }
         }
         self.finfo[c as usize][i] = Some(f);
@@ -311,11 +386,17 @@ impl<'a, D: Domain> Mesher<'a, D> {
         if self.forced.contains(&key) {
             return Some((r, 0));
         }
-        if vs.iter().any(|&v| !matches!(self.kind[v as usize], Kind::Surface(_))) {
+        if vs.iter().any(|&v| !self.on_patch(v, f.patch)) {
             return Some((r, 0));
         }
         if r > self.size.at(&f.s) {
             return Some((r, 1));
+        }
+        // next to the protection, a facet's surface ball is orthogonal to a
+        // weighted vertex and can be arbitrarily small: shape criteria there
+        // would refine for ever against the ball, so they apply only away from it
+        if vs.iter().any(|&v| !matches!(self.kind[v as usize], Kind::Surface(_))) {
+            return None;
         }
         let p = vs.map(|v| self.tri.points[v as usize]);
         if self.crit.facet_angle > 0.0 && min_angle(&p[0], &p[1], &p[2]) < self.crit.facet_angle {
@@ -378,7 +459,19 @@ impl<'a, D: Domain> Mesher<'a, D> {
         if self.tri.nvertices() >= self.crit.max_vertices {
             return Err(MeshError::TooManyVertices(self.crit.max_vertices, Box::new(self.stats.clone())));
         }
-        match self.tri.insert(p, 0.0, Some(hint)).map_err(MeshError::Triangulation)? {
+        // nothing goes inside a protecting ball: its centre's edges must survive
+        if self.inside_ball(&p) {
+            self.stats.in_ball += 1;
+            return Ok(false);
+        }
+        // nor on top of a vertex (two facets can ask for one point, to the last bit)
+        let c = self.tri.locate(&p, Some(hint)).map_err(MeshError::Triangulation)?;
+        let eps = 1e-3 * self.size.at(&p);
+        if self.tri.cells[c as usize].iter().any(|&v| dist2(&self.tri.points[v as usize], &p) < eps * eps) {
+            self.stats.near_vertex += 1;
+            return Ok(false);
+        }
+        match self.tri.insert(p, 0.0, Some(c)).map_err(MeshError::Triangulation)? {
             Inserted::Vertex(_) => {
                 self.grow();
                 let v = self.tri.nvertices() - 1;
@@ -458,8 +551,27 @@ impl<'a, D: Domain> Mesher<'a, D> {
         let (lo, hi) = self.dom.bbox();
         let diag = dist2(&lo, &hi).sqrt();
         let spacing = self.size.uniform.min(diag / 8.0).max(self.min_size);
-        let seeds = self.dom.seeds(spacing);
-        if seeds.is_empty() {
+        // the protecting balls first, as weighted points
+        if !self.prot.balls.is_empty() {
+            let centres: Vec<P3> = self.prot.balls.iter().map(|b| b.c).collect();
+            let weights: Vec<f64> = self.prot.balls.iter().map(|b| b.r * b.r).collect();
+            let res = self.tri.insert_all(&centres, Some(&weights)).map_err(MeshError::Triangulation)?;
+            self.grow();
+            self.stats.balls = centres.len();
+            for (r, b) in res.iter().zip(&self.prot.balls) {
+                let v = match r {
+                    Inserted::Vertex(v) => *v,
+                    _ => return Err(MeshError::Protection(1)),
+                };
+                self.kind[v as usize] = match b.at {
+                    Feature::Corner(c) => Kind::Corner(c),
+                    Feature::Curve(c) => Kind::Curve(c),
+                };
+                self.ball_vertex.push(v);
+            }
+        }
+        let seeds: Vec<(P3, u32)> = self.dom.seeds(spacing).into_iter().filter(|(p, _)| !self.inside_ball(p)).collect();
+        if seeds.is_empty() && self.prot.balls.is_empty() {
             return Err(MeshError::NoSeeds);
         }
         let pts: Vec<P3> = seeds.iter().map(|s| s.0).collect();
@@ -483,7 +595,7 @@ impl<'a, D: Domain> Mesher<'a, D> {
                 self.stats.manifold_rounds = round;
                 let mut m = mesh;
                 m.stats = self.stats.clone();
-                return Ok(m);
+                return self.finish(m);
             }
             for f in bad {
                 let mut k = [0u32; 3];
@@ -507,7 +619,35 @@ impl<'a, D: Domain> Mesher<'a, D> {
         self.stats.manifold_rounds = 20;
         self.stats.non_manifold = non_manifold_faces(&m).len();
         m.stats = self.stats.clone();
+        self.finish(m)
+    }
+
+    /// The protection worked when every curve's consecutive ball centres are
+    /// joined by a boundary edge and no boundary face has a vertex off the
+    /// boundary; otherwise the caller tries finer protection, and the last
+    /// try reports the faces left.
+    fn finish(&self, mut m: TetMesh) -> Result<TetMesh, MeshError> {
+        let missing = self.missing_curve_edges(&m);
+        let bad = m
+            .faces
+            .iter()
+            .filter(|f| f.iter().any(|&v| matches!(self.kind[v as usize], Kind::Volume | Kind::Bound)))
+            .count();
+        m.stats.bad_topology = bad;
+        if missing > 0 || (bad > 0 && self.stats.protection_scale > MIN_SCALE) {
+            return Err(MeshError::Protection(missing + bad));
+        }
         Ok(m)
+    }
+
+    /// Consecutive ball centres on a curve not joined by a boundary edge.
+    fn missing_curve_edges(&self, m: &TetMesh) -> usize {
+        let edges: BTreeSet<(u32, u32)> = m
+            .faces
+            .iter()
+            .flat_map(|f| (0..3).map(move |j| (f[j].min(f[(j + 1) % 3]), f[j].max(f[(j + 1) % 3]))))
+            .collect();
+        m.curve_edges.iter().filter(|(e, _)| !edges.contains(&(e[0].min(e[1]), e[0].max(e[1])))).count()
     }
 
     /// The cells inside the domain and their boundary, in vertex indices of
@@ -546,6 +686,12 @@ impl<'a, D: Domain> Mesher<'a, D> {
             }
         }
         let point_patch = self.kind.iter().map(|k| if let Kind::Surface(p) = k { Some(*p) } else { None }).collect();
+        let mut curve_edges = Vec::new();
+        for (ci, chain) in self.prot.chains.iter().enumerate() {
+            for w in chain.windows(2) {
+                curve_edges.push(([self.ball_vertex[w[0]], self.ball_vertex[w[1]]], ci as u32));
+            }
+        }
         TetMesh {
             points: self.tri.points.clone(),
             tets,
@@ -554,6 +700,8 @@ impl<'a, D: Domain> Mesher<'a, D> {
             face_patch,
             face_labels,
             point_patch,
+            point_kind: self.kind.clone(),
+            curve_edges,
             stats: Stats::default(),
         }
     }
@@ -613,8 +761,16 @@ fn non_manifold_faces(m: &TetMesh) -> Vec<[u32; 3]> {
 /// Meshes `dom` with sizes `size` and the quality `crit`; the result's
 /// points are compacted to those the tetrahedra use.
 pub fn mesh<D: Domain>(dom: &D, size: &SizeField, crit: &Criteria) -> Result<TetMesh, MeshError> {
-    let m = Mesher::new(dom, size, crit).run()?;
-    Ok(compact(m))
+    // finer protection when a feature edge was not recovered
+    let mut last = None;
+    for scale in [1.0, 0.5, MIN_SCALE] {
+        match Mesher::new(dom, size, crit, scale).run() {
+            Ok(m) => return Ok(compact(m)),
+            Err(e @ MeshError::Protection(_)) => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.expect("an attempt was made"))
 }
 
 fn compact(m: TetMesh) -> TetMesh {
@@ -631,7 +787,15 @@ fn compact(m: TetMesh) -> TetMesh {
     };
     let tets: Vec<[u32; 4]> = m.tets.iter().map(|t| t.map(|v| take(v, &mut points, &mut point_patch))).collect();
     let faces: Vec<[u32; 3]> = m.faces.iter().map(|f| f.map(|v| take(v, &mut points, &mut point_patch))).collect();
-    TetMesh { points, tets, faces, point_patch, ..m }
+    let curve_edges: Vec<([u32; 2], u32)> =
+        m.curve_edges.iter().map(|(e, c)| (e.map(|v| take(v, &mut points, &mut point_patch)), *c)).collect();
+    let mut point_kind = vec![Kind::Volume; points.len()];
+    for (old, &new) in map.iter().enumerate() {
+        if new != u32::MAX {
+            point_kind[new as usize] = m.point_kind[old];
+        }
+    }
+    TetMesh { points, tets, faces, point_patch, point_kind, curve_edges, ..m }
 }
 
 #[cfg(test)]
@@ -717,6 +881,48 @@ mod tests {
             }
         }
         assert!(right > 4 * left, "{left} {right}");
+    }
+
+    #[test]
+    fn box_with_sharp_edges() {
+        use crate::domain::BoxDomain;
+        let dom = BoxDomain { lo: [0.0; 3], hi: [2.0, 1.0, 0.5] };
+        let m = mesh(&dom, &SizeField::uniform(0.15), &Criteria::default()).unwrap();
+        check_closed_features(&m);
+        // a polyhedron: the volume is exact, every triangle lies in its face's plane
+        assert!((volume(&m) - 1.0).abs() < 1e-12, "{}", volume(&m));
+        for (f, &patch) in m.faces.iter().zip(&m.face_patch) {
+            let (a, side) = (patch as usize / 2, patch % 2);
+            let v = if side == 0 { 0.0 } else { [2.0, 1.0, 0.5][a] };
+            for &x in f {
+                assert!((m.points[x as usize][a] - v).abs() < 1e-14);
+            }
+        }
+        // every box edge is a chain of mesh edges, its vertices on the edge
+        assert_eq!(m.curve_edges.iter().map(|e| e.1).collect::<BTreeSet<_>>().len(), 12);
+        let mut area = [0.0; 6];
+        for (f, &patch) in m.faces.iter().zip(&m.face_patch) {
+            let p = f.map(|v| m.points[v as usize]);
+            let c = cross(&sub(&p[1], &p[0]), &sub(&p[2], &p[0]));
+            area[patch as usize] += 0.5 * dot(&c, &c).sqrt();
+        }
+        for (k, want) in [0.5, 0.5, 1.0, 1.0, 2.0, 2.0].iter().enumerate() {
+            assert!((area[k] - want).abs() < 1e-12, "{k}: {}", area[k]);
+        }
+        assert!(m.stats.balls > 0);
+    }
+
+    fn check_closed_features(m: &TetMesh) {
+        assert!(non_manifold_faces(m).is_empty(), "the boundary is a closed manifold");
+        for t in &m.tets {
+            let p = t.map(|v| m.points[v as usize]);
+            assert!(dot(&sub(&p[1], &p[0]), &cross(&sub(&p[2], &p[0]), &sub(&p[3], &p[0]))) > 0.0);
+        }
+        for f in &m.faces {
+            for &v in f {
+                assert!(!matches!(m.point_kind[v as usize], Kind::Volume | Kind::Bound));
+            }
+        }
     }
 
     #[test]

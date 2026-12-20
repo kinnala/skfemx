@@ -575,9 +575,11 @@ class Shape:
         max_vertices
             An error, not a hang, past this many vertices.
 
-        ``m.mesh_stats`` reports what the refinement did. Sharp edges are
-        not protected yet: shapes with them are meshed, but their edges may
-        be rounded off at the element size.
+        Sharp edges and corners are kept: edges between faces of different
+        names, and creases, are protected (Delaunay refinement with protecting
+        balls), their mesh edges are ``m.paths["a|b"]`` for the names ``a``,
+        ``b`` of the faces they join, and boundary faces never straddle two
+        CAD faces. ``m.mesh_stats`` reports what the refinement did.
         """
         from ..mesh import MeshTet
         h = float(h) if h is not None else self.size / 15
@@ -591,18 +593,39 @@ class Shape:
                     None if background is None else float(gradation))
         m = MeshTet(np.ascontiguousarray(d["points"].T), np.ascontiguousarray(d["tets"].T))
         faces, patch = d["faces"], d["face_patch"]
+        names = self.face_names
+
+        def face_names(f):
+            return names[f] if f < len(names) and names[f] else ("face%d" % f,)
+
         boundaries = {}
         if len(faces):
             ix = m._core.find_facets(np.ascontiguousarray(faces.T, dtype=np.int64))
             if np.any(ix < 0):  # pragma: no cover
                 raise CadError("meshing: boundary triangles that are not facets of the mesh")
-            names = self.face_names
-            for f in np.unique(patch):
-                sel = ix[patch == f]
-                for n in (names[f] if f < len(names) and names[f] else ("face%d" % f,)):
+            for p in np.unique(patch):
+                sel = ix[patch == p]
+                for n in sorted({n for f in d["patch_faces"][p] for n in face_names(f)}):
                     boundaries[n] = np.union1d(boundaries.get(n, np.zeros(0, np.int64)), sel)
         m = m.with_boundaries(boundaries)
+        # paths along the feature curves: "a|b" for the names of the faces they join
+        ce = d["curve_edges"]
+        if len(ce):
+            eix = m._core.find_edges(np.ascontiguousarray(np.sort(ce, axis=1).T, dtype=np.int64))
+            paths = {}
+            for c, cf in enumerate(d["curve_faces"]):
+                sel = eix[(d["curve_of_edge"] == c) & (eix >= 0)]
+                if not len(sel):
+                    continue
+                for k in _path_names([face_names(f) for f in cf]):
+                    paths[k] = np.union1d(paths.get(k, np.zeros(0, np.int64)), sel)
+            if paths:
+                m = m.with_paths(paths)
         m.mesh_stats = dict(d["stats"])
+        if m.mesh_stats.get("bad_topology"):
+            import warnings
+            warnings.warn("meshing: %d boundary faces near sharp features have a vertex off the boundary; "
+                          "ask for smaller elements" % m.mesh_stats["bad_topology"], stacklevel=2)
         return m
 
     def snap(self, mesh, min_ratio=0.1, tries=6, smooth=0):
@@ -719,6 +742,18 @@ class Shape:
 # --------------------------------------------------------------------------
 # Sizes for meshing
 # --------------------------------------------------------------------------
+
+def _path_names(face_name_sets):
+    """``"a|b"`` for every pair of names of two different faces meeting at an edge."""
+    out = set()
+    for i, a in enumerate(face_name_sets):
+        for b in face_name_sets[i + 1:]:
+            for x in a:
+                for y in b:
+                    if x != y:
+                        out.add("|".join(sorted((x, y))))
+    return sorted(out)
+
 
 def _sample_grid(f, lo, hi, n=40):
     """A size callable sampled on a grid over the box, for the mesher."""

@@ -12,7 +12,7 @@ from skfemx import (  # noqa: E402
     Basis, BilinearForm, ElementTetP1, Functional, LinearForm, MeshTet, condense, dot, grad, solve,
 )
 from skfemx.cad import (  # noqa: E402
-    CadError, element_sizes, extrude, rect, refine_sizes, sphere, torus,
+    XY, CadError, circle, element_sizes, extrude, rect, refine_sizes, sphere, torus,
 )
 
 
@@ -73,13 +73,90 @@ def test_torus():
     assert len(np.unique(f)) - len(edges) + len(f) == 0
 
 
-def test_sharp_edges_are_meshed_with_every_face_tagged():
-    # features are not protected yet (M4): the edges are rounded, but every face is tagged
-    plate = extrude(rect(6, 4), 1, name="plate")
-    m = plate.mesh(h=0.3)
-    assert set(m.boundaries) == set(plate.names())
-    assert 0.9 * 24 < volumes(m).sum() <= 24 + 1e-9
+def test_box_is_exact():
+    from skfemx.cad import box
+    b = box((2, 1, 0.5), name="b")
+    m = b.mesh(h=0.15)
+    v = volumes(m)
+    assert (v > 0).all() and abs(v.sum() - 1.0) < 1e-12
+    assert set(m.boundaries) == set(b.names())
+    # each face's triangles lie in its plane and cover it exactly
+    planes = {"b.start": (2, 0.0), "b.end": (2, 0.5), "b.u_min": (0, 0.0), "b.u_max": (0, 2.0),
+              "b.v_min": (1, 0.0), "b.v_max": (1, 1.0)}
+    for name, (axis, value) in planes.items():
+        f = m.facets[:, m.boundaries[name]]
+        assert np.allclose(m.p[axis, f], value, atol=1e-14)
+        p = m.p
+        area = 0.5 * np.linalg.norm(np.cross(p[:, f[1]] - p[:, f[0]], p[:, f[2]] - p[:, f[0]], axis=0), axis=0).sum()
+        assert area == pytest.approx(b.face_areas()[b.faces(name)[0]], rel=1e-12)
+    # the twelve edges are paths, their vertices on the edges
+    assert len(m.paths) == 12
+    e = m.edges[:, m.paths["b.end|b.u_max"]]
+    assert np.allclose(m.p[0, e], 2.0) and np.allclose(m.p[2, e], 0.5)
+    assert np.isclose(np.abs(m.p[1, e[0]] - m.p[1, e[1]]).sum(), 1.0)
+
+
+def test_plate_with_a_filleted_bore():
+    plate = extrude(rect(60, 40), 8, name="plate")
+    bore = extrude(circle(12), 10, plane=XY.offset(-1), name="bore")
+    part = (plate - bore).fillet(("plate.end", "bore.side"), 1.5, name="round")
+    m = part.mesh(h=4.0)
+    assert set(m.boundaries) == set(part.names())
     assert (volumes(m) > 0).all()
+    assert abs(volumes(m).sum() - part.volume) / part.volume < 2e-3
+    f = m.facets[:, m.boundaries["plate.end"]]
+    assert np.allclose(m.p[2, f], 8.0, atol=1e-12)
+    f = np.unique(m.facets[:, m.boundaries["bore.side"]])
+    assert np.allclose(np.hypot(m.p[0, f], m.p[1, f]), 6.0, atol=1e-9)
+    assert {"bore.side|round.round_0", "plate.end|round.round_0", "bore.side|plate.start"} <= set(m.paths)
+    # the round's edges: a circle of radius 7.5 at z = 8, one of radius 6 at z = 6.5
+    e = np.unique(m.edges[:, m.paths["plate.end|round.round_0"]])
+    assert np.allclose(m.p[2, e], 8.0) and np.allclose(np.hypot(m.p[0, e], m.p[1, e]), 7.5)
+    e = np.unique(m.edges[:, m.paths["bore.side|round.round_0"]])
+    assert np.allclose(m.p[2, e], 6.5) and np.allclose(np.hypot(m.p[0, e], m.p[1, e]), 6.0)
+    # snapping after bisection keeps every boundary vertex on its face
+    s = part.snap(m.refined(np.arange(0, m.nelements, 2)))
+    f = m.facets[:, m.boundaries["plate.end"]]
+    assert np.allclose(s.p[2, s.facets[:, s.boundaries["plate.end"]]], 8.0, atol=1e-12)
+    assert (volumes(s) > 0).all()
+
+
+def test_cylinder_converges_with_sharp_rims():
+    from skfemx.cad import cylinder
+    cyl = cylinder(1, 2, name="cyl")
+    errs = []
+    for h in (0.4, 0.2, 0.1):
+        m = cyl.mesh(h=h)
+        errs.append(abs(volumes(m).sum() - 2 * np.pi) / (2 * np.pi))
+        assert set(m.paths) == {"cyl.end|cyl.side", "cyl.side|cyl.start"}
+        side = np.unique(m.facets[:, m.boundaries["cyl.side"]])
+        assert np.allclose(np.hypot(m.p[0, side], m.p[1, side]), 1.0, atol=1e-9)
+        end = np.unique(m.facets[:, m.boundaries["cyl.end"]])
+        assert np.allclose(m.p[2, end], 2.0, atol=1e-12)
+    assert errs[1] < errs[0] / 2.5 and errs[2] < errs[1] / 2.5, errs
+
+
+def test_flanged_tube():
+    import math
+    from skfemx.cad import cylinder, difference
+    LEN, FL = 56.0, 6.0
+    top = LEN - FL
+    body = cylinder(32, FL, name="base") + cylinder(14, top - FL, base=(0, 0, FL), name="tube")
+    body = body + cylinder(32, FL, base=(0, 0, top), name="top")
+    body = body.fillet([("base.end", "tube.side"), ("top.start", "tube.side")], 4, name="root")
+    body = body - cylinder(10.5, LEN + 2, base=(0, 0, -1), name="bore")
+    holes = [cylinder(3.3, FL + 2, base=(24.5 * math.cos(a), 24.5 * math.sin(a), z), name="bolt")
+             for z in (-1, top - 1) for a in np.arange(6) * math.pi / 3]
+    tube = difference(body, holes).chamfer([("base.start", "bore.side"), ("top.end", "bore.side")], 1.5, name="lead")
+    m = tube.mesh(h=6.0)
+    assert set(m.boundaries) == set(tube.names())
+    assert (volumes(m) > 0).all()
+    assert abs(volumes(m).sum() - tube.volume) / tube.volume < 0.05
+    f = np.unique(m.facets[:, m.boundaries["bolt.side"]])
+    r = np.min([np.hypot(m.p[0, f] - 24.5 * math.cos(a), m.p[1, f] - 24.5 * math.sin(a))
+                for a in np.arange(6) * math.pi / 3], axis=0)
+    assert np.allclose(r, 3.3, atol=1e-9)
+    assert m.mesh_stats["bad_topology"] == 0
 
 
 def test_sizes():

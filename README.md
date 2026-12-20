@@ -230,10 +230,12 @@ q = ball.snap(MeshTet2.from_mesh(m))      # isoparametric P2 on the exact geomet
 * The volume error of the ball falls as h² (2.5e-2, 6.2e-3, 1.6e-3 for
   h = 0.2, 0.1, 0.05), and P1 solutions of Poisson's problem converge at
   the first-order rate (`tests/test_meshing.py`).
+* Sharp edges and corners are kept. Every edge between faces of different
+  names, and every crease, is protected by weighted points (protecting
+  balls). Its mesh edges are the path `m.paths["a|b"]`, named after the two
+  faces. Boundary triangles never straddle two CAD faces, so a box meshes
+  with its exact volume and the plate above with every face tagged.
 * Not done yet:
-  * Sharp edges and corners are not protected: shapes with them are meshed,
-    and every face is tagged, but their edges are rounded off at the element
-    size.
   * Slivers are not removed: the smallest dihedral angles are near 0°, in
     about 0.4 % of the angles under 10°.
   * Assemblies (several materials) and quadratic `MeshTet2` geometry are not

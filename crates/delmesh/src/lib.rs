@@ -20,6 +20,7 @@ pub mod domain;
 pub mod expansion;
 pub mod hilbert;
 pub mod predicates;
+pub mod protect;
 pub mod refine;
 pub mod size;
 pub mod triangulation;

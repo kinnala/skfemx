@@ -23,6 +23,47 @@ pub trait Domain {
     /// Points on the boundary, with their patches, about `spacing` apart, at
     /// least a few on every connected piece of every patch.
     fn seeds(&self, spacing: f64) -> Vec<(P3, u32)>;
+
+    // ---- sharp features (none by default) ----
+
+    /// The corners: points where feature curves end, with the patches around them.
+    fn corners(&self) -> Vec<Corner> {
+        vec![]
+    }
+    /// The feature curves: where two patches meet at a crease, or where
+    /// differently named faces meet.
+    fn curves(&self) -> Vec<FeatureCurve> {
+        vec![]
+    }
+    /// The point of curve `c` at the fraction `f` (0 to 1) of its arc length,
+    /// exactly on the curve.
+    fn curve_point(&self, _c: u32, _f: f64) -> P3 {
+        unreachable!("a domain with curves implements curve_point")
+    }
+    /// The distance from `p` to the boundary, leaving out the patches in
+    /// `exclude` (for the size of protecting balls near thin walls).
+    fn distance_to_patches(&self, _p: &P3, _exclude: &[u32]) -> f64 {
+        f64::INFINITY
+    }
+}
+
+/// A corner of the boundary.
+#[derive(Clone, Debug)]
+pub struct Corner {
+    pub point: P3,
+    pub patches: Vec<u32>,
+}
+
+/// A feature curve: from corner `start` to corner `end` (the same corner
+/// for a closed curve with one corner; none for a closed curve without),
+/// bounding `patches`.
+#[derive(Clone, Debug)]
+pub struct FeatureCurve {
+    pub start: Option<u32>,
+    pub end: Option<u32>,
+    pub closed: bool,
+    pub length: f64,
+    pub patches: Vec<u32>,
 }
 
 /// The first crossing on `a`–`b` of the boundary between where `inside`
@@ -169,5 +210,162 @@ impl<F: Fn(&P3) -> f64> Domain for Implicit<F> {
             }
         }
         thin(out, spacing)
+    }
+}
+
+/// An axis-aligned box with sharp edges and corners, for tests: patches
+/// 0–5 are the faces x = lo, x = hi, y = lo, y = hi, z = lo, z = hi.
+pub struct BoxDomain {
+    pub lo: P3,
+    pub hi: P3,
+}
+
+impl BoxDomain {
+    fn corner(&self, k: usize) -> P3 {
+        [0, 1, 2].map(|a| if (k >> a) & 1 == 1 { self.hi[a] } else { self.lo[a] })
+    }
+
+    /// The patch of the face on axis `a`, side `s` (0 low, 1 high).
+    fn patch(a: usize, s: usize) -> u32 {
+        (2 * a + s) as u32
+    }
+
+    fn edges(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for k in 0..8usize {
+            for a in 0..3 {
+                if (k >> a) & 1 == 0 {
+                    out.push((k, k | (1 << a)));
+                }
+            }
+        }
+        out
+    }
+}
+
+impl Domain for BoxDomain {
+    fn bbox(&self) -> (P3, P3) {
+        (self.lo, self.hi)
+    }
+
+    fn label(&self, p: &P3) -> u32 {
+        (0..3).all(|a| p[a] > self.lo[a] && p[a] < self.hi[a]) as u32
+    }
+
+    fn first_crossing(&self, a: &P3, b: &P3) -> Option<(P3, u32)> {
+        // the first t in (0, 1] where the segment passes a face of the box
+        let inside0 = self.label(a) == 1;
+        let mut best: Option<(f64, u32)> = None;
+        for ax in 0..3 {
+            for (s, v) in [(0, self.lo[ax]), (1, self.hi[ax])] {
+                let d = b[ax] - a[ax];
+                if d == 0.0 {
+                    continue;
+                }
+                let t = (v - a[ax]) / d;
+                if !(t > 0.0 && t <= 1.0) {
+                    continue;
+                }
+                let p = [0, 1, 2].map(|k| a[k] + t * (b[k] - a[k]));
+                let on = (0..3).all(|k| k == ax || (p[k] >= self.lo[k] && p[k] <= self.hi[k]));
+                if on && best.is_none_or(|(bt, _)| t < bt) {
+                    best = Some((t, BoxDomain::patch(ax, s)));
+                }
+            }
+        }
+        let _ = inside0;
+        best.map(|(t, patch)| {
+            let mut p = [0, 1, 2].map(|k| a[k] + t * (b[k] - a[k]));
+            let ax = patch as usize / 2;
+            p[ax] = if patch % 2 == 0 { self.lo[ax] } else { self.hi[ax] };
+            (p, patch)
+        })
+    }
+
+    fn patch_near(&self, p: &P3) -> u32 {
+        let mut best = (f64::INFINITY, 0);
+        for a in 0..3 {
+            for (s, v) in [(0, self.lo[a]), (1, self.hi[a])] {
+                let d = (p[a] - v).abs();
+                if d < best.0 {
+                    best = (d, BoxDomain::patch(a, s));
+                }
+            }
+        }
+        best.1
+    }
+
+    fn seeds(&self, spacing: f64) -> Vec<(P3, u32)> {
+        let mut out = Vec::new();
+        for a in 0..3 {
+            let (u, v) = ((a + 1) % 3, (a + 2) % 3);
+            let nu = (((self.hi[u] - self.lo[u]) / spacing).ceil() as usize).max(2);
+            let nv = (((self.hi[v] - self.lo[v]) / spacing).ceil() as usize).max(2);
+            for s in 0..2 {
+                for i in 0..nu {
+                    for j in 0..nv {
+                        let mut p = [0.0; 3];
+                        p[a] = if s == 0 { self.lo[a] } else { self.hi[a] };
+                        p[u] = self.lo[u] + (self.hi[u] - self.lo[u]) * (i as f64 + 0.5) / nu as f64;
+                        p[v] = self.lo[v] + (self.hi[v] - self.lo[v]) * (j as f64 + 0.5) / nv as f64;
+                        out.push((p, BoxDomain::patch(a, s)));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn corners(&self) -> Vec<Corner> {
+        (0..8)
+            .map(|k| Corner {
+                point: self.corner(k),
+                patches: (0..3).map(|a| BoxDomain::patch(a, (k >> a) & 1)).collect(),
+            })
+            .collect()
+    }
+
+    fn curves(&self) -> Vec<FeatureCurve> {
+        self.edges()
+            .into_iter()
+            .map(|(i, j)| {
+                let ax = (i ^ j).trailing_zeros() as usize;
+                let patches = (0..3).filter(|&a| a != ax).map(|a| BoxDomain::patch(a, (i >> a) & 1)).collect();
+                FeatureCurve {
+                    start: Some(i as u32),
+                    end: Some(j as u32),
+                    closed: false,
+                    length: self.hi[ax] - self.lo[ax],
+                    patches,
+                }
+            })
+            .collect()
+    }
+
+    fn curve_point(&self, c: u32, f: f64) -> P3 {
+        let (i, j) = self.edges()[c as usize];
+        let (a, b) = (self.corner(i), self.corner(j));
+        [0, 1, 2].map(|k| a[k] + f * (b[k] - a[k]))
+    }
+
+    fn distance_to_patches(&self, p: &P3, exclude: &[u32]) -> f64 {
+        let mut d = f64::INFINITY;
+        for a in 0..3 {
+            for (s, v) in [(0, self.lo[a]), (1, self.hi[a])] {
+                if exclude.contains(&BoxDomain::patch(a, s)) {
+                    continue;
+                }
+                // distance to the face rectangle
+                let mut q = *p;
+                q[a] = v;
+                for k in 0..3 {
+                    if k != a {
+                        q[k] = q[k].clamp(self.lo[k], self.hi[k]);
+                    }
+                }
+                d = d.min((0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f64>().sqrt());
+            }
+        }
+        d
     }
 }

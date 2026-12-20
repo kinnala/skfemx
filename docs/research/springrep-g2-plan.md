@@ -19,7 +19,8 @@ Measurements are on springrep 2.5.0, 4 cores, Linux x86_64.
 | M2 Delaunay core | done: see [M2 results](#m2-results) |
 | M3 G2 on smooth domains, adaptive sizes | done: see [M3 results](#m3-results) |
 | M3b Bisect and snap | done: see [M3b results](#m3b-results) |
-| M4–M7 | not started |
+| M4 Sharp features | done: see [M4 results](#m4-results) |
+| M5–M7 | not started |
 
 ### M0 results
 
@@ -313,6 +314,80 @@ skfemx. It was written from the papers cited in each module.
   (on the sphere, valid, nested, closer volume, tags kept), P2 order and
   the Poisson comparison, and the cylinder's rims with repeated
   bisect-snap-smooth.
+
+### M4 results
+
+* **Feature graph** (`Domain::corners`, `curves`, `curve_point`,
+  `distance_to_patches`; `CadDomain` in `src/cad.rs`).
+  * An edge between distinct faces is a feature unless the two faces carry
+    the same names and meet smoothly (`measure::normal_at` agrees at 1/4,
+    1/2 and 3/4 of the edge). Faces join into patches across the other
+    edges, by union-find.
+  * Curves are exact through an arc-length table of 256 samples and
+    `Curve::eval`. Corners are the curves' end vertices.
+  * `distance_to_patches` uses a `distance::Nearest` per set of excluded
+    patches, cached.
+  * `BoxDomain`, an analytic box with 6 patches, 12 curves and 8 corners,
+    serves the Rust tests.
+* **Protection** (`delmesh::protect`):
+  * Spacing along each curve: the smallest of the size, half the distance
+    to other features and to the faces the curve does not bound, and half
+    the curvature radius. Faces meeting the curve only at its end corners
+    are left out. The spacing is made 1/2-Lipschitz and pinned to the
+    corners' spacing.
+  * Centres are placed where ∫1/φ passes whole numbers, exactly on the
+    curve. Radius: 0.55 × the larger neighbouring gap.
+  * Non-neighbours must stay apart; two balls next to one corner must only
+    not hold each other's centres. The spacing is halved where a pair
+    fails.
+* **Refinement with features:**
+  * Ball centres go in first, as weighted points (`Kind::Curve`,
+    `Kind::Corner`). Seeds and refinement points inside a ball are skipped.
+  * Topology is patch-exact: a vertex is on its own patch, or on a
+    curve or corner bounding it.
+  * Surface balls use the power distance.
+  * Facets touching the protection get no angle or distance criterion:
+    their orthogonal ball can be arbitrarily small, and angle refinement ran
+    to 2 million points against a ball.
+  * A refinement point within 1e-3 h of a vertex of its cell is not
+    inserted: two facets asked for one point to the last bit, and the
+    resulting slivers left topology the queues could not fix.
+  * After refinement, consecutive ball centres must be joined by boundary
+    edges and no boundary face may keep a vertex off the boundary; if not,
+    meshing restarts with the protection at 1/2, then 1/4 (no vertex removal
+    needed). The last try reports `bad_topology` and Python warns.
+  * Seeds inside flat faces come from short rays through the tessellation
+    triangles' centroids (a flat face's triangles have no inner vertex).
+* **Python.** Boundaries are per face name, a patch giving the union of its
+  faces' names. Paths are `"a|b"` per curve, for the names of the faces it
+  joins, as skfemx paths. `mesh_stats` gains `balls`, `in_ball`,
+  `near_vertex`, `bad_topology` and `protection_scale`. New example:
+  elasticity on the bracket, clamped on `bore.side` and pulled on
+  `plate.u_max`.
+* **Measured** (native; every face name present, no bad topology, the first
+  protection scale sufficed everywhere):
+
+  | | h | tets | time | volume error |
+  |---|---|---|---|---|
+  | box 2 × 1 × 0.5 | 0.15 | 1 490 | 0.04 s | 2e-16 (exact; face areas exact) |
+  | plate, filleted bore | 4 | 1 850 | 0.11 s | 5.3e-4 |
+  | cylinder | 0.4 / 0.2 / 0.1 | — | — | O(h²) (test) |
+  | cone (apex) | 0.3 / 0.15 / 0.075 | 301 / 2 730 / 22 387 | ≤ 0.14 s | 5.3e-2 / 1.3e-2 / 3.5e-3 |
+  | open box, wall 0.5 | 2 / 1 | 9 356 / 9 341 | 0.17 s | 1e-15 |
+  | block with a tangent round | 0.4 / 0.2 | 962 / 4 703 | ≤ 0.07 s | 4.5e-3 / 1.8e-3 |
+  | crossing cylinders (spline curve) | 0.4 / 0.2 | 2 101 / 13 609 | 0.5 / 1.4 s | 4.3e-2 / 1.0e-2 |
+  | flanged tube | 6 | 6 560 | 0.63 s | 2.0e-2 |
+
+* **Tests.**
+  * Rust: protection on a box and on a thin box; the box meshed exactly
+    (faces in their planes, 12 curves, exact areas).
+  * Python: the box exact with paths on its edges; the plate (faces on
+    their planes and cylinders, the round's edges as circles of radius 7.5
+    and 6, snap after bisection); the cylinder's O(h²) with rims as paths;
+    the flanged tube.
+* **Open for M5.** Slivers: the flanged tube's smallest tet has volume
+  3.6e-14. Optimisation (§3.7) must keep curve and corner vertices on their
+  features (`point_kind`).
 ---
 
 ## 1. What to copy
