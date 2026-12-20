@@ -991,10 +991,13 @@ void main() {
       const s = this.scene, st = this.st, m = s.meta, o = this.options || {};
       const lines = [];
       if (o.title) lines.push('<b>' + esc(o.title) + '</b>');
-      if (m.mesh) lines.push((o.title ? '' : '<b>' + esc(m.mesh) + '</b> · ') + (m.nelements || s.nel).toLocaleString() + ' elements' + (m.nrefs ? ' · nrefs ' + m.nrefs : ''));
+      // meta.summary replaces the element count (e.g. a CAD model: its faces and volume)
+      if (m.summary) lines.push((o.title ? '' : '<b>' + esc(m.mesh || '') + '</b> · ') + esc(m.summary));
+      else if (m.mesh) lines.push((o.title ? '' : '<b>' + esc(m.mesh) + '</b> · ') + (m.nelements || s.nel).toLocaleString() + ' elements' + (m.nrefs ? ' · nrefs ' + m.nrefs : ''));
       if (s.hasField) {
-        const f = s.fields[st.field], en = m.elements && m.elements[f.name];
-        lines.push('<code>' + esc(f.name) + '</code>' + (en ? ' · ' + esc(en) : '') + ' · min ' + fmt(st.dmin) + ' · max ' + fmt(st.dmax));
+        const f = s.fields[st.field], en = m.elements && m.elements[f.name], labels = m.labels && m.labels[f.name];
+        if (labels) lines.push('coloured by <code>' + esc(f.name) + '</code> · ' + labels.length + ' ' + esc(f.name) + (labels.length === 1 ? '' : 's') + ' · hover for names');
+        else lines.push('<code>' + esc(f.name) + '</code>' + (en ? ' · ' + esc(en) : '') + ' · min ' + fmt(st.dmin) + ' · max ' + fmt(st.dmax));
       }
       if (st.deform >= 0) lines.push('deformation ×' + fmt(this.defScale()));
       this.info.innerHTML = lines.join('<br>');
@@ -1144,7 +1147,7 @@ void main() {
             drag = null; return;
           }
           const pan = e.shiftKey || e.button === 1 || e.button === 2 || e.ctrlKey || (this.isFlat() && !e.altKey) || this.scene.mode === '1d';
-          drag = { x: e.clientX, y: e.clientY, pan };
+          drag = { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, pan, moved: false };
           cv.classList.add('skv-drag');
         });
         cv.addEventListener('pointermove', (e) => {
@@ -1160,6 +1163,7 @@ void main() {
           if (drag) {
             const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
             drag.x = e.clientX; drag.y = e.clientY;
+            if (Math.abs(e.clientX - drag.x0) + Math.abs(e.clientY - drag.y0) > 4) drag.moved = true;
             if (this.scene.mode === '1d') {
               const p = this.plot1d, span = v.x1 - v.x0, wpx = p ? p.w - p.L - p.Rm : 400;
               v.x0 -= dx / wpx * span; v.x1 -= dx / wpx * span;
@@ -1171,6 +1175,8 @@ void main() {
           this.hover(e, cv);
         });
         const end = (e) => {
+          // a click that did not drag: report what is under the pointer
+          if (e.type === 'pointerup' && drag && !drag.moved && pointers.size === 1) this.clicked(e, cv);
           pointers.delete(e.pointerId);
           if (pointers.size < 2) pinch = null;
           if (!pointers.size) { drag = null; cv.classList.remove('skv-drag'); this.updateInfo(); }
@@ -1218,9 +1224,32 @@ void main() {
         const hit = this.pick(px, py);
         if (!hit) { ro.hidden = true; return; }
         const coords = 'xyz'.slice(0, s.gdim).split('').map((c, k) => c + ' = ' + fmt(hit.x[k])).join('   ');
-        ro.textContent = coords + (s.hasField ? '   value = ' + fmt(hit.v) : '');
+        const label = this.label(hit);
+        ro.textContent = label !== null ? label + '   ' + coords : coords + (s.hasField ? '   value = ' + fmt(hit.v) : '');
         ro.hidden = false;
       });
+    }
+
+    /* the label of the value under the pointer, for fields whose values index
+       meta.labels[field] (e.g. the names of a CAD model's faces) */
+    label(hit) {
+      const s = this.scene, labels = s.meta.labels;
+      if (!labels || !s.hasField || !hit) return null;
+      const f = s.fields[this.st.field], list = f && labels[f.name];
+      if (!list) return null;
+      const k = Math.round(hit.v);
+      return k >= 0 && k < list.length ? list[k] : null;
+    }
+    /* options.onpick({x, value, field, index, label}) on a click without a drag */
+    clicked(e, cv) {
+      const o = this.options || {};
+      if (typeof o.onpick !== 'function' || !this.scene || this.scene.mode === '1d') return;
+      const r = cv.getBoundingClientRect();
+      const hit = this.pick((e.clientX - r.left) * this.dpr, (e.clientY - r.top) * this.dpr);
+      if (!hit) return;
+      const s = this.scene, f = s.hasField ? s.fields[this.st.field] : null;
+      o.onpick({ x: hit.x, value: s.hasField ? hit.v : null, field: f ? f.name : null,
+                 index: s.hasField ? Math.round(hit.v) : null, label: this.label(hit) });
     }
 
     destroy() {

@@ -58,6 +58,21 @@ Examples:
   matches one of its bases (DOF vectors), vertices or elements. `plot(...).show()`
   (`skfemx.visuals.web`) shows that plot in the viewer pane with its own
   options. The same applies to scikit-fem's `skfem.visuals.web`.
+- Geometry and Analysis tabs, for CAD with `skfemx.cad`:
+  - The Geometry tab holds the CAD script. Run there executes it alone, and
+    the plot menu lists the shapes and assemblies it leaves, coloured by face
+    (or part). Hovering shows a face's names.
+  - From the Analysis tab, Run executes the Geometry script first, then the
+    Analysis script, in the same namespace.
+  - Clicking a face in the viewer inserts its first name, quoted, at the
+    cursor of the active script (and logs all of them).
+  - An error in either script switches to its tab and marks the line.
+  - A script with `# %% geometry` and `# %% analysis` lines fills both tabs
+    when it is opened (examples, GitHub); text before the first marker goes
+    to the Geometry tab. The markers are comments, so the file also runs as
+    one script.
+  - `.step` and `.stp` uploads are read with `read_step('name.step')`; their
+    file chip inserts that call into the Geometry script.
 - scikit-fem on demand: a script that imports `skfem` first installs SciPy
   (from the Pyodide distribution) and scikit-fem, about 15 MB more. Its meshes
   and bases are converted to skfemx for plotting. A script that imports
@@ -66,7 +81,8 @@ Examples:
 ## Adding examples
 
 An example is a file `examples/NN_name.py` whose first line is
-`# label: <menu label>`. ASCII mesh files (`.msh`, `.vtk`, `.vtu`) in
+`# label: <menu label>`. CAD examples split into `# %% geometry` and
+`# %% analysis` cells. ASCII mesh files (`.msh`, `.vtk`, `.vtu`) in
 `examples/` are embedded into `index.html`. The worker writes them to
 `examples/` in the scripts' working directory.
 

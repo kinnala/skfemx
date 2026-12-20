@@ -111,6 +111,61 @@ print("skfem", x.max())
   const opts = await page.$$eval("#dataSel option", (o) => o.map((x) => x.textContent));
   check(opts.some((o) => /field/.test(o)), "scikit-fem solution is plottable");
 }
+// CAD: an example with "# %% geometry" / "# %% analysis" cells fills both tabs
+{
+  const cadEx = examples.find((e) => /cad_bracket|bracket/.test(e.id));
+  check(!!cadEx, "a CAD example is built in");
+  if (cadEx) {
+    await page.$eval("#console", (e) => { e.textContent = ""; });
+    await page.selectOption("#exSel", cadEx.id);
+    await page.waitForFunction(() => /(Finished|Failed) in/.test(document.querySelector("#console").textContent), null, { timeout: 240000 });
+    await waitIdle();
+    let out = await consoleText();
+    check(/Geometry \+ Analysis/.test(out) && /Finished in/.test(out) && !/Traceback/.test(out),
+      "CAD example runs Geometry then Analysis" + (/Traceback/.test(out) ? "\n" + out : ""));
+    check(/volume 18276\.0016/.test(out), "the Analysis script sees the Geometry script's part");
+    check(await page.$eval("#tab-analysis", (b) => b.getAttribute("aria-selected") === "true"), "Analysis tab is active");
+    check(!(await page.$eval("#geomDot", (d) => d.hidden)), "Geometry tab is marked as holding a script");
+    const chips = await page.$$eval(".chip.out", (c) => c.map((x) => x.textContent));
+    check(chips.some((c) => /bracket\.step/.test(c)), "bracket.step listed for download");
+    await page.click("#tab-geometry");
+    const geom = await page.$eval("#code", (ta) => ta.value);
+    check(/from skfemx\.cad import/.test(geom) && !/# %%/.test(geom), "Geometry tab holds the geometry cell");
+    await page.$eval("#console", (e) => { e.textContent = ""; });
+    await page.click("#runBtn");
+    await page.waitForFunction(() => /(Finished|Failed) in/.test(document.querySelector("#console").textContent), null, { timeout: 240000 });
+    await waitIdle();
+    out = await consoleText();
+    check(/Run \d+ · Geometry\n/.test(out) && /Finished in/.test(out), "Run in the Geometry tab runs the geometry alone");
+    const opts = await page.$$eval("#dataSel option", (o) => o.map((x) => x.textContent));
+    check(opts.some((o) => /part · Shape, 8 faces/.test(o)), "the part is in the plot menu");
+    await page.waitForFunction(() => !document.querySelector("#viewerHost").hidden, null, { timeout: 60000 });
+    // click the part: the face's name goes into the script at the cursor
+    await page.$eval("#code", (ta) => { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); });
+    const box = await page.$eval("#viewerHost", (e) => { const r = e.getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; });
+    let picked = false;
+    for (const [fx, fy] of [[0.3, 0.5], [0.7, 0.5], [0.5, 0.35], [0.5, 0.65], [0.4, 0.6]]) {
+      await page.mouse.click(box[0] + fx * box[2], box[1] + fy * box[3]);
+      await page.waitForTimeout(150);
+      if (/Picked face/.test(await consoleText())) { picked = true; break; }
+    }
+    check(picked, "clicking a face reports its names");
+    const after = await page.$eval("#code", (ta) => ta.value);
+    check(picked && /'(plate|bore|round)\.[a-z_0-9]+'$/.test(after.trimEnd()), "and inserts the name at the cursor");
+    // an error in the Geometry tab is shown there
+    await page.click("#tab-analysis");
+    await page.$eval("#console", (e) => { e.textContent = ""; });
+    await page.click("#tab-geometry");
+    await page.$eval("#code", (ta) => { ta.value = "from skfemx.cad import *\npart = box(-1)\n"; ta.dispatchEvent(new Event("input", { bubbles: true })); });
+    await page.click("#tab-analysis");
+    await page.click("#runBtn");
+    await page.waitForFunction(() => /(Finished|Failed) in/.test(document.querySelector("#console").textContent), null, { timeout: 240000 });
+    await waitIdle();
+    check(await page.$eval("#tab-geometry", (b) => b.getAttribute("aria-selected") === "true"), "a Geometry error switches to the Geometry tab");
+    check(!(await page.$eval("#errBand", (b) => b.hidden)), "and marks the line");
+    await page.screenshot({ path: join(resolve(built), "..", "workbench-cad-e2e.png") });
+  }
+}
 await page.screenshot({ path: join(resolve(built), "..", "workbench-e2e.png") });
 await browser.close();
 server.close();

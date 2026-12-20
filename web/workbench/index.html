@@ -121,6 +121,15 @@ main {
 }
 .pane-head b { color: var(--ink); font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; font-size: 11px; }
 .pane-head .spacer { flex: 1; }
+.tabs { display: inline-flex; gap: 4px; align-self: stretch; }
+.tab {
+  font: 600 11px var(--font-ui); letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted);
+  background: none; border: 0; border-bottom: 2px solid transparent; padding: 4px 6px 2px; cursor: pointer;
+}
+.tab:hover { color: var(--ink); }
+.tab[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--accent); }
+.tab .dot { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: var(--accent); margin-left: 5px; vertical-align: middle; }
+.tab .dot[hidden] { display: none; }
 
 /* ---------- editor ---------- */
 .editor { flex: 1; min-height: 0; display: flex; position: relative; background: var(--panel-2); font: var(--code-size)/var(--code-lh) var(--font-code); }
@@ -281,7 +290,7 @@ input[type="text"], input[type="search"] {
 
 <main id="main">
   <section class="pane left" id="leftPane" aria-label="Script">
-    <div class="pane-head"><b>Script</b><span id="cursorPos">Ln 1, Col 1</span><span class="spacer"></span><span id="srcLink" class="src-link">built-in starter</span></div>
+    <div class="pane-head"><div class="tabs" role="tablist" aria-label="Scripts"><button class="tab" role="tab" id="tab-geometry" data-tab="geometry" aria-selected="false" title="The CAD model (skfemx.cad). Run executes it on its own here; from the Analysis tab it runs first, in the same namespace">Geometry<span class="dot" id="geomDot" hidden></span></button><button class="tab" role="tab" id="tab-analysis" data-tab="analysis" aria-selected="true" title="The finite element script; Run executes the Geometry script first, in the same namespace">Analysis</button></div><span id="cursorPos">Ln 1, Col 1</span><span class="spacer"></span><span id="srcLink" class="src-link">built-in starter</span></div>
     <div class="editor">
       <div class="gutter"><div class="gutter-inner" id="gutter"></div></div>
       <div class="code-wrap">
@@ -292,10 +301,10 @@ input[type="text"], input[type="search"] {
     </div>
     <div class="files" id="files">
       <b>Files</b>
-      <button id="uploadBtn" class="btn small" title="Upload mesh files (Gmsh .msh, legacy .vtk, .vtu); also drop files here. Mesh.load and Mesh.save read and write them in skfemx (Rust)">Upload mesh…</button>
+      <button id="uploadBtn" class="btn small" title="Upload mesh files (Gmsh .msh, legacy .vtk, .vtu) or STEP files (.step, .stp); also drop files here. Mesh.load and read_step read them in skfemx (Rust)">Upload file…</button>
       <input id="fileInput" type="file" multiple hidden>
       <span id="fileChips" style="display:contents"></span>
-      <span id="filesHint">Uploaded files can be read by the script, e.g. <code style="font:11.5px var(--font-code);color:var(--ink)">Mesh.load('name.msh')</code>; files the script writes (<code style="font:11.5px var(--font-code);color:var(--ink)">m.save('u.vtu', …)</code>) appear here for download</span>
+      <span id="filesHint">Uploaded files can be read by the script, e.g. <code style="font:11.5px var(--font-code);color:var(--ink)">Mesh.load('name.msh')</code> or <code style="font:11.5px var(--font-code);color:var(--ink)">read_step('name.step')</code>; files the script writes (<code style="font:11.5px var(--font-code);color:var(--ink)">m.save('u.vtu', …)</code>) appear here for download</span>
     </div>
     <div class="console-wrap">
       <div class="pane-head"><b>Output</b><span class="spacer"></span><button id="clearBtn" class="btn small">Clear</button></div>
@@ -382,7 +391,7 @@ print(f"max u = {u.max():.6f}")
 <!-- ======================= Python side helper ======================= -->
 <script type="text/plain" id="py-helper">
 # Helper that runs inside Pyodide next to the user's script.
-# _viz_run(code)          -> JSON: the meshes found in the namespace and the arrays plottable on each,
+# _viz_run(code, geometry) -> JSON (the Geometry script runs first, in the same namespace): the meshes found in the namespace and the arrays plottable on each,
 #                            the web plots the script itself displayed with .show(), and the output files
 # _viz_payload(i, nrefs)  -> JSON for SkfemViewer.mount (skfemx.visuals.web.plot(...).to_json())
 # Everything is sampled by skfemx itself; scikit-fem objects (if a script imports scikit-fem, which is
@@ -518,11 +527,22 @@ def _add(g, name, spec):
     return True
 
 
+def _cad_types():
+    cad = sys.modules.get('skfemx.cad')
+    return None if cad is None else (cad.Shape, cad.Assembly)
+
+
 def _inspect(ns):
-    meshes, bases, arrays = [], [], []
+    meshes, bases, arrays, shapes = [], [], [], []
     seen = set()
     sk = _skfem_types()
+    cad = _cad_types()
     for name, v in _walk(ns):
+        if cad is not None and isinstance(v, cad):
+            # named shapes only: not each tool of a list of cuts
+            if '[' not in name and all(v is not s for _, s in shapes) and len(shapes) < _MAXCOLS:
+                shapes.append((name, v))
+            continue
         if sk is not None and isinstance(v, sk[0]):
             try:
                 v = _x_mesh(v)
@@ -558,7 +578,8 @@ def _inspect(ns):
         if all(b.mesh is not m for _, m in meshes):
             meshes.append(('%s.mesh' % name, b.mesh))
 
-    groups = []
+    # CAD shapes and assemblies first, then the meshes
+    groups = [dict(cad=v, label=name) for name, v in shapes]
     for name, m in meshes:
         if m.nelements > 0:
             _group(groups, m, name)
@@ -584,6 +605,8 @@ def _inspect(ns):
             continue
         # plain arrays: one value per vertex or element of a mesh
         for g in groups:
+            if 'cad' in g:
+                continue
             m = g['mesh']
             if a.shape[0] == m.nvertices:
                 _add(g, aname + ' (vertex values)', a)
@@ -595,9 +618,17 @@ def _inspect(ns):
 def _public(groups):
     out = []
     for i, g in enumerate(groups):
-        if 'plot' in g:
+        if 'cad' in g:
+            v = g['cad']
+            if hasattr(v, 'parts'):
+                out.append(dict(id=i, label=g['label'], shown=False, cad=True, fields=['part'], mesh='Assembly',
+                                nelements=len(v.parts), what='%d parts, %d contacts' % (len(v.parts), len(v.contacts))))
+            else:
+                out.append(dict(id=i, label=g['label'], shown=False, cad=True, fields=['face'], mesh='Shape',
+                                nelements=v.nfaces, what='%d faces, volume %.6g' % (v.nfaces, v.volume)))
+        elif 'plot' in g:
             d = g['plot'].data
-            out.append(dict(id=i, label=g['label'], shown=True, fields=d.fields,
+            out.append(dict(id=i, label=g['label'], shown=True, fields=d.fields, cad=bool(d.meta.get('cad')),
                             mesh=d.meta.get('mesh', d.cell_type),
                             nelements=int(d.meta.get('nelements', d.nelements))))
         else:
@@ -633,29 +664,35 @@ def _clean_tb(e):
     stack = [f for f in tbe.stack if f.filename != __file__ and
              not f.filename.endswith('viz_helper.py') and f.filename != '<exec>']
     tbe.stack = traceback.StackSummary.from_list(stack)
-    line = None
+    line, tab = None, None
     for f in stack:
-        if f.filename == '<editor>':
-            line = f.lineno
-    if isinstance(e, SyntaxError) and e.filename == '<editor>':
-        line = e.lineno
-    return ''.join(tbe.format()), line
+        if f.filename in _TABS:
+            line, tab = f.lineno, _TABS[f.filename]
+    if isinstance(e, SyntaxError) and e.filename in _TABS:
+        line, tab = e.lineno, _TABS[e.filename]
+    return ''.join(tbe.format()), line, tab
 
 
-def _viz_run(code):
+_TABS = {'<editor>': 'analysis', '<geometry>': 'geometry'}
+
+
+def _viz_run(code, geometry=''):
     global _GROUPS
     ns = {'__name__': '__main__'}
     sys.argv = [WORKDIR + '/script.py']
     os.chdir(WORKDIR)
     del _SHOWN[:]
-    _patch_skfem(code)
-    err, errline = None, None
+    _patch_skfem(geometry + '\n' + code)
+    err, errline, errtab = None, None, None
     linecache.cache['<editor>'] = (len(code), None, code.splitlines(True), '<editor>')
+    linecache.cache['<geometry>'] = (len(geometry), None, geometry.splitlines(True), '<geometry>')
     t0 = time.perf_counter()
     try:
+        if geometry.strip():
+            exec(compile(geometry, '<geometry>', 'exec'), ns)
         exec(compile(code, '<editor>', 'exec'), ns)
     except BaseException as e:   # noqa
-        err, errline = _clean_tb(e)
+        err, errline, errtab = _clean_tb(e)
     elapsed = time.perf_counter() - t0
     sys.stdout.flush()
     shown = [dict(plot=p, label=p.options.get('title') or 'plot %d shown by the script' % (i + 1))
@@ -666,12 +703,16 @@ def _viz_run(code):
     except Exception as e:
         _GROUPS = shown
         ierr = ''.join(traceback.format_exception(type(e), e, e.__traceback__))
-    return json.dumps(dict(error=err, errline=errline, elapsed=elapsed,
+    return json.dumps(dict(error=err, errline=errline, errtab=errtab, elapsed=elapsed,
                            items=_public(_GROUPS), inspect_error=ierr, outputs=_outputs()))
 
 
 def _viz_payload(idx, nrefs=-1):
     g = _GROUPS[int(idx)]
+    if 'cad' in g:
+        if 'plot' not in g:
+            g['plot'] = g['cad'].plot()
+        return g['plot'].to_json()
     if 'plot' in g:
         return g['plot'].to_json()
     kwargs = {}
@@ -756,7 +797,7 @@ async function handle(msg) {
       post({ type: 'file', id: msg.id, data }, [data.buffer]);
     } else if (msg.cmd === 'run') {
       // packages of the Pyodide distribution that the script imports (sympy, scipy, …)
-      let src = msg.code;
+      let src = (msg.geometry || '') + '\n' + msg.code;
       try {
         if (/^\s*(?:from|import)\s+meshio\b/m.test(src) && !meshioTried) {
           meshioTried = true;
@@ -768,7 +809,7 @@ async function handle(msg) {
           messageCallback: (s) => { if (/^Loading /.test(s)) post({ type: 'note', text: s }); },
         });
       } catch (e) { /* the import fails in the script with a proper traceback */ }
-      post({ type: 'result', id: msg.id, json: vh._viz_run(msg.code) });
+      post({ type: 'result', id: msg.id, json: vh._viz_run(msg.code, msg.geometry || '') });
     } else if (msg.cmd === 'payload') {
       post({ type: 'payload', id: msg.id, json: vh._viz_payload(msg.item, msg.nrefs) });
     }
@@ -988,7 +1029,50 @@ ta.addEventListener('keydown', (e) => {
 function onEdit() {
   queueRefresh(); updateCursor(); syncMeshSelect();
   if (errLine) setError(null);
-  store.set('script', ta.value);
+  store.set(STORE_KEY[activeTab], ta.value);
+  if (activeTab === 'geometry') $('geomDot').hidden = !ta.value.trim();
+}
+
+/* ----- two scripts, Geometry and Analysis, sharing one editor and one namespace ----- */
+const STORE_KEY = { geometry: 'geometry', analysis: 'script' };
+const buffers = { geometry: { text: '', start: 0, end: 0, top: 0 }, analysis: { text: '', start: 0, end: 0, top: 0 } };
+let activeTab = 'analysis';
+const scriptOf = (tab) => (tab === activeTab ? ta.value : buffers[tab].text);
+function setScriptOf(tab, text) {
+  if (tab === activeTab) { ta.value = text; ta.setSelectionRange(0, 0); ta.scrollTop = 0; onEdit(); return; }
+  buffers[tab] = { text, start: 0, end: 0, top: 0 };
+  store.set(STORE_KEY[tab], text);
+  if (tab === 'geometry') $('geomDot').hidden = !text.trim();
+}
+function switchTab(tab) {
+  if (tab === activeTab) return;
+  buffers[activeTab] = { text: ta.value, start: ta.selectionStart, end: ta.selectionEnd, top: ta.scrollTop };
+  activeTab = tab;
+  const b = buffers[tab];
+  ta.value = b.text;
+  ta.setSelectionRange(b.start, b.end);
+  setError(null);
+  onEdit();
+  ta.scrollTop = b.top; syncScroll();
+  for (const t of ['geometry', 'analysis']) $('tab-' + t).setAttribute('aria-selected', String(t === tab));
+  $('geomDot').hidden = !scriptOf('geometry').trim();
+  store.set('tab', tab);
+}
+for (const t of ['geometry', 'analysis']) $('tab-' + t).addEventListener('click', () => { switchTab(t); ta.focus(); });
+/* a script with "# %% geometry" and "# %% analysis" lines (cells) fills both tabs; the markers
+   are comments, so the file also runs as it is */
+const CELL_RX = /^# %%[ \t]*(geometry|analysis)\b.*$/gm;
+function splitCells(text) {
+  const marks = [...text.matchAll(CELL_RX)];
+  if (!marks.some((m) => m[1] === 'geometry')) return { geometry: '', analysis: text };
+  const out = { geometry: '', analysis: '' };
+  marks.forEach((m, i) => {
+    const from = m.index + m[0].length + 1, to = i + 1 < marks.length ? marks[i + 1].index : text.length;
+    out[m[1]] += text.slice(Math.min(from, to), to);
+  });
+  const head = text.slice(0, marks[0].index);
+  if (head.trim()) out.geometry = head + out.geometry;
+  return out;
 }
 ta.addEventListener('input', onEdit);
 ta.addEventListener('scroll', syncScroll);
@@ -1156,9 +1240,10 @@ function setOrigin(o) {
   try { history.replaceState(null, '', url); } catch (e) { /* ignore */ }
 }
 function setScript(text, o) {
-  ta.value = text.replace(/\r\n?/g, '\n');
-  ta.setSelectionRange(0, 0); ta.scrollTop = 0;
-  onEdit();
+  const cells = splitCells(text.replace(/\r\n?/g, '\n'));
+  switchTab(cells.analysis.trim() || !cells.geometry.trim() ? 'analysis' : 'geometry');
+  setScriptOf('geometry', cells.geometry);
+  setScriptOf('analysis', cells.analysis);
   setOrigin(o);
   resetViewOptions();
   lastPlot = null; store.set('plot', null);
@@ -1229,28 +1314,30 @@ srcDlg.addEventListener('click', (e) => { if (e.target === srcDlg) srcDlg.close(
 const meshSel = $('meshSel');
 const uploads = new Map();   // name -> Uint8Array; written to the Python working directory
 const pyStr = (s) => "'" + s.replace(/\\/g, '\\\\').replace(/'/g, "\\'") + "'";
-const loadCode = (name) => `Mesh.load(${pyStr(name)})`;
+const isStep = (name) => /\.(step|stp)$/i.test(name);
+const loadCode = (name) => (isStep(name) ? `read_step(${pyStr(name)})` : `Mesh.load(${pyStr(name)})`);
 
 function fillMeshSelect() {
   meshSel.innerHTML = '';
   for (const m of MESHES) meshSel.add(new Option(m.label, m.id));
   if (uploads.size) {
     const g = document.createElement('optgroup'); g.label = 'Uploaded files';
-    for (const name of uploads.keys()) g.appendChild(new Option(name, 'file:' + name));
-    meshSel.appendChild(g);
+    for (const name of uploads.keys()) if (!isStep(name)) g.appendChild(new Option(name, 'file:' + name));
+    if (g.children.length) meshSel.appendChild(g);
   }
   meshSel.add(new Option('Upload mesh file…', 'upload'));
   meshSel.add(new Option('Custom (edited in script)', 'custom'));
   syncMeshSelect();
 }
 function syncMeshSelect() {
-  const mm = ta.value.match(M_LINE);
+  const mm = scriptOf('analysis').match(M_LINE);
   const code = mm ? mm[1].trim() : null;
   const hit = MESHES.find((x) => x.code === code);
   const file = [...uploads.keys()].find((n) => loadCode(n) === code);
   meshSel.value = hit ? hit.id : file ? 'file:' + file : 'custom';
 }
 function setMeshLine(code) {
+  switchTab('analysis');
   const v = ta.value;
   const mm = v.match(M_LINE);
   let nv;
@@ -1322,10 +1409,13 @@ function renderFiles() {
   for (const [name, bytes] of uploads) {
     const chip = document.createElement('span'); chip.className = 'chip';
     const use = document.createElement('button'); use.type = 'button';
-    use.title = `Use in the script: m = ${loadCode(name)}`;
+    use.title = isStep(name) ? `Insert ${loadCode(name)} into the Geometry script` : `Use in the script: m = ${loadCode(name)}`;
     const sz = document.createElement('small'); sz.textContent = fmtSize(bytes.length);
     use.append(name, sz);
-    use.addEventListener('click', () => { setMeshLine(loadCode(name)); if (ready) runScript(); });
+    use.addEventListener('click', () => {
+      if (isStep(name)) { switchTab('geometry'); insertText(loadCode(name)); return; }
+      setMeshLine(loadCode(name)); if (ready) runScript();
+    });
     const x = document.createElement('button'); x.type = 'button'; x.className = 'x'; x.textContent = '×';
     x.title = `Remove ${name}`; x.setAttribute('aria-label', `Remove ${name}`);
     x.addEventListener('click', () => {
@@ -1493,13 +1583,13 @@ async function runScript() {
   runCount++;
   setBusy(true, 'Running script…');
   con.textContent = '';
-  log(`Run ${runCount}`, 'info');
+  const geometry = scriptOf('geometry'), code = activeTab === 'analysis' ? scriptOf('analysis') : '';
+  log(`Run ${runCount}` + (geometry.trim() ? (activeTab === 'analysis' ? ' · Geometry + Analysis' : ' · Geometry') : ''), 'info');
   setError(null);
-  const code = ta.value;
   let res;
   try {
-    if (/^\s*(?:from|import)\s+skfem\b/m.test(code)) await ensureSkfem();
-    const r = await call('run', { code });
+    if (/^\s*(?:from|import)\s+skfem\b/m.test(geometry + '\n' + code)) await ensureSkfem();
+    const r = await call('run', { code, geometry });
     res = JSON.parse(r.json);
   } catch (e) {
     if (e.message !== 'Stopped') { log(String(e.message || e), 'err'); setBusy(false); }
@@ -1508,7 +1598,7 @@ async function runScript() {
   setBusy(false);
   if (res.error) {
     log(res.error, 'err');
-    if (res.errline) setError(res.errline);
+    if (res.errline) { if (res.errtab && res.errtab !== activeTab) switchTab(res.errtab); setError(res.errline); }
   }
   if (res.inspect_error) log('Inspection failed:\n' + res.inspect_error, 'err');
   const nf = res.items.reduce((a, i) => a + i.fields.length, 0);
@@ -1588,12 +1678,24 @@ function showPlot(plot, item) {
     theme: theme === 'light' || theme === 'dark' ? theme : null,
   };
   // a plot shown by the script keeps the options it was created with
+  const cad = !!(plot.data.meta && plot.data.meta.cad);
   const options = item.shown ? Object.assign(defaults, { title: item.label }, plot.options)
-    : Object.assign(defaults, vopts, { field, title: `${item.label} · ${item.mesh}` });
+    : cad ? Object.assign(defaults, plot.options, { title: `${item.label} · ${item.mesh}` })
+      : Object.assign(defaults, vopts, { field, title: `${item.label} · ${item.mesh}` });
+  options.onpick = cad ? onCadPick : null;
+  if (cad && !pickHinted) { pickHinted = true; log('Click a face in the viewer to insert its name into the script at the cursor.', 'info'); }
   viewerHost.hidden = false; $('empty').hidden = true;
   if (handle) handle.update(plot.data, options);
   else handle = SkfemViewer.mount(viewerHost, plot.data, options);
   $('rendererLbl').textContent = handle.renderer;
+}
+let pickHinted = false;
+/* a click on a CAD model: the face's (or part's) names; the first goes into the script at the cursor */
+function onCadPick(hit) {
+  if (!hit.label) return;
+  const names = hit.label.split(', ');
+  insertText(pyStr(names[0]));
+  log(`Picked ${hit.field} ${hit.index}: ${names.join(', ')}`, 'info');
 }
 function setItems(list) {
   items = list;
@@ -1607,9 +1709,15 @@ function setItems(list) {
   dataSel.disabled = false;
   for (const it of list) {
     const nf = it.fields.length;
-    dataSel.add(new Option(`${it.label} · ${it.mesh}, ${it.nelements.toLocaleString()} elements · ${nf ? nf + ' field' + (nf === 1 ? '' : 's') : 'mesh only'}`, it.id));
+    dataSel.add(new Option(it.what ? `${it.label} · ${it.mesh}, ${it.what}`
+      : `${it.label} · ${it.mesh}, ${it.nelements.toLocaleString()} elements · ${nf ? nf + ' field' + (nf === 1 ? '' : 's') : 'mesh only'}`, it.id));
   }
-  const pick = list.find((i) => i.label === lastPlot) || list.find((i) => i.fields.length) || list[0];
+  // the Geometry tab shows the CAD model; the Analysis tab prefers fields
+  // the last shape is usually the finished part
+  const lastCad = list.filter((i) => i.cad && !i.shown).pop() || list.find((i) => i.cad);
+  const pick = list.find((i) => i.label === lastPlot) || (activeTab === 'geometry' && list.find((i) => i.cad && i.shown))
+    || (activeTab === 'geometry' && lastCad) || list.find((i) => !i.cad && i.fields.length) || list.find((i) => !i.cad)
+    || lastCad || list[0];
   dataSel.value = String(pick.id);
   loadItem();
 }
@@ -1668,6 +1776,8 @@ splitter.addEventListener('keydown', (e) => {
   try { savedOrigin = JSON.parse(store.get('origin') || 'null'); } catch (e) { savedOrigin = null; }
   ta.value = saved && saved.trim() ? saved : STARTER;
   onEdit();
+  setScriptOf('geometry', store.get('geometry') || '');
+  if (store.get('tab') === 'geometry') switchTab('geometry');
   // ?src=… opens that file, unless it is the (possibly edited) script already in the editor
   const want = GH.parse(params.get('src') || '');
   if (want && /\.py$/i.test(want.path) && !(saved && savedOrigin && GH.key(savedOrigin) === GH.key(want))) {
