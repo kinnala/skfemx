@@ -224,6 +224,9 @@ asm = assembly(core=sphere(0.5, name="core"), shell=sphere(1, name="skin") - sph
 m = asm.mesh(h=0.2)                       # m.subdomains["core"], m.subdomains["shell"]
 m.boundaries["core|shell"]                # the interface, meshed once
 m.boundaries["shell/skin.skin"]           # faces as "part/name"
+
+print(m.mesh_report)                      # dihedral-angle histogram, counts per tag, timings
+m = ball.mesh(h=0.02, progress=lambda stage, n: print(stage, n))   # Ctrl-C stops it
 ```
 
 * `shape.snap(mesh)` moves each boundary node of a tagged tetrahedral mesh
@@ -619,6 +622,17 @@ python -m skfemx.workbench                  # serve it and open the browser
   `# %% analysis` lines (as the CAD examples have) fills both tabs when
   opened; as a file it runs unchanged. STEP files can be uploaded and read
   with `read_step`.
+* **Meshing in the page.** With a shape or assembly selected, the viewer
+  bar offers an element size, the order and a Mesh button. The mesh is
+  shown cut open and coloured by element quality, next to a report panel:
+  the histogram of the smallest dihedral angles, counts, tags and timings.
+  The status line follows the mesher's progress. In Pyodide a mesh takes
+  1.2–1.8 times as long as natively; the bracket of example 14 meshes in
+  0.26 s.
+* **Stop.** `python -m skfemx.workbench` serves the page cross-origin
+  isolated (COOP/COEP). There, Stop interrupts the script, or the mesher,
+  within about 0.1 s through Pyodide's interrupt buffer, and Python keeps
+  its state. Elsewhere, for example on GitHub Pages, Stop restarts Python.
 * `plot(...).show()` displays the plot in the viewer pane.
 * A script that imports `skfem` installs SciPy and scikit-fem on demand.
 

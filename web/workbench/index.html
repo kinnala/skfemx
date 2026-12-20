@@ -241,6 +241,28 @@ input[type="text"], input[type="search"] {
 .viewer-bar select { height: 26px; font-size: 12px; }
 .viewer-bar .spacer { flex: 1; }
 #dataSel { max-width: 30em; font-family: var(--font-code); }
+#meshCtl input { width: 6.5em; height: 26px; font-size: 12px; }
+/* the mesh report: counts, timings and the histogram of the elements' smallest dihedral angles */
+.mesh-report {
+  position: absolute; left: 10px; bottom: 10px; z-index: 5; width: 260px; max-height: calc(100% - 20px); overflow: auto;
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: 0 2px 10px rgba(0,0,0,.12);
+  font-size: 11.5px; color: var(--muted); padding: 8px 10px 6px;
+}
+.mesh-report .head { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+.mesh-report .head b { color: var(--ink); font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
+.mesh-report .head .spacer { flex: 1; }
+.mesh-report .head button { border: 0; background: none; color: var(--muted); cursor: pointer; font-size: 14px; line-height: 1; padding: 0 2px; }
+.mesh-report .head button:hover { color: var(--bad); }
+.mesh-report .num { color: var(--ink); font-family: var(--font-code); font-size: 11px; }
+.mesh-report .row { display: flex; justify-content: space-between; gap: 8px; }
+.mesh-report svg { display: block; width: 100%; height: 86px; margin: 6px 0 2px; }
+.mesh-report svg .bar { fill: var(--ok); }
+.mesh-report svg .bar.warn { fill: var(--warn); }
+.mesh-report svg .bar.bad { fill: var(--bad); }
+.mesh-report svg text { fill: var(--muted); font-size: 9px; font-family: var(--font-ui); }
+.mesh-report details { margin-top: 4px; }
+.mesh-report summary { cursor: pointer; }
+.mesh-report ul { margin: 2px 0 0; padding-left: 14px; max-height: 8em; overflow: auto; }
 .stage { position: relative; flex: 1; min-height: 0; background: var(--canvas); overflow: hidden; }
 #viewerHost { position: absolute; inset: 0; }
 /* blend the viewer into the workbench palette (it follows the same light/dark switch) */
@@ -325,11 +347,17 @@ input[type="text"], input[type="search"] {
           <option value="3">3×</option>
         </select>
       </label>
+      <span class="grp" id="meshCtl" hidden title="Mesh the shape (shape.mesh(h=…, order=…)): Delaunay refinement on the exact geometry; Stop interrupts it">h
+        <input id="meshH" type="number" min="0" step="any" aria-label="Element size h">
+        <select id="meshOrder" aria-label="Element order"><option value="1">linear</option><option value="2">quadratic</option></select>
+        <button id="meshBtn" class="btn small primary">Mesh</button>
+      </span>
       <span class="spacer"></span>
       <span class="grp" id="rendererLbl" title="Renderer used by the web viewer (skfemx.visuals.web)"></span>
     </div>
     <div class="stage" id="stage">
       <div id="viewerHost" hidden></div>
+      <div id="meshReport" class="mesh-report" hidden aria-label="Mesh report"></div>
       <div class="empty" id="empty">
         <strong id="emptyTitle">Loading Python</strong>
         <span id="emptyMsg">Pyodide, NumPy and skfemx (Rust compiled to WebAssembly, with its own mesh I/O and web viewer) are downloaded on first use (about /*@STARTUP_MB@*/ MB, cached afterwards). SciPy and scikit-fem are installed only if a script imports scikit-fem.</span>
@@ -394,6 +422,7 @@ print(f"max u = {u.max():.6f}")
 # _viz_run(code, geometry) -> JSON (the Geometry script runs first, in the same namespace): the meshes found in the namespace and the arrays plottable on each,
 #                            the web plots the script itself displayed with .show(), and the output files
 # _viz_payload(i, nrefs)  -> JSON for SkfemViewer.mount (skfemx.visuals.web.plot(...).to_json())
+# _viz_mesh(i, h, order)  -> JSON: item i (a CAD shape or assembly) meshed (the Mesh button), as a new item
 # Everything is sampled by skfemx itself; scikit-fem objects (if a script imports scikit-fem, which is
 # then installed on demand) are converted to skfemx for plotting.
 import os, sys, json, time, traceback, linecache
@@ -615,16 +644,22 @@ def _inspect(ns):
     return groups
 
 
-def _public(groups):
+def _round2(x):
+    """x to two significant digits."""
+    return float('%.2g' % x)
+
+
+def _public(groups, start=0):
     out = []
-    for i, g in enumerate(groups):
+    for i, g in enumerate(groups, start):
         if 'cad' in g:
             v = g['cad']
+            h = _round2(v.size / 15)
             if hasattr(v, 'parts'):
-                out.append(dict(id=i, label=g['label'], shown=False, cad=True, fields=['part'], mesh='Assembly',
+                out.append(dict(id=i, label=g['label'], shown=False, cad=True, fields=['part'], mesh='Assembly', h=h,
                                 nelements=len(v.parts), what='%d parts, %d contacts' % (len(v.parts), len(v.contacts))))
             else:
-                out.append(dict(id=i, label=g['label'], shown=False, cad=True, fields=['face'], mesh='Shape',
+                out.append(dict(id=i, label=g['label'], shown=False, cad=True, fields=['face'], mesh='Shape', h=h,
                                 nelements=v.nfaces, what='%d faces, volume %.6g' % (v.nfaces, v.volume)))
         elif 'plot' in g:
             d = g['plot'].data
@@ -632,10 +667,63 @@ def _public(groups):
                             mesh=d.meta.get('mesh', d.cell_type),
                             nelements=int(d.meta.get('nelements', d.nelements))))
         else:
+            report = getattr(g['mesh'], 'mesh_report', None)
             out.append(dict(id=i, label=g['label'], shown=False, fields=list(g['fields']),
-                            mesh=type(g['mesh']).__name__,
-                            nelements=int(g['mesh'].nelements)))
+                            mesh=type(g['mesh']).__name__, preview=bool(g.get('preview')),
+                            nelements=int(g['mesh'].nelements), report=dict(report) if report else None))
     return out
+
+
+def _note(text):
+    """A status line in the page while Python is busy (posted straight from the worker)."""
+    try:
+        import js
+        from pyodide.ffi import to_js
+        js.postMessage(to_js({'type': 'note', 'text': text}, dict_converter=js.Object.fromEntries))
+    except Exception:
+        pass
+
+
+def _viz_mesh(idx, h=None, order=1):
+    """The Mesh button: mesh the shape or assembly of item ``idx`` and add the
+    mesh as a new item, with each element's smallest dihedral angle (and part)
+    to plot and its report."""
+    g = _GROUPS[int(idx)]
+    if 'cad' not in g:
+        raise ValueError('only CAD shapes and assemblies can be meshed here')
+    shape, label = g['cad'], g['label']
+    h = float(h) if h not in (None, '') and float(h) > 0 else _round2(shape.size / 15)
+    order = int(order)
+    last = [0.0]
+
+    def progress(stage, n):
+        t = time.perf_counter()
+        if t - last[0] > 0.2:
+            last[0] = t
+            _note('Meshing %s: %s%s' % (label, stage, ', %d vertices' % n if n else ''))
+
+    t0 = time.perf_counter()
+    try:
+        m = shape.mesh(h=h, order=order, progress=progress)
+    except KeyboardInterrupt:
+        return json.dumps(dict(cancelled=True, elapsed=time.perf_counter() - t0))
+    except Exception as e:
+        return json.dumps(dict(error='%s: %s' % (type(e).__name__, e), elapsed=time.perf_counter() - t0))
+    elapsed = time.perf_counter() - t0
+    code = '%s.mesh(h=%g%s)' % (label, h, ', order=2' if order == 2 else '')
+    grp = dict(mesh=m, label=code, fields={}, preview=True)
+    from skfemx.cad import dihedral_angles
+    lo, _ = dihedral_angles(m)
+    _add(grp, 'smallest dihedral angle (element values)', lo)
+    if hasattr(shape, 'parts'):
+        part = np.zeros(m.nelements)
+        for k, name in enumerate(shape.parts):
+            part[m.subdomains[name]] = k
+        _add(grp, 'part (element values)', part)
+    _GROUPS.append(grp)
+    item = _public([grp], len(_GROUPS) - 1)[0]
+    item.update(source=int(idx), h=h, source_label=label)   # the Mesh controls stay, for remeshing
+    return json.dumps(dict(item=item, code='m = ' + code, elapsed=elapsed, text=str(m.mesh_report)))
 
 
 def _outputs():
@@ -755,6 +843,9 @@ async function handle(msg) {
       // module worker: Pyodide 314+ no longer runs in classic workers (importScripts)
       const { loadPyodide } = await import(msg.indexURL + 'pyodide.mjs');
       pyodide = await loadPyodide({ indexURL: msg.indexURL });
+      // Stop without restarting: the page writes 2 (SIGINT) here, and Python
+      // raises KeyboardInterrupt at its next check (the mesher checks too)
+      if (msg.interrupt) pyodide.setInterruptBuffer(msg.interrupt);
       pyodide.setStdout({ batched: (s) => post({ type: 'stdout', text: s }) });
       pyodide.setStderr({ batched: (s) => post({ type: 'stderr', text: s }) });
       post({ type: 'progress', text: 'Loading NumPy…', frac: 0.4 });
@@ -812,6 +903,8 @@ async function handle(msg) {
       post({ type: 'result', id: msg.id, json: vh._viz_run(msg.code, msg.geometry || '') });
     } else if (msg.cmd === 'payload') {
       post({ type: 'payload', id: msg.id, json: vh._viz_payload(msg.item, msg.nrefs) });
+    } else if (msg.cmd === 'mesh') {
+      post({ type: 'mesh', id: msg.id, json: vh._viz_mesh(msg.item, msg.h, msg.order) });
     }
   } catch (err) {
     post({ type: 'error', id: msg.id, cmd: msg.cmd, text: String(err && err.message || err) });
@@ -1491,6 +1584,10 @@ $('clearBtn').addEventListener('click', () => { con.textContent = ''; });
    ===================================================================== */
 const statusEl = $('status'), runBtn = $('runBtn'), stopBtn = $('stopBtn');
 let worker = null, ready = false, installed = false, busy = false, reqId = 0, runCount = 0;
+// with cross-origin isolation (COOP/COEP headers), Stop interrupts Python through a shared
+// buffer and keeps its state; otherwise it terminates the worker and starts a new one
+const interruptBuf = (self.crossOriginIsolated && typeof SharedArrayBuffer === 'function')
+  ? new Uint8Array(new SharedArrayBuffer(1)) : null;
 let skfemReady = null, bootSource = Promise.resolve();   // skfemReady: promise of the on-demand scikit-fem install
 let autoRun = true;          // run the script once Python is first ready, but not after Stop restarts it
 const pending = new Map();
@@ -1510,7 +1607,7 @@ function startWorker() {
   w.onmessage = onWorkerMessage;
   w.onerror = (e) => { setStatus('error', 'Worker error'); log(String(e.message || e), 'err'); };
   setStatus('loading', 'Starting Pyodide…');
-  w.postMessage({ cmd: 'init', indexURL: PYODIDE_URL });
+  w.postMessage({ cmd: 'init', indexURL: PYODIDE_URL, interrupt: interruptBuf });
   skfemReady = null;
   // the skfemx wheel is downloaded here while the worker boots Pyodide
   bundled(SKFEMX_SPEC).then((skfemxWheel) => {
@@ -1522,6 +1619,7 @@ function startWorker() {
   }).catch((e) => { if (w === worker) bootError('The skfemx wheel could not be loaded: ' + e.message); });
 }
 function call(cmd, args) {
+  if (interruptBuf) interruptBuf[0] = 0;
   return new Promise((resolve, reject) => {
     const id = ++reqId;
     pending.set(id, { resolve, reject });
@@ -1564,16 +1662,26 @@ function onWorkerMessage(ev) {
 function setBusy(b, text) {
   busy = b;
   runBtn.disabled = b || !ready;
+  meshBtn.disabled = b || !ready;
   stopBtn.hidden = !b;
   setStatus(b ? 'busy' : 'ready', b ? text : versionText);
 }
-stopBtn.addEventListener('click', () => {
+function restartWorker() {
   worker.terminate();
   for (const p of pending.values()) p.reject(new Error('Stopped'));
   pending.clear();
-  busy = false; stopBtn.hidden = true; runBtn.disabled = true;
+  busy = false; stopBtn.hidden = true; runBtn.disabled = true; meshBtn.disabled = true;
   log('Stopped. Restarting Python…', 'err');
   startWorker();
+}
+let stopSeq = 0;
+stopBtn.addEventListener('click', () => {
+  if (!interruptBuf) { restartWorker(); return; }
+  // interrupt; if Python does not get back within 3 s (a long call that checks no signals), restart it
+  const seq = ++stopSeq, id = reqId;
+  interruptBuf[0] = 2;
+  setStatus('busy', 'Interrupting…');
+  setTimeout(() => { if (seq === stopSeq && busy && reqId === id) restartWorker(); }, 3000);
 });
 runBtn.addEventListener('click', () => runScript());
 
@@ -1598,6 +1706,7 @@ async function runScript() {
   setBusy(false);
   if (res.error) {
     log(res.error, 'err');
+    if (/KeyboardInterrupt/.test(res.error)) log('Stopped (Python kept its state).', 'err');
     if (res.errline) { if (res.errtab && res.errtab !== activeTab) switchTab(res.errtab); setError(res.errline); }
   }
   if (res.inspect_error) log('Inspection failed:\n' + res.inspect_error, 'err');
@@ -1666,7 +1775,7 @@ function showEmpty(title, msg) {
 }
 function showPlot(plot, item) {
   if (handle && !shownPlot) snapshotView();
-  shownPlot = !!item.shown;
+  shownPlot = !!(item.shown || item.preview);   // their view options are not carried over
   const names = plot.data.fields.map((f) => f.name);
   const field = names.includes(vopts.field) ? vopts.field
     : names.find((n) => /^u\b/.test(n)) || names.find((n) => !/^(b|f)\b/.test(n)) || names[0];
@@ -1681,7 +1790,10 @@ function showPlot(plot, item) {
   const cad = !!(plot.data.meta && plot.data.meta.cad);
   const options = item.shown ? Object.assign(defaults, { title: item.label }, plot.options)
     : cad ? Object.assign(defaults, plot.options, { title: `${item.label} · ${item.mesh}` })
-      : Object.assign(defaults, vopts, { field, title: `${item.label} · ${item.mesh}` });
+      // a mesh from the Mesh button: its quality, cut open at the middle
+      : item.preview ? Object.assign(defaults, { cmap: vopts.cmap || defaults.cmap, field: names[0], clip: 'x', clip_position: 0.5,
+        title: `${item.label} · ${item.mesh}` })
+        : Object.assign(defaults, vopts, { field, title: `${item.label} · ${item.mesh}` });
   options.onpick = cad ? onCadPick : null;
   if (cad && !pickHinted) { pickHinted = true; log('Click a face in the viewer to insert its name into the script at the cursor.', 'info'); }
   viewerHost.hidden = false; $('empty').hidden = true;
@@ -1701,17 +1813,14 @@ function setItems(list) {
   items = list;
   dataSel.innerHTML = '';
   if (!list.length) {
+    syncMeshCtl(null);
     dataSel.add(new Option('No mesh in namespace', ''));
     dataSel.disabled = true;
     showEmpty('Nothing to show', 'The script did not leave a mesh or a solution array in its namespace.');
     return;
   }
   dataSel.disabled = false;
-  for (const it of list) {
-    const nf = it.fields.length;
-    dataSel.add(new Option(it.what ? `${it.label} · ${it.mesh}, ${it.what}`
-      : `${it.label} · ${it.mesh}, ${it.nelements.toLocaleString()} elements · ${nf ? nf + ' field' + (nf === 1 ? '' : 's') : 'mesh only'}`, it.id));
-  }
+  for (const it of list) addOption(it);
   // the Geometry tab shows the CAD model; the Analysis tab prefers fields
   // the last shape is usually the finished part
   const lastCad = list.filter((i) => i.cad && !i.shown).pop() || list.find((i) => i.cad);
@@ -1721,6 +1830,101 @@ function setItems(list) {
   dataSel.value = String(pick.id);
   loadItem();
 }
+function addOption(it) {
+  const nf = it.fields.length;
+  dataSel.add(new Option(it.what ? `${it.label} · ${it.mesh}, ${it.what}`
+    : `${it.label} · ${it.mesh}, ${it.nelements.toLocaleString()} elements · ${nf ? nf + ' field' + (nf === 1 ? '' : 's') : 'mesh only'}`, it.id));
+}
+
+/* ----- meshing CAD items (the Mesh button) and mesh reports ----- */
+const meshCtl = $('meshCtl'), meshH = $('meshH'), meshOrder = $('meshOrder'), meshBtn = $('meshBtn'), reportEl = $('meshReport');
+function selectedItem() { return items.find((i) => String(i.id) === dataSel.value); }
+// the shape an item can be meshed from: a CAD item, or the shape of a mesh made with the Mesh button
+function meshSource(it) {
+  if (!it) return null;
+  if (it.cad && !it.shown) return it;
+  return it.source != null ? items.find((i) => i.id === it.source) || null : null;
+}
+function syncMeshCtl(it) {
+  const src = meshSource(it);
+  meshCtl.hidden = !src;
+  if (src && meshH.dataset.for !== src.label) { meshH.value = src.h; meshH.dataset.for = src.label; }
+  showReport(it && it.report);
+}
+function el(tag, attrs, text) {
+  const e = document.createElementNS(tag === 'svg' || tag === 'rect' || tag === 'text' ? 'http://www.w3.org/2000/svg' : 'http://www.w3.org/1999/xhtml', tag);
+  for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function showReport(r) {
+  reportEl.textContent = '';
+  reportEl.hidden = !r;
+  if (!r) return;
+  const head = el('div', { class: 'head' });
+  head.append(el('b', {}, 'Mesh'), el('span', { class: 'num' }, r.mesh), el('span', { class: 'spacer' }));
+  const close = el('button', { title: 'Hide the report', 'aria-label': 'Hide the report' }, '×');
+  close.addEventListener('click', () => { reportEl.hidden = true; });
+  head.append(close);
+  reportEl.append(head);
+  const row = (k, v, title) => { const d = el('div', { class: 'row' }); if (title) d.title = title; d.append(el('span', {}, k), el('span', { class: 'num' }, v)); reportEl.append(d); };
+  row('vertices · elements', `${r.vertices.toLocaleString()} · ${r.elements.toLocaleString()}`);
+  row('dihedral angles', `${r.dihedral[0].toFixed(1)}° – ${r.dihedral[1].toFixed(1)}°`);
+  if (r.jacobian_ratio != null) row('Jacobian ratio ≥', r.jacobian_ratio.toFixed(2), 'smallest proven lower bound of an element\'s Jacobian, relative to its straight-sided value (Bernstein coefficients)');
+  // histogram of each element's smallest dihedral angle
+  const { edges, counts } = r.histogram, W = 240, H = 86, top = 10, bottom = 14, n = counts.length;
+  const svg = el('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'histogram of the elements\' smallest dihedral angles' });
+  const cmax = Math.max(1, ...counts), bw = W / n;
+  counts.forEach((c, i) => {
+    const hgt = c ? Math.max(1, (H - top - bottom) * c / cmax) : 0;
+    const bar = el('rect', { class: 'bar' + (edges[i] < 10 ? ' bad' : edges[i] < 20 ? ' warn' : ''), x: i * bw + 1, y: H - bottom - hgt, width: bw - 2, height: hgt });
+    bar.append(el('title', {}, `${edges[i]}–${edges[i + 1]}°: ${c.toLocaleString()} elements`));
+    svg.append(bar);
+  });
+  for (let i = 0; i <= n; i += 3) {
+    svg.append(el('text', { x: i * bw, y: H - 2, 'text-anchor': i === 0 ? 'start' : i === n ? 'end' : 'middle' }, `${edges[i]}°`));
+  }
+  svg.append(el('text', { x: 0, y: 8 }, 'elements by smallest dihedral angle'));
+  reportEl.append(svg);
+  const sec = r.seconds || {};
+  if (sec.total != null) row('time', `${sec.total.toFixed(2)} s`, Object.entries(sec).map(([k, v]) => `${k} ${v.toFixed(3)} s`).join(' · '));
+  for (const [what, tags] of [['subdomains', r.subdomains], ['boundaries', r.boundaries]]) {
+    const names = Object.keys(tags || {});
+    if (!names.length) continue;
+    const det = el('details');
+    det.append(el('summary', {}, `${names.length} ${what}`));
+    const ul = el('ul');
+    for (const k of names) { const li = el('li', {}, k + ' '); li.append(el('span', { class: 'num' }, tags[k].toLocaleString())); ul.append(li); }
+    det.append(ul);
+    reportEl.append(det);
+  }
+}
+async function meshSelected() {
+  const it = meshSource(selectedItem());
+  if (!it || busy || !ready) return;
+  const h = parseFloat(meshH.value) > 0 ? parseFloat(meshH.value) : it.h, order = +meshOrder.value;
+  setBusy(true, `Meshing ${it.label}…`);
+  log(`Meshing ${it.label} with h = ${h}${order === 2 ? ', quadratic' : ''}…`, 'info');
+  let res;
+  try {
+    res = JSON.parse((await call('mesh', { item: it.id, h, order })).json);
+  } catch (e) {
+    if (e.message !== 'Stopped') { log(String(e.message || e), 'err'); setBusy(false); }
+    return;
+  }
+  setBusy(false);
+  if (res.cancelled) { log(`Meshing stopped after ${res.elapsed.toFixed(2)} s.`, 'err'); return; }
+  if (res.error) { log(res.error, 'err'); return; }
+  log(res.text);
+  log(`Meshed in ${res.elapsed.toFixed(2)} s. The same mesh in the Analysis script: ${res.code}`, 'ok');
+  items.push(res.item);
+  addOption(res.item);
+  dataSel.value = String(res.item.id);
+  loadItem();
+}
+meshBtn.addEventListener('click', meshSelected);
+meshH.addEventListener('keydown', (e) => { if (e.key === 'Enter') meshSelected(); });
+
 dataSel.addEventListener('change', () => {
   const it = items.find((i) => String(i.id) === dataSel.value);
   if (it) { lastPlot = it.label; store.set('plot', it.label); }
@@ -1731,6 +1935,7 @@ subSel.addEventListener('change', loadItem);
 let loadSeq = 0;
 async function loadItem() {
   const it = items.find((i) => String(i.id) === dataSel.value);
+  syncMeshCtl(it);
   if (!it || !ready) return;
   const seq = ++loadSeq;
   subSel.disabled = !!it.shown;

@@ -29,6 +29,7 @@ import collections
 import fnmatch
 import math
 import os
+import time
 from typing import Iterable, Sequence
 
 import numpy as np
@@ -45,7 +46,8 @@ __all__ = [
     "CadError", "Plane", "XY", "YZ", "XZ", "Profile", "line", "arc", "rect", "circle", "polygon", "spline",
     "Shape", "extrude", "revolve", "loft", "box", "cylinder", "sphere", "cone", "torus", "ellipsoid",
     "union", "difference", "intersection", "Assembly", "assembly", "read_step", "cache_clear", "cache_info",
-    "kernel_version", "refine_sizes", "element_sizes", "jacobian_bounds",
+    "kernel_version", "refine_sizes", "element_sizes", "jacobian_bounds", "dihedral_angles", "mesh_report",
+    "MeshReport",
 ]
 
 
@@ -90,8 +92,10 @@ def _key(x):
     return x
 
 
-def _cached(op, *args):
-    """``_core.<op>(*args)``, cached on the arguments' contents."""
+def _cached(op, *args, extra=None):
+    """``_core.<op>(*args, **extra)``, cached on the contents of ``args``
+    (``extra``: keyword arguments that do not change the result, such as a
+    progress callback)."""
     key = (op, _key(args))
     hit = _CACHE.get(key)
     if hit is not None:
@@ -102,7 +106,7 @@ def _cached(op, *args):
     core_args = [a._b if isinstance(a, Shape) else a for a in args]
     core_args = [[s._b for s in a] if isinstance(a, list) and a and isinstance(a[0], Shape) else a
                  for a in core_args]
-    out = getattr(_core, op)(*core_args)
+    out = getattr(_core, op)(*core_args, **(extra or {}))
     out = Shape(out) if isinstance(out, _core.Brep) else out
     _CACHE[key] = out
     if len(_CACHE) > _CACHE_SIZE:
@@ -549,7 +553,7 @@ class Shape:
 
     # -- tetrahedral meshing -------------------------------------------------
     def mesh(self, h=None, size=None, facet_angle=25.0, facet_distance=None, radius_edge=2.0, gradation=0.3,
-             max_vertices=2_000_000, optimize=30.0, order=1):
+             max_vertices=2_000_000, optimize=30.0, order=1, progress=None):
         """A tetrahedral mesh (:class:`~skfemx.MeshTet`) of the solid, by
         Delaunay refinement on the exact geometry. Boundary vertices lie on
         the faces, and ``m.boundaries[name]`` holds the facets on the faces
@@ -585,18 +589,26 @@ class Shape:
             boundary edge nodes lie on the exact geometry: :meth:`snap` of
             ``MeshTet2.from_mesh(m)``, every element's Jacobian proven
             positive (:func:`jacobian_bounds`).
+        progress
+            ``progress(stage, vertices)``, called now and then while meshing
+            (``stage`` is ``"protect"``, ``"refine"`` or ``"optimize"``); an
+            exception it raises stops the meshing. Ctrl-C (and the
+            Workbench's Stop) interrupt it too.
 
         Sharp edges and corners are kept: edges between faces of different
         names, and creases, are protected (Delaunay refinement with protecting
         balls), their mesh edges are ``m.paths["a|b"]`` for the names ``a``,
         ``b`` of the faces they join, and boundary faces never straddle two
-        CAD faces. ``m.mesh_stats`` reports what the refinement did.
+        CAD faces. ``m.mesh_stats`` reports what the refinement did, and
+        ``m.mesh_report`` the quality, counts and timings
+        (:func:`mesh_report`; ``print(m.mesh_report)`` for a summary).
         """
         names = self.face_names
+        t0 = time.perf_counter()
         d = _run_mesh([self], [], self.bbox, self.size, h, size, facet_angle, facet_distance, radius_edge,
-                      gradation, max_vertices, optimize)
+                      gradation, max_vertices, optimize, progress)
         m = _tagged_mesh(d, lambda g: names[g] if g < len(names) and names[g] else ("face%d" % g,))
-        return _with_order(m, order, self.snap)
+        return _with_order(m, order, self.snap, t0)
 
     def snap(self, mesh, min_ratio=0.1, tries=6, smooth=0, relax=False):
         """``mesh`` with its boundary nodes moved onto this shape.
@@ -646,7 +658,7 @@ class Shape:
 # --------------------------------------------------------------------------
 
 def _run_mesh(shapes, contacts, bbox, diag, h, size, facet_angle, facet_distance, radius_edge, gradation,
-              max_vertices, optimize):
+              max_vertices, optimize, progress=None):
     h = float(h) if h is not None else diag / 15
     grid, background = None, None
     if callable(size):
@@ -656,7 +668,7 @@ def _run_mesh(shapes, contacts, bbox, diag, h, size, facet_angle, facet_distance
     return _cached("cad_mesh", list(shapes), [tuple(int(x) for x in c) for c in contacts], h, float(facet_angle),
                    None if facet_distance is None else float(facet_distance), float(radius_edge),
                    int(max_vertices), grid, background, None if background is None else float(gradation),
-                   float(optimize))
+                   float(optimize), extra=None if progress is None else dict(progress=progress))
 
 
 def _tagged_mesh(d, face_names, part_names=None):
@@ -706,18 +718,23 @@ def _tagged_mesh(d, face_names, part_names=None):
     return m
 
 
-def _with_order(m, order, snap):
-    if order == 1:
-        return m
-    if order != 2:
+def _with_order(m, order, snap, t0):
+    if order not in (1, 2):
         raise ValueError("order must be 1 or 2")
-    from ..mesh import MeshTet2
-    out = snap(MeshTet2.from_mesh(m), relax=True)
-    lo, _ = jacobian_bounds(out)
-    ratio = lo / jacobian_bounds(m)[0]
-    # the smallest lower bound of an element's Jacobian, relative to its straight-sided value
-    out.mesh_stats = dict(m.mesh_stats, jacobian_ratio=float(ratio.min()) if len(ratio) else 1.0)
-    return out
+    seconds = dict(m.mesh_stats.get("seconds", {}))
+    if order == 2:
+        from ..mesh import MeshTet2
+        t1 = time.perf_counter()
+        out = snap(MeshTet2.from_mesh(m), relax=True)
+        lo, _ = jacobian_bounds(out)
+        ratio = lo / jacobian_bounds(m)[0]
+        # the smallest lower bound of an element's Jacobian, relative to its straight-sided value
+        out.mesh_stats = dict(m.mesh_stats, jacobian_ratio=float(ratio.min()) if len(ratio) else 1.0)
+        seconds["p2"] = time.perf_counter() - t1
+        m = out
+    seconds["total"] = time.perf_counter() - t0
+    m.mesh_report = mesh_report(m, seconds)
+    return m
 
 
 def _snap(mesh, shapes, faces_of, min_ratio, tries, smooth, relax):
@@ -965,6 +982,80 @@ def _p2_jacobian_lower(x, dofs):
     return (_p2_detj(x, dofs) @ _B3_INV.T).min(axis=1)
 
 
+def dihedral_angles(mesh):
+    """The smallest and the largest dihedral angle (degrees) of each
+    tetrahedron of ``mesh`` (straight-sided: from its vertices)."""
+    p, t = np.asarray(mesh.p, dtype=np.float64), np.asarray(mesh.t, dtype=np.int64)
+    x = [p[:, t[k]] for k in range(4)]
+    # the outward normals of the faces opposite each vertex
+    n = []
+    for k in range(4):
+        a, b, c = (x[j] for j in range(4) if j != k)
+        v = np.cross(b - a, c - a, axis=0)
+        v /= np.linalg.norm(v, axis=0)
+        n.append(np.where(np.einsum("ij,ij->j", v, x[k] - a) > 0, -v, v))
+    ang = [np.degrees(np.pi - np.arccos(np.clip(np.einsum("ij,ij->j", n[i], n[j]), -1, 1)))
+           for i in range(4) for j in range(i + 1, 4)]
+    ang = np.array(ang)
+    return ang.min(axis=0), ang.max(axis=0)
+
+
+class MeshReport(dict):
+    """:func:`mesh_report`'s dictionary; prints as a short summary with the
+    histogram of the elements' smallest dihedral angles."""
+
+    def __str__(self):
+        r = self
+        lines = ["%s: %d vertices, %d elements%s" % (r["mesh"], r["vertices"], r["elements"],
+                                                       ", order %d" % r["order"] if r["order"] > 1 else "")]
+        lines.append("dihedral angles %.1f°–%.1f°" % tuple(r["dihedral"])
+                     + ("; Jacobian ratio ≥ %.2f" % r["jacobian_ratio"] if "jacobian_ratio" in r else ""))
+        edges, counts = r["histogram"]["edges"], r["histogram"]["counts"]
+        top = max(max(counts), 1)
+        lines.append("smallest dihedral angle per element:")
+        for a, b, c in zip(edges[:-1], edges[1:], counts):
+            if c or a >= 10:
+                lines.append("  %3d–%2d° %7d %s" % (a, b, c, "#" * int(round(40 * c / top))))
+        if r["subdomains"]:
+            lines.append("subdomains: " + ", ".join("%s %d" % kv for kv in r["subdomains"].items()))
+        lines.append("boundaries: " + ", ".join("%s %d" % kv for kv in r["boundaries"].items()))
+        sec = r["seconds"]
+        if sec:
+            lines.append("seconds: " + ", ".join("%s %.3f" % (k, v) for k, v in sec.items()))
+        return "\n".join(lines)
+
+
+def mesh_report(mesh, seconds=None):
+    """Quality, counts and timings of a tetrahedral mesh, as
+    :meth:`Shape.mesh` attaches it (``m.mesh_report``):
+
+    * ``dihedral``: the smallest and largest dihedral angle (degrees);
+    * ``histogram``: counts of the elements by their smallest dihedral
+      angle, in 5° bins from 0° to 75° (``edges``, ``counts``);
+    * ``boundaries`` and ``subdomains``: facets and elements per tag;
+    * ``seconds``: protection, refinement, optimisation, P2 and total
+      (from :meth:`Shape.mesh`); ``jacobian_ratio`` for quadratic meshes.
+    """
+    lo, hi = dihedral_angles(mesh)
+    edges = np.arange(0, 80, 5)
+    counts, _ = np.histogram(lo, bins=edges)
+    r = MeshReport(
+        mesh=type(mesh).__name__,
+        order=2 if getattr(mesh, "_quadratic", False) else 1,
+        vertices=int(mesh.nvertices),
+        elements=int(mesh.nelements),
+        dihedral=[float(lo.min()), float(hi.max())] if len(lo) else [0.0, 0.0],
+        histogram=dict(edges=[int(e) for e in edges], counts=[int(c) for c in counts]),
+        boundaries={k: int(len(v)) for k, v in sorted(mesh.boundaries.items())},
+        subdomains={k: int(len(v)) for k, v in sorted(mesh.subdomains.items())},
+        seconds={k: float(v) for k, v in (seconds or {}).items()},
+    )
+    stats = getattr(mesh, "mesh_stats", None) or {}
+    if "jacobian_ratio" in stats:
+        r["jacobian_ratio"] = float(stats["jacobian_ratio"])
+    return r
+
+
 def jacobian_bounds(mesh):
     """Bounds ``(lower, upper)`` of the smallest Jacobian determinant of each
     element of a tetrahedral mesh, relative to the reference tetrahedron
@@ -1179,7 +1270,7 @@ class Assembly:
         return out
 
     def mesh(self, h=None, size=None, facet_angle=25.0, facet_distance=None, radius_edge=2.0, gradation=0.3,
-             max_vertices=2_000_000, optimize=30.0, order=1):
+             max_vertices=2_000_000, optimize=30.0, order=1, progress=None):
         """One tetrahedral mesh of all the parts, conformal across their
         contacts: every element lies in one part, and the contact faces are
         meshed once, as interfaces. The parameters are those of
@@ -1192,12 +1283,13 @@ class Assembly:
         (in the order of the parts). Paths along the feature curves are
         ``"part/x|part/y"``.
         """
+        t0 = time.perf_counter()
         names = self._face_names()
         shapes = list(self.parts.values())
         d = _run_mesh(shapes, self._contacts, self.bbox, self.size, h, size, facet_angle, facet_distance,
-                      radius_edge, gradation, max_vertices, optimize)
+                      radius_edge, gradation, max_vertices, optimize, progress)
         m = _tagged_mesh(d, lambda g: names[g], list(self.parts))
-        return _with_order(m, order, self.snap)
+        return _with_order(m, order, self.snap, t0)
 
     def snap(self, mesh, min_ratio=0.1, tries=6, smooth=0, relax=False):
         """:meth:`Shape.snap` for a mesh of the assembly, tagged as

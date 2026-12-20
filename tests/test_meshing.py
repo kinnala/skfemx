@@ -455,3 +455,37 @@ def test_jacobian_bounds():
     assert np.allclose(np.hypot(*c.doflocs[:2, boundary_vertices(c, "cyl.side")]), 1.0)
     with pytest.raises(ValueError):
         cyl.mesh(h=0.3, order=3)
+
+
+def test_mesh_report_and_progress():
+    from skfemx.cad import assembly, box, dihedral_angles, mesh_report
+    calls = []
+    # (a size no other test meshes with: a cached result calls no progress)
+    m = sphere(1, name="ball").mesh(h=0.31, progress=lambda stage, n: calls.append((stage, n)))
+    assert calls[0] == ("protect", 0) and {s for s, _ in calls} == {"protect", "refine", "optimize"}
+    r = m.mesh_report
+    assert r["elements"] == m.nelements and r["vertices"] == m.nvertices and r["order"] == 1
+    assert sum(r["histogram"]["counts"]) == m.nelements and r["histogram"]["edges"][:2] == [0, 5]
+    lo, hi = dihedral_angles(m)
+    assert np.isclose(r["dihedral"][0], lo.min()) and r["dihedral"][0] >= 25 and 90 < r["dihedral"][1] < 180
+    assert (lo <= hi).all() and (lo > 0).all()
+    assert r["boundaries"] == {"ball.skin": len(m.boundaries["ball.skin"])}
+    assert set(r["seconds"]) == {"protect", "refine", "optimize", "total"} and r["seconds"]["total"] > 0
+    assert "smallest dihedral angle per element" in str(r) and "ball.skin" in str(r)
+    # a regular tetrahedron: all dihedral angles arccos(1/3)
+    t = MeshTet(np.array([[1.0, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]]).T, np.array([[0, 1, 2, 3]]).T)
+    lo, hi = dihedral_angles(t)
+    assert np.allclose([lo[0], hi[0]], np.degrees(np.arccos(1 / 3)))
+    assert mesh_report(t)["histogram"]["counts"][14] == 1
+    # quadratic and assembly meshes
+    asm = assembly(low=box((1, 1, 0.5), name="low"), high=box((1, 1, 0.5), origin=(0, 0, 0.5), name="high"))
+    q = asm.mesh(h=0.3, order=2)
+    r = q.mesh_report
+    assert r["order"] == 2 and "p2" in r["seconds"] and r["jacobian_ratio"] > 0
+    assert r["subdomains"] == {"high": len(q.subdomains["high"]), "low": len(q.subdomains["low"])}
+    # an exception from progress stops the meshing
+    def stop(stage, n):
+        if stage == "refine" and n > 500:
+            raise RuntimeError("enough")
+    with pytest.raises(RuntimeError, match="enough"):
+        sphere(1, name="ball").mesh(h=0.05, progress=stop)

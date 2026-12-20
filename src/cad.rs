@@ -13,7 +13,7 @@ use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyTuple};
+use pyo3::types::{IntoPyDict, PyBytes, PyDict, PyTuple};
 use springrep::{
     blend, boolean, check, codec, edit,
     loft::{self, Section},
@@ -925,7 +925,7 @@ impl delmesh::domain::Domain for CadDomain<'_> {
 /// `gradation` when given).
 #[pyfunction]
 #[pyo3(signature = (parts, contacts, h, facet_angle=25.0, facet_distance=None, radius_edge=2.0, max_vertices=2_000_000,
-                    grid=None, background=None, gradation=None, optimize=30.0))]
+                    grid=None, background=None, gradation=None, optimize=30.0, progress=None))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn cad_mesh<'py>(
     py: Python<'py>,
@@ -940,6 +940,7 @@ fn cad_mesh<'py>(
     background: Option<(PyReadonlyArray2<'py, f64>, PyReadonlyArray2<'py, i64>, PyReadonlyArray1<'py, f64>)>,
     gradation: Option<f64>,
     optimize: f64,
+    progress: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     use delmesh::size::{graded, Background, Grid, SizeField};
     if !(h > 0.0) {
@@ -988,7 +989,29 @@ fn cad_mesh<'py>(
     }
     let breps: Vec<&Brep> = parts.iter().map(|p| &*p.b).collect();
     let dom = CadDomain::new(&breps, &contacts)?;
-    let m = delmesh::refine::mesh(&dom, &size, &crit).map_err(|e| CadError::new_err(format!("meshing: {e}")))?;
+    // Python's signals are checked now and then (Ctrl-C; in Pyodide, the
+    // interrupt buffer), and `progress(stage, vertices)` is called
+    let mut failure: Option<PyErr> = None;
+    let mut poll = |stage: delmesh::refine::Stage, n: usize| -> bool {
+        if let Err(e) = py.check_signals() {
+            failure = Some(e);
+            return false;
+        }
+        if let Some(cb) = &progress {
+            if let Err(e) = cb.call1((stage.name(), n)) {
+                failure = Some(e);
+                return false;
+            }
+        }
+        true
+    };
+    let m = match delmesh::refine::mesh_with(&dom, &size, &crit, &mut poll) {
+        Ok(m) => m,
+        Err(delmesh::refine::MeshError::Cancelled) => {
+            return Err(failure.take().unwrap_or_else(|| CadError::new_err("meshing: cancelled")));
+        }
+        Err(e) => return Err(CadError::new_err(format!("meshing: {e}"))),
+    };
     let d = PyDict::new(py);
     let xyz: Vec<f64> = m.points.iter().flatten().copied().collect();
     let tets: Vec<i64> = m.tets.iter().flat_map(|t| t.map(i64::from)).collect();
@@ -1030,6 +1053,9 @@ fn cad_mesh<'py>(
     st.set_item("near_vertex", m.stats.near_vertex)?;
     st.set_item("bad_topology", m.stats.bad_topology)?;
     st.set_item("protection_scale", m.stats.protection_scale)?;
+    st.set_item("attempts", m.stats.attempts)?;
+    let sec = m.stats.seconds;
+    st.set_item("seconds", [("protect", sec[0]), ("refine", sec[1]), ("optimize", sec[2])].into_py_dict(py)?)?;
     let o = &m.stats.optimized;
     st.set_item("dihedral_before", o.before.to_vec())?;
     st.set_item("dihedral", if optimize > 0.0 { o.after.to_vec() } else { o.before.to_vec() })?;

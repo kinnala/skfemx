@@ -127,3 +127,32 @@ def test_build(tmp_path):
                     "--no-bundle"], check=True, capture_output=True)
     assert (out2 / whl.name).exists() and not (out2 / "wheels.json").exists()
     assert f'"{whl.name}"' in (out2 / "index.html").read_text(encoding="utf-8")
+
+
+def test_mesh_button(helper):
+    pytest.importorskip("skfemx.cad")
+    from skfemx import _core
+    if not hasattr(_core, "cad_mesh"):
+        pytest.skip("built without the cad feature")
+    geometry = "from skfemx.cad import *\npart = extrude(rect(60, 40), 8, name='plate')\n" \
+               "asm = assembly(a=box((1, 1, 1), name='a'), b=box((1, 1, 1), origin=(1, 0, 0), name='b'))\n"
+    res = json.loads(helper["_viz_run"]("", geometry))
+    items = {it["label"]: it for it in res["items"]}
+    assert items["part"]["h"] == 4.8 and items["asm"]["h"] > 0
+    out = json.loads(helper["_viz_mesh"](items["part"]["id"], 8, 1))
+    it = out["item"]
+    assert it["preview"] and it["label"] == "part.mesh(h=8)" and out["code"] == "m = part.mesh(h=8)"
+    assert it["report"]["elements"] == it["nelements"] > 0
+    assert it["fields"] == ["smallest dihedral angle (element values)"]
+    payload = json.loads(helper["_viz_payload"](it["id"], -1))
+    assert payload["data"]["fields"][0]["name"].startswith("smallest dihedral angle")
+    out = json.loads(helper["_viz_mesh"](items["asm"]["id"], 0.4, 2))
+    assert out["item"]["mesh"] == "MeshTet2" and "part (element values)" in out["item"]["fields"]
+    assert "Jacobian ratio" in out["text"]
+    # a mesh made by the script carries its report too
+    res = json.loads(helper["_viz_run"]("m = part.mesh(h=8)\n", geometry))
+    mesh_items = [it for it in res["items"] if it["mesh"] == "MeshTet1"]
+    assert mesh_items and mesh_items[0]["report"]["elements"] > 0
+    out = json.loads(helper["_viz_mesh"](items["part"]["id"], -1, 1))   # bad h: the default
+    assert out["item"]["label"] == "part.mesh(h=4.8)"
+

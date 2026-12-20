@@ -22,7 +22,7 @@ Measurements are on springrep 2.5.0, 4 cores, Linux x86_64.
 | M4 Sharp features | done: see [M4 results](#m4-results) |
 | M5 Optimisation | done: see [M5 results](#m5-results) |
 | M6 Assemblies and P2 | done: see [M6 results](#m6-results) |
-| M7 | not started |
+| M7 Workbench meshing | done: see [M7 results](#m7-results) |
 
 ### M0 results
 
@@ -569,6 +569,98 @@ skfemx. It was written from the papers cited in each module.
       cylinder.
 * **Workbench.** The example `15_cad_two_materials.py` meshes the ball in a
   shell with `order=2` and solves the conduction problem.
+### M7 results
+
+* **Cancellation and progress** (`delmesh::refine::mesh_with`).
+  * `poll(stage, vertices)` is called at each stage (protect, refine,
+    optimize) and then:
+    * every 1024 seed insertions;
+    * every 4096 cells of the first scan;
+    * every 512 refinement steps;
+    * before each optimisation pass.
+  * Returning false ends the meshing with `MeshError::Cancelled`.
+  * `Triangulation::insert_all_with` polls the same way.
+  * Polls were needed during the seeds too. The seeds of a sphere are all
+    cospherical, the exact predicates' worst case: 32 270 of them, at
+    h = 0.01, take 3.4 s to insert natively. With polls there, the first
+    poll comes after 0.35 s and then every 0.12 s.
+* **Timings.** `Stats::seconds` holds protection, refinement and
+  optimisation; `Stats::attempts` counts the protection scales tried.
+* **`cad_mesh(..., progress=None)`.**
+  * The poll calls `Python::check_signals`. Ctrl-C stops a native mesh, and
+    so does Pyodide's interrupt buffer in the browser.
+  * The poll then calls `progress(stage, vertices)`. An exception raised by
+    either is the one that comes out.
+  * Natively, a SIGINT 3 s into a ball at h = 0.01 stops it at once with
+    `KeyboardInterrupt`.
+* **Python.**
+  * `mesh(progress=...)` passes the callback through; the cache key leaves
+    it out.
+  * `m.mesh_report` (`mesh_report(m)`, a `MeshReport` dict that prints as a
+    summary) holds:
+    * vertices and elements;
+    * the range of dihedral angles;
+    * a histogram of each element's smallest dihedral angle (5° bins, 0–75°);
+    * facets and elements per tag;
+    * the seconds per stage, plus P2 and total;
+    * the Jacobian ratio for P2.
+  * `dihedral_angles(m)` gives the smallest and largest angle per element.
+* **Workbench.**
+  * **Mesh controls.** The viewer bar shows `h` (default: 1/15 of the
+    diagonal, two digits), linear or quadratic, and a Mesh button for the
+    selected shape or assembly. They stay while its meshes are shown, for
+    remeshing.
+  * **Meshing.** `_viz_mesh` runs `shape.mesh` in the worker. Progress is
+    posted straight from Python (`js.postMessage`) to the status line, at
+    most every 0.2 s.
+  * **Preview.** The new mesh joins the plot menu, cut at the middle of x,
+    with each element's smallest dihedral angle (and the part) as fields.
+    Its view options are not carried over to other plots.
+  * **Report panel.** Counts, the dihedral range, the Jacobian bound and an
+    SVG histogram (under 10° red, under 20° amber), timings, and tags
+    folded. It also appears for meshes a script made.
+  * **Console.** It prints the report and `m = part.mesh(h=...)` for the
+    Analysis script.
+  * **Stop.** On a cross-origin isolated page, the worker gets a
+    `SharedArrayBuffer` as Pyodide's interrupt buffer. Stop writes SIGINT
+    there, and Python, the mesher included, raises `KeyboardInterrupt` and
+    keeps its state. If nothing comes back within 3 s, or without
+    isolation, the worker is restarted as before.
+    `python -m skfemx.workbench` now sends `Cross-Origin-Opener-Policy:
+    same-origin` and `Cross-Origin-Embedder-Policy: credentialless`;
+    `--no-isolation` turns them off.
+* **Measured.**
+  * Pyodide 314.0.8 under Node, against native; "parts" are the protect,
+    refine and optimise stages:
+
+    | | Pyodide | native |
+    |---|---|---|
+    | ball, h = 0.1 (17.8k tets) | 0.91 s (0.00, 0.58, 0.20) | 0.52 s (0.00, 0.40, 0.10) |
+    | torus, h = 0.1 (13.1k) | 0.63 s | 0.41 s |
+    | bracket, h = 3 (3.1k) | 0.26 s (0.05, 0.08, 0.11) | 0.24 s |
+    | its P2 step (snap, relaxation, bounds) | 0.48 s | 0.34 s |
+    | flanged tube, h = 6 (5.5k / 6.1k) | 1.44 s (0.33, 0.42, 0.64) | 1.16 s |
+
+  * In Chromium (end-to-end test), the Mesh button took 0.21 s for the
+    bracket at h = 6 (0.34 s with the view) and 0.34 s at h = 8 with P2.
+  * Stop interrupted a ball at h = 0.01 in 89–156 ms and a Python loop in
+    85 ms. Before the seed polls the mesher took 1.7 s to stop.
+* **Exit criterion.** Example 14, CAD → mesh → elasticity, runs in the
+  end-to-end test. It prints the mesh report and shows its panel. The test
+  also covers:
+  * the Mesh button, P1 and P2, with the report's histogram;
+  * reselecting the part;
+  * isolation, and Stop interrupting the mesher and a loop without a
+    restart;
+  * a second page without isolation, where Stop restarts Python.
+* **Tests.**
+  * Rust: progress stages and cancellation in refinement and optimisation.
+  * Python:
+    * the report, the angles of a regular tetrahedron, progress, and an
+      exception from progress stopping the mesh;
+    * the Workbench helper's `_viz_mesh`: shape, assembly with P2, the
+      default h, and the report of a script's mesh.
+
 ---
 
 ## 1. What to copy

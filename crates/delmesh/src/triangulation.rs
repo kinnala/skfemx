@@ -450,11 +450,26 @@ impl Triangulation {
     /// Inserts many points in a spatially coherent random order (BRIO along a
     /// Hilbert curve); returns what became of each, in the input order.
     pub fn insert_all(&mut self, points: &[P3], weights: Option<&[f64]>) -> Result<Vec<Inserted>, Error> {
+        Ok(self.insert_all_with(points, weights, &mut |_| true)?.expect("never cancelled"))
+    }
+
+    /// [`insert_all`](Self::insert_all), calling `poll(inserted so far)` every
+    /// 1024 points; `Ok(None)` when it returned false (the points inserted
+    /// until then stay).
+    pub fn insert_all_with(
+        &mut self,
+        points: &[P3],
+        weights: Option<&[f64]>,
+        poll: &mut dyn FnMut(usize) -> bool,
+    ) -> Result<Option<Vec<Inserted>>, Error> {
         let mut rng = Rng::new(SEED ^ points.len() as u64);
         let order = brio_order(points, &mut rng);
         let mut out = vec![Inserted::Duplicate(NONE); points.len()];
         let mut hint = None;
-        for i in order {
+        for (k, i) in order.into_iter().enumerate() {
+            if k % 1024 == 1023 && !poll(k) {
+                return Ok(None);
+            }
             let w = weights.map_or(0.0, |w| w[i]);
             let r = self.insert(points[i], w, hint)?;
             if let Inserted::Vertex(_) = r {
@@ -462,7 +477,7 @@ impl Triangulation {
             }
             out[i] = r;
         }
-        Ok(out)
+        Ok(Some(out))
     }
 
     /// The vertex of cell `n` opposite its facet shared with `c`.

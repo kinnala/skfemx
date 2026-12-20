@@ -80,9 +80,32 @@ pub enum Kind {
     Corner(u32),
 }
 
+/// What the mesher is doing, for progress reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// Placing protecting balls on the sharp features.
+    Protect,
+    /// Delaunay refinement.
+    Refine,
+    /// Flips and smoothing.
+    Optimize,
+}
+
+impl Stage {
+    pub fn name(self) -> &'static str {
+        match self {
+            Stage::Protect => "protect",
+            Stage::Refine => "refine",
+            Stage::Optimize => "optimize",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum MeshError {
     TooManyVertices(usize, Box<Stats>),
+    /// The poll function asked to stop.
+    Cancelled,
     /// Consecutive protecting balls on a curve ended up not joined by a
     /// boundary edge, even with the finest protection tried.
     Protection(usize),
@@ -99,6 +122,7 @@ impl std::fmt::Display for MeshError {
             MeshError::Triangulation(e) => write!(f, "triangulation: {e}"),
             MeshError::Protection(n) => write!(f, "{n} feature edges were not recovered; ask for smaller elements"),
             MeshError::NoSeeds => write!(f, "found no point on the boundary to start from"),
+            MeshError::Cancelled => write!(f, "cancelled"),
         }
     }
 }
@@ -150,7 +174,15 @@ pub struct Stats {
     pub protection_scale: f64,
     /// What the improvement after refinement did.
     pub optimized: crate::optimize::OptStats,
+    /// Seconds spent placing the protecting balls, refining (the attempt
+    /// that worked) and improving.
+    pub seconds: [f64; 3],
+    /// Attempts made (finer protection after a feature was lost).
+    pub attempts: usize,
 }
+
+/// How often (refinement steps) the poll function is called.
+const POLL_EVERY: usize = 512;
 
 #[derive(Clone, Copy, Debug)]
 struct FacetInfo {
@@ -253,7 +285,9 @@ impl<'a, D: Domain> Mesher<'a, D> {
         let diag = dist2(&lo, &hi).sqrt();
         let pad = 0.02 * diag;
         let tri = Triangulation::new(lo.map(|x| x - pad), hi.map(|x| x + pad));
+        let t0 = std::time::Instant::now();
         let prot = protect(dom, size, scale);
+        let protect_seconds = t0.elapsed().as_secs_f64();
         let ball_cell = 2.0 * prot.balls.iter().map(|b| b.r).fold(1e-12 * diag, f64::max);
         let mut ball_grid: std::collections::HashMap<[i64; 3], Vec<usize>> = std::collections::HashMap::new();
         for (i, b) in prot.balls.iter().enumerate() {
@@ -271,7 +305,7 @@ impl<'a, D: Domain> Mesher<'a, D> {
             cq: BinaryHeap::new(),
             forced: BTreeSet::new(),
             min_size: size.floor.max(1e-6 * diag),
-            stats: Stats { protection_scale: scale, ..Stats::default() },
+            stats: Stats { protection_scale: scale, seconds: [protect_seconds, 0.0, 0.0], ..Stats::default() },
             prot,
             ball_vertex: Vec::new(),
             ball_grid,
@@ -510,9 +544,15 @@ impl<'a, D: Domain> Mesher<'a, D> {
         !self.tri.is_alive(e.1) || self.tri.gen[e.1 as usize] != e.3
     }
 
-    /// Runs the queues until they are empty.
-    fn refine(&mut self) -> Result<(), MeshError> {
+    /// Runs the queues until they are empty; `poll` is called now and then,
+    /// with the number of vertices, and stops the run when it returns false.
+    fn refine(&mut self, poll: &mut dyn FnMut(Stage, usize) -> bool) -> Result<(), MeshError> {
+        let mut steps = 0usize;
         loop {
+            steps += 1;
+            if steps % POLL_EVERY == 0 && !poll(Stage::Refine, self.tri.nvertices()) {
+                return Err(MeshError::Cancelled);
+            }
             if let Some(e) = self.fq.pop() {
                 if self.stale(&e) {
                     continue;
@@ -560,7 +600,16 @@ impl<'a, D: Domain> Mesher<'a, D> {
     }
 
     /// Meshes the domain.
-    pub fn run(mut self) -> Result<TetMesh, MeshError> {
+    pub fn run(self) -> Result<TetMesh, MeshError> {
+        self.run_with(&mut |_, _| true)
+    }
+
+    /// Meshes the domain, calling `poll` now and then (see [`mesh_with`]).
+    pub fn run_with(mut self, poll: &mut dyn FnMut(Stage, usize) -> bool) -> Result<TetMesh, MeshError> {
+        let t0 = std::time::Instant::now();
+        if !poll(Stage::Refine, 0) {
+            return Err(MeshError::Cancelled);
+        }
         let (lo, hi) = self.dom.bbox();
         let diag = dist2(&lo, &hi).sqrt();
         let spacing = self.size.uniform.min(diag / 8.0).max(self.min_size);
@@ -588,7 +637,13 @@ impl<'a, D: Domain> Mesher<'a, D> {
             return Err(MeshError::NoSeeds);
         }
         let pts: Vec<P3> = seeds.iter().map(|s| s.0).collect();
-        let res = self.tri.insert_all(&pts, None).map_err(MeshError::Triangulation)?;
+        // (all on the boundary: cospherical on a sphere, which makes the exact predicates slow)
+        let base = self.tri.nvertices();
+        let res = self
+            .tri
+            .insert_all_with(&pts, None, &mut |k| poll(Stage::Refine, base + k))
+            .map_err(MeshError::Triangulation)?
+            .ok_or(MeshError::Cancelled)?;
         self.grow();
         for (r, (_, patch)) in res.iter().zip(&seeds) {
             if let Inserted::Vertex(v) = r {
@@ -596,16 +651,20 @@ impl<'a, D: Domain> Mesher<'a, D> {
             }
         }
         let all: Vec<u32> = self.tri.cell_ids().collect();
-        for c in all {
+        for (k, c) in all.into_iter().enumerate() {
+            if k % (8 * POLL_EVERY) == 0 && !poll(Stage::Refine, self.tri.nvertices()) {
+                return Err(MeshError::Cancelled);
+            }
             self.enqueue_cell(c);
         }
-        self.refine()?;
+        self.refine(poll)?;
         // the boundary must be a closed manifold
         for round in 0..20 {
             let mesh = self.extract();
             let bad = non_manifold_faces(&mesh);
             if bad.is_empty() {
                 self.stats.manifold_rounds = round;
+                self.stats.seconds[1] = t0.elapsed().as_secs_f64();
                 let mut m = mesh;
                 m.stats = self.stats.clone();
                 return self.finish(m);
@@ -626,9 +685,10 @@ impl<'a, D: Domain> Mesher<'a, D> {
                     }
                 }
             }
-            self.refine()?;
+            self.refine(poll)?;
         }
         let mut m = self.extract();
+        self.stats.seconds[1] = t0.elapsed().as_secs_f64();
         self.stats.manifold_rounds = 20;
         self.stats.non_manifold = non_manifold_faces(&m).len();
         m.stats = self.stats.clone();
@@ -790,14 +850,42 @@ fn non_manifold_among(m: &TetMesh, ks: &[usize]) -> BTreeSet<usize> {
 /// Meshes `dom` with sizes `size` and the quality `crit`; the result's
 /// points are compacted to those the tetrahedra use.
 pub fn mesh<D: Domain>(dom: &D, size: &SizeField, crit: &Criteria) -> Result<TetMesh, MeshError> {
+    mesh_with(dom, size, crit, &mut |_, _| true)
+}
+
+/// [`mesh`], calling `poll(stage, vertices)` at the start of each stage and
+/// every few hundred refinement steps and optimisation passes: returning
+/// false stops the meshing with [`MeshError::Cancelled`]. For progress
+/// reports and for cancellation (a user interface, Ctrl-C).
+pub fn mesh_with<D: Domain>(
+    dom: &D,
+    size: &SizeField,
+    crit: &Criteria,
+    poll: &mut dyn FnMut(Stage, usize) -> bool,
+) -> Result<TetMesh, MeshError> {
     // finer protection when a feature edge was not recovered
     let mut last = None;
-    for scale in [1.0, 0.5, MIN_SCALE] {
-        match Mesher::new(dom, size, crit, scale).run() {
+    for (attempt, scale) in [1.0, 0.5, MIN_SCALE].into_iter().enumerate() {
+        if !poll(Stage::Protect, 0) {
+            return Err(MeshError::Cancelled);
+        }
+        match Mesher::new(dom, size, crit, scale).run_with(poll) {
             Ok(m) => {
                 let mut m = compact(m);
+                m.stats.attempts = attempt + 1;
                 if crit.optimize > 0.0 {
-                    m.stats.optimized = crate::optimize::optimize(&mut m, dom, crit.optimize, crit.optimize_passes);
+                    let t0 = std::time::Instant::now();
+                    let n = m.points.len();
+                    let mut cancelled = false;
+                    m.stats.optimized =
+                        crate::optimize::optimize_with(&mut m, dom, crit.optimize, crit.optimize_passes, &mut |_| {
+                            cancelled = !poll(Stage::Optimize, n);
+                            !cancelled
+                        });
+                    if cancelled {
+                        return Err(MeshError::Cancelled);
+                    }
+                    m.stats.seconds[2] = t0.elapsed().as_secs_f64();
                 }
                 return Ok(m);
             }
@@ -1100,5 +1188,33 @@ mod tests {
                 assert!(p[0].abs() < 1e-12 && (p[1].hypot(p[2]) - 1.0).abs() < 1e-12);
             }
         }
+    }
+
+    #[test]
+    fn progress_and_cancellation() {
+        let dom = ball([0.0; 3], 1.0);
+        let size = SizeField::uniform(0.1);
+        let mut seen = Vec::new();
+        let m = mesh_with(&dom, &size, &Criteria::default(), &mut |stage, n| {
+            seen.push((stage, n));
+            true
+        })
+        .unwrap();
+        assert_eq!(seen[0], (Stage::Protect, 0));
+        assert!(seen.iter().any(|&(s, n)| s == Stage::Refine && n > 1000));
+        assert!(seen.iter().any(|&(s, _)| s == Stage::Optimize));
+        assert!(m.stats.seconds.iter().all(|&t| t >= 0.0) && m.stats.seconds[1] > 0.0);
+        assert_eq!(m.stats.attempts, 1);
+        // stopping halfway through the refinement
+        let mut calls = 0;
+        let r = mesh_with(&dom, &size, &Criteria::default(), &mut |_, _| {
+            calls += 1;
+            calls < 5
+        });
+        assert!(matches!(r, Err(MeshError::Cancelled)));
+        assert_eq!(calls, 5);
+        // and during the optimisation
+        let r = mesh_with(&dom, &size, &Criteria::default(), &mut |s, _| s != Stage::Optimize);
+        assert!(matches!(r, Err(MeshError::Cancelled)));
     }
 }

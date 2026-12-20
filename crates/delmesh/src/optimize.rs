@@ -395,6 +395,18 @@ impl<'a, D: Domain> Work<'a, D> {
 /// triangulation, its tags and the vertices on feature curves and corners are
 /// kept.
 pub fn optimize<D: Domain>(m: &mut TetMesh, dom: &D, target: f64, passes: usize) -> OptStats {
+    optimize_with(m, dom, target, passes, &mut |_| true)
+}
+
+/// [`optimize`], calling `poll(pass)` before each pass; when it returns
+/// false the passes stop (the mesh stays valid, as after any pass).
+pub fn optimize_with<D: Domain>(
+    m: &mut TetMesh,
+    dom: &D,
+    target: f64,
+    passes: usize,
+    poll: &mut dyn FnMut(usize) -> bool,
+) -> OptStats {
     let mut w = Work {
         dom,
         pts: m.points.clone(),
@@ -413,6 +425,9 @@ pub fn optimize<D: Domain>(m: &mut TetMesh, dom: &D, target: f64, passes: usize)
     }
     let qt = target.to_radians().sin();
     for pass in 0..passes {
+        if !poll(pass) {
+            break;
+        }
         w.stats.passes = pass + 1;
         let before = w.stats.flips23 + w.stats.edge_removals + w.stats.smoothed;
         let mut bad: Vec<(f64, u32)> =

@@ -9,13 +9,14 @@ part = (plate - bore).fillet(("plate.end", "bore.side"), 1.5, name="round")
 # %% analysis
 # The mesh keeps the sharp edges (protecting balls) and tags every face by its
 # names: the bore is clamped, the right end is pulled. Edges between faces
-# are paths, e.g. m.paths["plate.end|round.round_0"].
+# are paths, e.g. m.paths["plate.end|round.round_0"]. To try element sizes
+# first, run the Geometry tab, select the part and use the Mesh button.
 import numpy as np
 from skfemx import *
 from skfemx.models.elasticity import linear_elasticity, lame_parameters
 
 m = part.mesh(h=3.0)
-print(m, "boundaries:", sorted(m.boundaries))
+print(m.mesh_report)            # quality histogram, tags and timings (also in the viewer)
 e = ElementVector(ElementTetP1())
 basis = Basis(m, e)
 K = linear_elasticity(*lame_parameters(210e3, 0.3)).assemble(basis)
