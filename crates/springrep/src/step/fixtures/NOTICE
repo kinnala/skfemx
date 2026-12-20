@@ -1,0 +1,24 @@
+zero-length-edge.step, torus-bound-against-its-edges.step,
+half-torus-bounds-against-their-edges.step and hemisphere-bound-against-its-edge.step were
+written by hand for springrep's tests from the ISO 10303-42 entity definitions; no CAD system
+exported them. They are contributed under springrep's licence, MIT OR Apache-2.0, like the rest
+of the repository, and may be redistributed on those terms.
+
+revolution-band.step, revolution-band-two-outer.step, revolution-band-apart.step,
+revolution-band-windows.step, revolution-band-window-on-seam.step, cylinder-band-windows.step,
+extrusion-band.step, extrusion-band-window.step, extrusion-nurbs-band.step and
+extrusion-nurbs-band-window.step were written for springrep's tests from the ISO 10303-42 entity
+definitions by band-fixtures.py, beside them, from closed-form points and control points; no CAD
+system exported them, and running the script writes them again. They are contributed under the
+same terms as above.
+
+still-line-end.step, still-line-end-u.step, still-line-end-v.step, still-line-end-uv.step,
+still-line-start.step, still-line-regular.step, still-line-three.step and still-line-three-t.step
+were written for springrep's tests from the ISO 10303-42 entity definitions, by a short script from
+closed-form points and control points; no CAD system exported them. They are contributed under the
+same terms as above.
+
+pinch-wedge.step, pinch-wedge-side.step and pinch-wedge-turned.step were written for springrep's
+tests from the ISO 10303-42 entity definitions by pinch-fixtures.py, beside them, from closed-form
+points and control points; no CAD system exported them, and running the script writes them again.
+They are contributed under the same terms as above.

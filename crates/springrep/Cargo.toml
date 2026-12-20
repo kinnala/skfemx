@@ -1,0 +1,42 @@
+# Written by scripts/vendor_springrep.py: do not edit; see VENDORED.md.
+[package]
+name = "springrep"
+version = "2.5.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "An exact boundary-representation geometry kernel, in safe Rust"
+repository = "https://github.com/springcraft-ai/springrep"
+publish = false
+build = "build.rs"
+autotests = false
+autoexamples = false
+autobenches = false
+
+[lib]
+path = "src/lib.rs"
+
+[[test]]
+name = "booleans"
+path = "tests/booleans.rs"
+
+[[test]]
+name = "classify"
+path = "tests/classify.rs"
+
+[[test]]
+name = "distance"
+path = "tests/distance.rs"
+
+[[test]]
+name = "history"
+path = "tests/history.rs"
+
+[[test]]
+name = "imprint"
+path = "tests/imprint.rs"
+
+[[test]]
+name = "nearest"
+path = "tests/nearest.rs"
+
+[dependencies]

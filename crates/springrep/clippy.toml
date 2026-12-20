@@ -1,0 +1,4 @@
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "its order changes from run to run: use crate::hash::HashMap" },
+    { path = "std::collections::HashSet", reason = "its order changes from run to run: use crate::hash::HashSet" },
+]

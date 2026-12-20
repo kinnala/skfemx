@@ -1,0 +1,4 @@
+# The vendored springrep kernel (scripts/vendor_springrep.py): out of language
+# statistics, diffs collapsed in pull requests.
+crates/springrep/** linguist-vendored
+crates/springrep/src/** linguist-generated
