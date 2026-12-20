@@ -213,7 +213,19 @@ m = ball.mesh(h=0.4, size=lambda x: np.where(x[0] > 0, 0.1, 0.4))   # sizes from
 # adaptive remeshing: error indicators -> target sizes -> a new mesh
 sizes = refine_sizes(m, eta, theta=0.5)   # Dörfler marking; marked elements halve
 m = ball.mesh(h=0.4, size=(m, sizes))     # graded, conforming, on the exact geometry
+
+# or nested refinement that keeps to the geometry: bisect, then snap
+m = ball.snap(m.refined(marked))          # new boundary vertices onto the faces and edges
+q = ball.snap(MeshTet2.from_mesh(m))      # isoparametric P2 on the exact geometry
 ```
+
+* `shape.snap(mesh)` moves each boundary node of a tagged tetrahedral mesh
+  to the nearest point of its face, of the CAD edge joining its two faces,
+  or of the corner its faces share. Which faces is read from the face-name
+  tags. A move that would invert an element is halved, then dropped.
+  `smooth=k` adds guarded Laplacian smoothing of the interior. On
+  `MeshTet2`, the boundary edge nodes are moved too. The ball's P2 volume
+  error falls from 1.1e-1 (straight sides) to 1.5e-3, and as about h⁴.
 
 * The volume error of the ball falls as h² (2.5e-2, 6.2e-3, 1.6e-3 for
   h = 0.2, 0.1, 0.05), and P1 solutions of Poisson's problem converge at

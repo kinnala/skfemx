@@ -135,3 +135,72 @@ def test_deterministic():
     a = sphere(1, name="ball").mesh(h=0.25)
     b = sphere(1, name="ball").mesh(h=0.25, facet_angle=25.000000001)  # not the cached result
     assert np.array_equal(a.t, b.t) and np.array_equal(a.p, b.p)
+
+
+# ---- refinement that keeps to the geometry: shape.snap(m.refined(...)) (M3b) ----
+
+def test_snap_after_bisection_keeps_the_boundary_on_the_sphere():
+    from skfemx.cad import _tet_volumes
+    ball = sphere(1, name="ball")
+    m = ball.mesh(h=0.3)
+    r = m.refined(np.arange(0, m.nelements, 3))
+    s = ball.snap(r)
+    bv = np.unique(s.facets[:, s.boundaries["ball.skin"]])
+    assert np.allclose(np.linalg.norm(s.p[:, bv], axis=0), 1.0, atol=1e-12)
+    assert np.linalg.norm(r.p[:, bv], axis=0).min() < 0.99          # straight midpoints were inside
+    assert s.snap_stats["left"] == 0 and s.snap_stats["nodes"] == len(bv)
+    v = _tet_volumes(np.asarray(s.p), np.asarray(s.t))
+    assert (v > 0).all()
+    exact = 4 / 3 * np.pi
+    assert abs(v.sum() - exact) < abs(_tet_volumes(np.asarray(r.p), np.asarray(r.t)).sum() - exact)
+    # nested: the coarse vertices are where they were, the topology is the refined one
+    assert np.allclose(s.p[:, :m.nvertices], m.p, atol=1e-12)
+    assert np.array_equal(s.t, r.t) and list(s.boundaries) == ["ball.skin"]
+
+
+def test_snapped_p2_geometry_is_high_order():
+    from skfemx import MeshTet2, ElementTetP2
+    ball = sphere(1, name="ball")
+    exact = 4 / 3 * np.pi
+    errs = []
+    for h in (0.4, 0.2):
+        q = ball.snap(MeshTet2.from_mesh(ball.mesh(h=h)))
+        vol = Functional(lambda w: 1.0 + 0 * w.x[0]).assemble(Basis(q, ElementTetP2()))
+        errs.append(abs(vol - exact) / exact)
+    assert errs[0] < 5e-3 and errs[0] / errs[1] > 8, errs   # straight sides: 1e-1, 2.5e-2
+    # Poisson with a quadratic solution: only the boundary's approximation errs
+    def h1_error(m):
+        basis = Basis(m, ElementTetP2())
+        A = BilinearForm(lambda u, v, w: dot(grad(u), grad(v))).assemble(basis)
+        b = LinearForm(lambda v, w: 1.0 * v).assemble(basis)
+        x = solve(*condense(A, b, D=basis.get_dofs("ball.skin")))
+        e = Functional(lambda w: dot(grad(w["u"]) + w.x / 3, grad(w["u"]) + w.x / 3))
+        return np.sqrt(e.assemble(basis, u=basis.interpolate(x)))
+    m = ball.mesh(h=0.3)
+    straight, snapped = h1_error(MeshTet2.from_mesh(m)), h1_error(ball.snap(MeshTet2.from_mesh(m)))
+    assert snapped < straight / 5, (straight, snapped)
+
+
+def test_snap_puts_rim_nodes_on_cad_edges():
+    from skfemx.cad import _tet_volumes, cylinder
+    cyl = cylinder(1, 2, name="cyl")
+    s = cyl.snap(cyl.mesh(h=0.25))
+    end = np.unique(s.facets[:, s.boundaries["cyl.end"]])
+    side = np.unique(s.facets[:, s.boundaries["cyl.side"]])
+    rim = np.intersect1d(end, side)
+    assert len(rim) > 8
+    assert np.allclose(s.p[2, end], 2.0, atol=1e-12)
+    assert np.allclose(np.hypot(s.p[0, rim], s.p[1, rim]), 1.0, atol=1e-12)
+    # bisection and snapping, again and again: valid and on the geometry
+    for _ in range(2):
+        mid = s.p[:, s.t].mean(axis=1)
+        s = cyl.snap(s.refined(np.flatnonzero(mid[2] > 1.5)), smooth=2)
+        assert (_tet_volumes(np.asarray(s.p), np.asarray(s.t)) > 0).all()
+        side = np.unique(s.facets[:, s.boundaries["cyl.side"]])
+        off = np.abs(np.hypot(s.p[0, side], s.p[1, side]) - 1.0) > 1e-12
+        # a move that would invert an element is shortened: those nodes alone stay off
+        assert off.sum() <= s.snap_stats["shortened"] + s.snap_stats["left"]
+        assert off.mean() < 0.02
+    with pytest.raises(ValueError):
+        from skfemx import MeshTet2
+        cyl.snap(MeshTet2.from_mesh(cyl.mesh(h=0.5)), smooth=1)

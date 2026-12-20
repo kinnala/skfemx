@@ -649,8 +649,107 @@ fn cad_mesh<'py>(
     Ok(d)
 }
 
+/// The nearest points of `points` (n, 3) on the shape. Point `i` goes to
+/// the entity `sets[groups[i]] = (faces, any)` names: with `any`, or one
+/// face, the nearest point of those faces; for two faces, of the edges
+/// joining them; for three or more, of the vertices they share. When the
+/// faces share no such edge or vertex, of the faces themselves.
+#[pyfunction]
+fn cad_project<'py>(
+    py: Python<'py>,
+    b: &PyBrep,
+    points: PyReadonlyArray2<'py, f64>,
+    groups: PyReadonlyArray1<'py, i64>,
+    sets: Vec<(Vec<usize>, bool)>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    use springrep::distance::{Nearest, Selection};
+    let brep = &*b.b;
+    let faces = b.face_list();
+    let p = points.as_array();
+    let g = groups.as_array();
+    if p.ncols() != 3 || g.len() != p.nrows() {
+        return Err(invalid("points (n, 3) and one group per point"));
+    }
+    // the faces each edge joins, and each vertex touches
+    let mut edge_faces: BTreeMap<springrep::topo::EdgeId, Vec<usize>> = BTreeMap::new();
+    let index = b.face_index();
+    for e in brep.edge_ids() {
+        if brep.edge(e).is_degenerate() {
+            continue;
+        }
+        let mut fs: Vec<usize> = brep.edge_uses(e).iter().filter_map(|&c| index.get(&brep.coedge_face(c)).copied()).collect();
+        fs.sort_unstable();
+        fs.dedup();
+        edge_faces.insert(e, fs);
+    }
+    let mut vertex_faces: BTreeMap<springrep::topo::VertexId, Vec<usize>> = BTreeMap::new();
+    for (&e, fs) in &edge_faces {
+        let ed = brep.edge(e);
+        for v in [ed.start, ed.end] {
+            let entry = vertex_faces.entry(v).or_default();
+            entry.extend(fs);
+            entry.sort_unstable();
+            entry.dedup();
+        }
+    }
+    enum Target<'a> {
+        Near(Nearest<'a>),
+        Vertices(Vec<[f64; 3]>),
+    }
+    let mut targets = Vec::with_capacity(sets.len());
+    for (set, any) in &sets {
+        if set.iter().any(|&f| f >= faces.len()) {
+            return Err(invalid("a face index out of range"));
+        }
+        let face_sel = || Selection::faces(set.iter().map(|&f| faces[f]));
+        let sel = if *any || set.len() <= 1 {
+            Some(face_sel())
+        } else if set.len() == 2 {
+            let es: Vec<_> = edge_faces.iter().filter(|(_, fs)| set.iter().all(|f| fs.contains(f))).map(|(&e, _)| e).collect();
+            Some(if es.is_empty() { face_sel() } else { Selection::edges(es) })
+        } else {
+            let vs: Vec<[f64; 3]> = vertex_faces
+                .iter()
+                .filter(|(_, fs)| set.iter().all(|f| fs.contains(f)))
+                .map(|(&v, _)| brep.vertex(v).point.to_array())
+                .collect();
+            if vs.is_empty() {
+                Some(face_sel())
+            } else {
+                targets.push(Target::Vertices(vs));
+                None
+            }
+        };
+        if let Some(sel) = sel {
+            targets.push(Target::Near(Nearest::of(brep, &sel).map_err(cad_err)?));
+        }
+    }
+    let mut out = Vec::with_capacity(3 * p.nrows());
+    for (i, row) in p.rows().into_iter().enumerate() {
+        let q = [row[0], row[1], row[2]];
+        let k = g[i];
+        let r = if k < 0 {
+            q
+        } else {
+            match targets.get(k as usize).ok_or_else(|| invalid("a group out of range"))? {
+                Target::Near(n) => n.to(v3(q)).map_err(cad_err)?.on_b.to_array(),
+                Target::Vertices(vs) => *vs
+                    .iter()
+                    .min_by(|a, b| {
+                        let d = |x: &[f64; 3]| (0..3).map(|j| (x[j] - q[j]).powi(2)).sum::<f64>();
+                        d(a).total_cmp(&d(b))
+                    })
+                    .expect("vertices"),
+            }
+        };
+        out.extend(r);
+    }
+    Ok(to2d(py, p.nrows(), 3, out))
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cad_mesh, m)?)?;
+    m.add_function(wrap_pyfunction!(cad_project, m)?)?;
     m.add("CadError", m.py().get_type::<CadError>())?;
     m.add_class::<PyBrep>()?;
     m.add_function(wrap_pyfunction!(springrep_version, m)?)?;

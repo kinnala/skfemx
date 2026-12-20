@@ -18,7 +18,8 @@ Measurements are on springrep 2.5.0, 4 cores, Linux x86_64.
 | M1 CAD API and tab | done: see [M1 results](#m1-results) |
 | M2 Delaunay core | done: see [M2 results](#m2-results) |
 | M3 G2 on smooth domains, adaptive sizes | done: see [M3 results](#m3-results) |
-| M3b, M4–M7 | not started |
+| M3b Bisect and snap | done: see [M3b results](#m3b-results) |
+| M4–M7 | not started |
 
 ### M0 results
 
@@ -265,6 +266,53 @@ skfemx. It was written from the papers cited in each module.
     nearest face.
   * Interfaces between labels are extracted, but the manifold check
     assumes one region (M6).
+
+### M3b results
+
+* **`Shape.snap(mesh, min_ratio=0.1, tries=6, smooth=0)`** works on any
+  tetrahedral mesh whose boundaries are tagged with this shape's face names:
+  `Shape.mesh` meshes, and their `refined()` or `MeshTet2.from_mesh()`
+  descendants.
+  * **Targets.** Each tagged facet's face is the intersection of the faces
+    its names denote, and each node collects the faces of its facets. One
+    face: the nearest point of the trimmed face. Two: of the CAD edges
+    joining them. Three or more: the corner they share. When the names are
+    ambiguous: of the faces together. Projections are exact (springrep's
+    `distance::Nearest`, new Rust `cad_project`), with one `Nearest` per
+    distinct target.
+  * **Guard.** Each element's volume (linear) or smallest Jacobian at 11
+    sample points (quadratic) must stay above `min_ratio` times the straight
+    element's. Moves of nodes on failing elements are halved, then dropped.
+    `snap_stats` counts the moves made, shortened and dropped.
+  * **`smooth=k`.** Guarded Laplacian smoothing of the interior vertices.
+    skfemx's plain `smoothed()` inverted an element of a refined cylinder
+    mesh.
+  * **P2.** The edge nodes of tagged facets (found with `find_edges`) move
+    too. The Bernstein-bound Jacobian check stays planned for M6; the
+    sampled check is not a proof.
+* **Measured.**
+  * Ball, refined at every third element and snapped: every boundary vertex
+    has |x| = 1 to 1e-12, no element inverts, the volume gets closer (3.958
+    straight, 4.007 snapped, 4.189 exact), and the coarse vertices stay put
+    (nested).
+  * P2 volume error of the ball:
+
+    | h | straight | snapped |
+    |---|---|---|
+    | 0.4 | 1.1e-1 | 1.5e-3 |
+    | 0.2 | 2.5e-2 | 7.8e-5 |
+
+    That is about h⁴. With u = (1 - |x|²)/6 (quadratic, so only the boundary
+    errs), the P2 H1 error drops more than five-fold.
+  * Cylinder: rim nodes go onto the rim circles exactly. Three rounds of
+    bisect and snap stay valid; the guard shortened 4 moves in the first
+    round.
+  * The G2 mesh's chamfer triangles across sharp rims stay, at about 1.4 %
+    volume error, until M4 protects the edges.
+* **Tests.** `tests/test_meshing.py` gains three: the ball after bisection
+  (on the sphere, valid, nested, closer volume, tags kept), P2 order and
+  the Poisson comparison, and the cylinder's rims with repeated
+  bisect-snap-smooth.
 ---
 
 ## 1. What to copy

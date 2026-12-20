@@ -605,6 +605,113 @@ class Shape:
         m.mesh_stats = dict(d["stats"])
         return m
 
+    def snap(self, mesh, min_ratio=0.1, tries=6, smooth=0):
+        """``mesh`` with its boundary nodes moved onto this shape.
+
+        For refinement that keeps to the geometry: ``shape.snap(m.refined(marked))``
+        puts the vertices that bisection made on boundary edges onto the
+        faces, edges and corners they belong to; the meshes stay nested. A
+        node goes to the nearest point of its face, of the edge joining its
+        two faces, or of the corner its faces share. The faces are named by
+        the mesh's boundary tags (this shape's face names, as
+        :meth:`mesh` gives them); untagged boundary facets are left alone.
+        Quadratic meshes (:class:`~skfemx.MeshTet2`) have their boundary edge
+        nodes moved too, which gives isoparametric elements on the exact
+        geometry.
+
+        A move that inverts an element, or shrinks its volume (smallest
+        Jacobian, for quadratic meshes) below ``min_ratio`` times the
+        straight element's, is halved, ``tries`` times at most, then left
+        out. Tags are kept. ``m.snap_stats`` reports the moves.
+
+        ``smooth=k`` then moves each interior vertex of a linear mesh towards
+        the mean of its neighbours, ``k`` times, under the same guard (plain
+        Laplacian smoothing, ``m.smoothed()``, can invert elements of graded
+        meshes).
+        """
+        quadratic = bool(getattr(mesh, "_quadratic", False))
+        if mesh.dim() != 3 or mesh.t.shape[0] != 4:
+            raise ValueError("snap works on tetrahedral meshes (MeshTet, MeshTet2)")
+        names = self.face_names
+        name_faces = {}
+        for name in mesh.boundaries:
+            fs = frozenset(i for i, ns in enumerate(names) if name in ns)
+            if fs:
+                name_faces[name] = fs
+        # each tagged facet's faces: those all its names agree on
+        facet_set = {}
+        for name, fs in name_faces.items():
+            for f in np.asarray(mesh.boundaries[name]).ravel():
+                f = int(f)
+                facet_set[f] = facet_set[f] & fs if f in facet_set else fs
+        facets = np.asarray(mesh.facets)
+        node_sets = {}
+
+        def add(node, fs):
+            old, amb = node_sets.get(node, (frozenset(), False))
+            node_sets[node] = (old | fs, amb or len(fs) > 1)
+
+        for f, fs in facet_set.items():
+            if fs:
+                for v in facets[:, f]:
+                    add(int(v), fs)
+        nv = mesh.nvertices
+        if quadratic and facet_set:
+            tagged = np.array(sorted(f for f, fs in facet_set.items() if fs), dtype=np.int64)
+            tri = facets[:, tagged]
+            pairs = np.concatenate([tri[[0, 1]], tri[[1, 2]], tri[[0, 2]]], axis=1)
+            edges = mesh._core.find_edges(np.ascontiguousarray(np.sort(pairs, axis=0), dtype=np.int64))
+            owner = np.tile(tagged, 3)
+            for e, f in zip(edges, owner):
+                if e >= 0:
+                    add(nv + int(e), facet_set[int(f)])
+        d = np.array(mesh.doflocs, dtype=np.float64)
+        stats = dict(nodes=len(node_sets), moved=0, shortened=0, left=0, max_move=0.0)
+        if not node_sets:
+            out = mesh._transformed(lambda dd: d)
+            out.snap_stats = stats
+            return out
+        nodes = np.array(sorted(node_sets), dtype=np.int64)
+        keys, groups = {}, np.empty(len(nodes), dtype=np.int64)
+        for k, n in enumerate(nodes):
+            fs, amb = node_sets[int(n)]
+            key = (tuple(sorted(fs)), bool(amb))
+            groups[k] = keys.setdefault(key, len(keys))
+        sets = [(list(k[0]), k[1]) for k in sorted(keys, key=keys.get)]
+        target = _core.cad_project(self._b, np.ascontiguousarray(d[:, nodes].T), groups, sets).T
+        disp = target - d[:, nodes]
+        t = np.asarray(mesh.t, dtype=np.int64)
+        dofs = np.vstack([t, nv + np.asarray(mesh.t2e, dtype=np.int64)]) if quadratic else t
+        measure = _p2_min_detj if quadratic else _tet_volumes
+        straight = d.copy()
+        if quadratic:  # the straight-sided reference: edge nodes at the edge midpoints
+            e = np.asarray(mesh.edges)
+            straight[:, nv:nv + e.shape[1]] = 0.5 * (d[:, e[0]] + d[:, e[1]])
+        alpha = _guarded(d, nodes, disp, dofs, measure, min_ratio * measure(straight, dofs), tries)
+        x = d.copy()
+        x[:, nodes] += alpha * disp
+        size = np.linalg.norm(disp, axis=0)
+        stats.update(moved=int((alpha == 1).sum()), shortened=int(((alpha > 0) & (alpha < 1)).sum()),
+                     left=int((alpha == 0).sum()), max_move=float(size.max()))
+        if smooth:
+            if quadratic:
+                raise ValueError("smooth works on linear meshes only")
+            inner = np.setdiff1d(np.arange(nv), np.unique(facets[:, mesh.boundary_facets()]))
+            e = np.asarray(mesh.edges)
+            for _ in range(int(smooth)):
+                acc = np.zeros_like(x)
+                cnt = np.zeros(nv)
+                for a, b in ((0, 1), (1, 0)):
+                    np.add.at(acc, (slice(None), e[a]), x[:, e[b]])
+                    np.add.at(cnt, e[a], 1.0)
+                move = acc[:, inner] / np.maximum(cnt[inner], 1) - x[:, inner]
+                beta = _guarded(x, inner, move, dofs, measure, min_ratio * measure(x, dofs), tries)
+                x[:, inner] += beta * move
+            stats["smoothed"] = int(smooth)
+        out = mesh._transformed(lambda dd: x)
+        out.snap_stats = stats
+        return out
+
     def __repr__(self):
         return "<Shape: %d solid(s), %d faces, volume %.6g>" % (self.nsolids, self.nfaces, self.volume)
 
@@ -647,6 +754,59 @@ def _background(mesh, values):
     if not np.all(values > 0):
         raise ValueError("sizes must be positive")
     return (p, t, np.ascontiguousarray(values))
+
+
+def _guarded(x, nodes, disp, dofs, measure, floor, tries):
+    """Fractions of the moves ``disp`` of ``nodes`` that keep every element's
+    ``measure`` above ``floor``: halved on the elements that fall below it,
+    ``tries`` times, then zero."""
+    alpha = np.ones(len(nodes))
+    where = np.full(x.shape[1], -1, dtype=np.int64)
+    where[nodes] = np.arange(len(nodes))
+    for k in range(tries + 1):
+        y = x.copy()
+        y[:, nodes] += alpha * disp
+        bad = measure(y, dofs) <= floor
+        if not bad.any():
+            return alpha
+        hit = np.unique(where[dofs[:, bad]])
+        hit = hit[hit >= 0]
+        alpha[hit] = 0.0 if k >= tries - 1 else alpha[hit] * 0.5
+    return alpha
+
+
+def _tet_volumes(x, t):
+    a, b, c, d = (x[:, t[k]] for k in range(4))
+    return np.einsum("ij,ij->j", b - a, np.cross(c - a, d - a, axis=0)) / 6
+
+
+# reference P2 tetrahedron: barycentric sample points (vertices, edge midpoints,
+# centroid) and the gradients of the ten shape functions there; edges in
+# skfemx's local order (0,1), (1,2), (0,2), (0,3), (1,3), (2,3)
+_P2_EDGES = [(0, 1), (1, 2), (0, 2), (0, 3), (1, 3), (2, 3)]
+
+
+def _p2_gradients():
+    gl = np.array([[-1.0, -1, -1], [1, 0, 0], [0, 1, 0], [0, 0, 1]])
+    pts = [np.eye(4)[i] for i in range(4)] + [0.5 * (np.eye(4)[a] + np.eye(4)[b]) for a, b in _P2_EDGES]
+    pts.append(np.full(4, 0.25))
+    out = []
+    for lam in pts:
+        g = [(4 * lam[i] - 1) * gl[i] for i in range(4)]
+        g += [4 * (lam[a] * gl[b] + lam[b] * gl[a]) for a, b in _P2_EDGES]
+        out.append(np.array(g))
+    return np.array(out)  # (points, 10, 3)
+
+
+_P2_GRADS = _p2_gradients()
+
+
+def _p2_min_detj(x, dofs):
+    """The smallest Jacobian determinant of each quadratic tetrahedron over
+    eleven sample points (not a bound: a check)."""
+    X = x[:, dofs]  # (3, 10, nel)
+    J = np.einsum("dke,pkr->epdr", X, _P2_GRADS)  # (nel, points, 3, 3)
+    return np.linalg.det(J).min(axis=1)
 
 
 def element_sizes(mesh):
