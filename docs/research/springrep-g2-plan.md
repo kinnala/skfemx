@@ -21,7 +21,8 @@ Measurements are on springrep 2.5.0, 4 cores, Linux x86_64.
 | M3b Bisect and snap | done: see [M3b results](#m3b-results) |
 | M4 Sharp features | done: see [M4 results](#m4-results) |
 | M5 Optimisation | done: see [M5 results](#m5-results) |
-| M6–M7 | not started |
+| M6 Assemblies and P2 | done: see [M6 results](#m6-results) |
+| M7 | not started |
 
 ### M0 results
 
@@ -267,7 +268,7 @@ skfemx. It was written from the papers cited in each module.
   * Sharp features (M4): edges are rounded and their facets tagged to the
     nearest face.
   * Interfaces between labels are extracted, but the manifold check
-    assumes one region (M6).
+    assumes one region (done in M6: one check per label).
 
 ### M3b results
 
@@ -290,8 +291,8 @@ skfemx. It was written from the papers cited in each module.
     skfemx's plain `smoothed()` inverted an element of a refined cylinder
     mesh.
   * **P2.** The edge nodes of tagged facets (found with `find_edges`) move
-    too. The Bernstein-bound Jacobian check stays planned for M6; the
-    sampled check is not a proof.
+    too. The Bernstein-bound Jacobian check stays planned for M6 (done
+    there); the sampled check is not a proof.
 * **Measured.**
   * Ball, refined at every third element and snapped: every boundary vertex
     has |x| = 1 to 1e-12, no element inverts, the volume gets closer (3.958
@@ -445,6 +446,129 @@ skfemx. It was written from the papers cited in each module.
     25° with its boundary kept; the box at ≥ 10° and still exact.
   * Python: `optimize=0` against the default on the ball; the plate at
     ≥ 10° with its faces exact.
+
+### M6 results
+
+* **One domain for several parts** (`CadDomain` in `src/cad.rs`, now over
+  a list of springrep arenas).
+  * The label of a point is 1 + the first part that holds it (`Rays::holds`
+    per part). On a contact, where two parts report the boundary, it is the
+    first of them.
+  * Faces are numbered globally, part after part. The two faces of each
+    imprint contact are one patch, the interface. Faces within a part still
+    join across smooth edges between same-named faces, but only when they
+    touch the same parts, so a split top face does not join its contact
+    piece.
+  * Edges are matched across parts. Vertices are matched by position
+    (1e-7 of the bounding box diagonal), and edges by their ends and
+    midpoint. A matched class of edges is one curve when it borders two
+    patches or more. The rim of a contact is one curve with three patches,
+    not three protected curves.
+  * `first_crossing` takes the nearest hit over the parts, and
+    `distance_to_patches` the nearest over per-part `Nearest`s.
+* **The mesher needed one change.** The manifold check now runs per label,
+  on the faces bounding that subdomain (outside faces and interfaces). The
+  union is not a manifold where an interface meets the outside, since three
+  faces share each rim edge.
+  * Refinement already handled labels. A facet between two different
+    non-zero labels is restricted, its surface centre is on the interface,
+    and its vertices must lie on that patch.
+  * The optimiser never flips boundary faces, interfaces included. An
+    interior edge's ring is in one subdomain, and interface vertices slide
+    on the interface.
+* **`Assembly.mesh(h, ...)`** has the parameters of `Shape.mesh`.
+  * `m.subdomains[part]` holds each part's elements.
+  * `m.boundaries["part/name"]` holds faces by qualified name.
+    `m.boundaries["a|b"]` is the interface, in the parts' order.
+  * `Assembly.snap` projects each node with the first part whose faces it
+    lies on.
+* **P2** (§3.8).
+  * `mesh(h, order=2)` returns `snap(MeshTet2.from_mesh(m), relax=True)`.
+  * `jacobian_bounds(m)` gives, per element, the smallest Bernstein
+    coefficient of the cubic det J, which is a lower bound over the element
+    (Johnen, Remacle and Geuzaine 2013). It also gives the smallest value at
+    the 20 lattice points: when that is ≤ 0, the element is invalid.
+  * Bernstein coefficients come from the lattice values through a fixed
+    20×20 matrix. The snap guard now uses the lower bound, not 11 samples.
+  * Relaxation: P2 linear elasticity on the straight mesh, with the boundary
+    moves as Dirichlet data, carries them into the interior (Persson and
+    Peraire 2009). The guard then checks all moves together.
+  * Not done: subdividing an element whose bound is inconclusive. The guard
+    shortens such an element's moves instead.
+* **Measured** (native).
+  * Two boxes stacked, h = 0.2: 907 tets in 0.18 s. Each part's volume is
+    exactly 0.5, every element lies on its side of z = 0.5, and the
+    interface vertices are at z = 0.5 exactly.
+  * Two conductivities in series (1 and 10), u = 0 at the bottom and 1 at
+    the top: the P1 solution is exact to 1e-15.
+  * Ball r = 0.5 in a shell to r = 1, with conductivities 1 and 10 and
+    −∇·(k∇u) = 1. The exact solution is piecewise quadratic with continuous
+    flux. Interface vertices are at r = 0.5 to 1e-16.
+
+    | h | tets | P1 L2 error | P2 L2 error | P2 Jacobian ratio |
+    |---|---|---|---|---|
+    | 0.4 | 239 | 7.3e-3 | 4.7e-4 | 0.40 |
+    | 0.28 | 960 | 3.9e-3 | 1.0e-4 | 0.75 |
+    | 0.2 | 2 027 | 2.6e-3 | 4.2e-5 | 0.82 |
+
+  * Ball, Poisson with u = 1 − |x|² (P2 holds u, so only the geometry
+    errs):
+
+    | h | tets | P2, straight sides | P2, `order=2` |
+    |---|---|---|---|
+    | 0.5 | 151 | 1.9e-1 | 5.6e-3 |
+    | 0.35 | 388 | 1.2e-1 | 2.0e-3 |
+    | 0.25 | 1 099 | 5.6e-2 | 5.2e-4 |
+    | 0.18 | 3 039 | 2.8e-2 | 1.5e-4 |
+
+    About h² with straight sides and h^3.4 on the sphere, which meets the
+    exit criterion of O(h³).
+  * Suite with `order=2`: every element has a positive lower bound.
+    "Ratio" is the smallest lower bound relative to the element's straight
+    value. "Shortened" counts snapped nodes whose move was shortened, out of
+    all snapped nodes.
+
+    | | tets | ratio | shortened | time |
+    |---|---|---|---|---|
+    | ball, h = 0.3 | 649 | 0.86 | 0 of 450 | 0.14 s |
+    | torus, h = 0.15 | 3 801 | 0.76 | 0 of 2 228 | 0.58 s |
+    | cylinder, h = 0.3 | 1 006 | 0.79 | 0 of 662 | 0.16 s |
+    | cone, h = 0.25 | 638 | 0.83 | 0 of 570 | 0.10 s |
+    | ellipsoid 1×0.6×0.3, h = 0.12 | 1 835 | 0.80 | 0 of 1 098 | 0.60 s |
+    | plate, filleted bore, h = 4 | 1 770 | 0.13 | 0 of 2 116 | 0.46 s |
+    | flanged tube, h = 6 | 6 123 | 0.17 | 119 of 8 156 | 2.95 s |
+
+    Relaxation matters on the tube. Without it, 399 moves are shortened and
+    the ratio is 0.10. All boundary vertices are exact. The shortened nodes
+    are edge nodes on the faces of small radius against h = 6: the bolt
+    holes (r = 3.3), the bore (10.5) and the root fillets (4). They are up
+    to 0.87 off the surface.
+* **Pyodide** (Node, the same tests pass).
+
+  | | native | Pyodide |
+  |---|---|---|
+  | two layers, h = 0.2, with the imprint | 0.19 s | 0.40 s |
+  | ball in a shell, h = 0.2 | 0.04 s | 0.08 s |
+  | ball in a shell, P2 on top of that mesh | 0.20 s | 0.35 s |
+  | ball, h = 0.3, `order=2` | 0.10 s | 0.12 s |
+
+  The ball in a shell gives 2 027 tets natively and 2 036 in Pyodide. The
+  triangulation is the same on both, but springrep's results differ in the
+  last bits (libm), as in M3.
+* **Tests.**
+  * Rust: a ball split by the disc x = 0, with two labels and a closed
+    curve without corners. Each subdomain's boundary is closed, every tet's
+    centroid is on its side, the interface is flat and the circle is
+    recovered.
+  * Python (`tests/test_meshing.py`):
+    * the layered boxes, exact;
+    * the two-material sphere with P1 and P2 (rate and gap);
+    * `Assembly.snap` after bisection;
+    * the P2 rate on the ball;
+    * `jacobian_bounds`: straight, deliberately folded, and curved
+      cylinder.
+* **Workbench.** The example `15_cad_two_materials.py` meshes the ball in a
+  shell with `order=2` and solves the conduction problem.
 ---
 
 ## 1. What to copy

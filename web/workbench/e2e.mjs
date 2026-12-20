@@ -95,7 +95,7 @@ for (const ex of examples) {
     check(chips.some((c) => /plate\.vtu/.test(c)), "plate.vtu listed for download");
     check(opts.some((o) => /displacement/.test(o)), "plot displayed with .show() is in the menu");
   }
-  if (/materials/.test(ex.id)) check(/read back: <MeshTet1/.test(out), "VTU written and read back");
+  if (/gmsh_materials/.test(ex.id)) check(/read back: <MeshTet1/.test(out), "VTU written and read back");
 }
 if (skfemWheel) {
   await run(`import numpy as np

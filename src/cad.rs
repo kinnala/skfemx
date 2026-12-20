@@ -490,87 +490,135 @@ fn cad_read_step(data: &[u8], name: &str) -> PyResult<PyBrep> {
 /* Tetrahedral meshing (delmesh) of springrep solids                       */
 /* ----------------------------------------------------------------------- */
 
-/// A springrep arena as the mesher sees it: inside where a solid holds the
-/// point, the boundary patches being the arena's faces (in face order).
+/// Springrep arenas as the mesher sees them: one solid, or the parts of an
+/// imprinted assembly. A point is in subdomain `1 + i` when part `i` holds
+/// it. The boundary patches are the faces of all parts, numbered part after
+/// part (global face `off[i] + j` is face `j` of part `i`): faces join across
+/// smooth edges between faces of the same names and the same contacts, and
+/// the two faces of a contact are one patch, the interface.
 struct CadDomain<'a> {
-    b: &'a Brep,
-    rays: Rays<'a>,
-    index: BTreeMap<FaceId, usize>,
+    parts: Vec<CadPart<'a>>,
+    /// Each global face's (part, face).
+    face_ids: Vec<(usize, FaceId)>,
     lo: [f64; 3],
     hi: [f64; 3],
-    /// Each face's patch: faces join across edges that are smooth and between
-    /// faces of the same names; every other edge between faces is a feature.
     face_patch: Vec<u32>,
     patch_faces: Vec<Vec<usize>>,
     curves: Vec<CadCurve>,
     corners: Vec<delmesh::domain::Corner>,
-    /// `Nearest` over the faces of all patches but some, by the patches left out.
-    nearest: std::cell::RefCell<BTreeMap<Vec<u32>, Option<springrep::distance::Nearest<'a>>>>,
+    /// Per part, `Nearest` over the faces of all patches but some, by the patches left out.
+    nearest: std::cell::RefCell<BTreeMap<Vec<u32>, Vec<Option<springrep::distance::Nearest<'a>>>>>,
+}
+
+struct CadPart<'a> {
+    b: &'a Brep,
+    rays: Rays<'a>,
+    /// The global number of each face.
+    index: BTreeMap<FaceId, usize>,
 }
 
 struct CadCurve {
+    part: usize,
     edge: springrep::topo::EdgeId,
     /// (parameter, arc length) samples, increasing.
     table: Vec<(f64, f64)>,
     info: delmesh::domain::FeatureCurve,
+    /// The global faces along it, in every part.
     faces: Vec<usize>,
 }
 
+fn find(p: &mut [usize], x: usize) -> usize {
+    let mut r = x;
+    while p[r] != r {
+        r = p[r];
+    }
+    let mut y = x;
+    while p[y] != r {
+        let n = p[y];
+        p[y] = r;
+        y = n;
+    }
+    r
+}
+
+fn unite(p: &mut [usize], a: usize, b: usize) {
+    let (a, b) = (find(p, a), find(p, b));
+    if a != b {
+        p[a.max(b)] = a.min(b);
+    }
+}
+
 impl<'a> CadDomain<'a> {
-    fn new(b: &'a Brep) -> PyResult<CadDomain<'a>> {
-        let rays = Rays::new(b).map_err(cad_err)?;
-        let bb = measure::bbox(b);
-        let index: BTreeMap<FaceId, usize> = b.face_ids().enumerate().map(|(i, f)| (f, i)).collect();
-        let nf = index.len();
-        let size = bb.diagonal();
-        // the faces each edge joins; seams (a face with itself) are no features
-        let mut edges = Vec::new();
-        for e in b.edge_ids() {
-            let ed = b.edge(e);
-            if ed.is_degenerate() {
-                continue;
+    /// `contacts`: (part a, face a, part b, face b), faces numbered within their part.
+    fn new(parts: &[&'a Brep], contacts: &[(usize, usize, usize, usize)]) -> PyResult<CadDomain<'a>> {
+        use springrep::topo::{EdgeId, VertexId};
+        let mut cparts = Vec::new();
+        let mut face_ids = Vec::new();
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for (i, &b) in parts.iter().enumerate() {
+            let rays = Rays::new(b).map_err(cad_err)?;
+            let bb = measure::bbox(b);
+            for k in 0..3 {
+                lo[k] = lo[k].min(bb.min.to_array()[k]);
+                hi[k] = hi[k].max(bb.max.to_array()[k]);
             }
-            let mut fs: Vec<usize> = b.edge_uses(e).iter().filter_map(|&c| index.get(&b.coedge_face(c)).copied()).collect();
-            fs.sort_unstable();
-            fs.dedup();
-            if fs.len() >= 2 {
-                edges.push((e, fs));
+            let mut index = BTreeMap::new();
+            for f in b.face_ids() {
+                index.insert(f, face_ids.len());
+                face_ids.push((i, f));
             }
+            cparts.push(CadPart { b, rays, index });
         }
-        let names = |f: usize| &b.face(b.face_ids().nth(f).expect("face")).names;
-        let face_ids: Vec<FaceId> = b.face_ids().collect();
+        let nf = face_ids.len();
+        let size = (0..3).map(|k| (hi[k] - lo[k]).powi(2)).sum::<f64>().sqrt().max(1e-300);
+        let global = |p: usize, j: usize| -> PyResult<usize> {
+            parts.get(p).and_then(|b| b.face_ids().nth(j)).map(|f| cparts[p].index[&f]).ok_or_else(|| invalid("contact face out of range"))
+        };
+        // the parts each face touches, and the interfaces
+        let mut partners: Vec<std::collections::BTreeSet<usize>> = vec![Default::default(); nf];
         let mut parent: Vec<usize> = (0..nf).collect();
-        fn root(p: &mut [usize], x: usize) -> usize {
-            let mut r = x;
-            while p[r] != r {
-                r = p[r];
-            }
-            p[x] = r;
-            r
+        for &(pa, fa, pb, fb) in contacts {
+            let (ga, gb) = (global(pa, fa)?, global(pb, fb)?);
+            partners[ga].insert(pb);
+            partners[gb].insert(pa);
+            unite(&mut parent, ga, gb);
         }
-        let mut features = Vec::new();
-        for (e, fs) in edges {
-            let ed = b.edge(e);
-            let curve = ed.curve.as_ref().expect("not degenerate");
-            let same_names = fs.windows(2).all(|w| b.face(face_ids[w[0]]).names == b.face(face_ids[w[1]]).names);
-            let smooth = fs.len() == 2
-                && [0.25, 0.5, 0.75].iter().all(|&u| {
-                    let t = ed.range.0 + u * (ed.range.1 - ed.range.0);
-                    measure::normal_at(b, curve.eval(t), 1e-6 * size.max(1e-12)).is_some()
-                });
-            if same_names && smooth {
-                let (a, c) = (root(&mut parent, fs[0]), root(&mut parent, fs[1]));
-                parent[a] = c;
-            } else {
-                features.push((e, fs));
+        // edges between faces of one part: joined, or candidate features
+        let mut candidates: Vec<(usize, EdgeId, Vec<usize>)> = Vec::new();
+        for (pi, part) in cparts.iter().enumerate() {
+            let b = part.b;
+            for e in b.edge_ids() {
+                let ed = b.edge(e);
+                if ed.is_degenerate() {
+                    continue;
+                }
+                let mut fs: Vec<usize> =
+                    b.edge_uses(e).iter().filter_map(|&c| part.index.get(&b.coedge_face(c)).copied()).collect();
+                fs.sort_unstable();
+                fs.dedup();
+                if fs.len() < 2 {
+                    continue; // a seam
+                }
+                let curve = ed.curve.as_ref().expect("not degenerate");
+                let face = |g: usize| b.face(face_ids[g].1);
+                let same = fs.windows(2).all(|w| face(w[0]).names == face(w[1]).names && partners[w[0]] == partners[w[1]]);
+                let smooth = fs.len() == 2
+                    && [0.25, 0.5, 0.75].iter().all(|&u| {
+                        let t = ed.range.0 + u * (ed.range.1 - ed.range.0);
+                        measure::normal_at(b, curve.eval(t), 1e-6 * size).is_some()
+                    });
+                if same && smooth {
+                    unite(&mut parent, fs[0], fs[1]);
+                } else {
+                    candidates.push((pi, e, fs));
+                }
             }
         }
-        let _ = names;
         let mut patch_of_root = BTreeMap::new();
         let mut face_patch = vec![0u32; nf];
         let mut patch_faces: Vec<Vec<usize>> = Vec::new();
         for f in 0..nf {
-            let r = root(&mut parent, f);
+            let r = find(&mut parent, f);
             let p = *patch_of_root.entry(r).or_insert_with(|| {
                 patch_faces.push(Vec::new());
                 patch_faces.len() - 1
@@ -578,18 +626,79 @@ impl<'a> CadDomain<'a> {
             face_patch[f] = p as u32;
             patch_faces[p].push(f);
         }
-        // curves between different patches, and their end corners
-        let mut corner_of: BTreeMap<springrep::topo::VertexId, u32> = BTreeMap::new();
+        // vertices that coincide across parts are one; so are edges with the
+        // same ends that pass through the same middle
+        let tol = 1e-7 * size;
+        let mut verts: Vec<(usize, VertexId, Point3)> = Vec::new();
+        let mut vert_index: BTreeMap<(usize, VertexId), usize> = BTreeMap::new();
+        for (pi, e, _) in &candidates {
+            let ed = cparts[*pi].b.edge(*e);
+            for v in [ed.start, ed.end] {
+                vert_index.entry((*pi, v)).or_insert_with(|| {
+                    verts.push((*pi, v, cparts[*pi].b.vertex(v).point));
+                    verts.len() - 1
+                });
+            }
+        }
+        let mut vparent: Vec<usize> = (0..verts.len()).collect();
+        for i in 0..verts.len() {
+            for j in i + 1..verts.len() {
+                if verts[i].0 != verts[j].0 && (verts[i].2 - verts[j].2).norm() < tol {
+                    unite(&mut vparent, i, j);
+                }
+            }
+        }
+        let ends: Vec<[usize; 2]> = candidates
+            .iter()
+            .map(|(pi, e, _)| {
+                let ed = cparts[*pi].b.edge(*e);
+                let mut k = [vert_index[&(*pi, ed.start)], vert_index[&(*pi, ed.end)]].map(|v| find(&mut vparent, v));
+                k.sort_unstable();
+                k
+            })
+            .collect();
+        let mids: Vec<Point3> = candidates
+            .iter()
+            .map(|(pi, e, _)| {
+                let ed = cparts[*pi].b.edge(*e);
+                ed.curve.as_ref().expect("not degenerate").eval(0.5 * (ed.range.0 + ed.range.1))
+            })
+            .collect();
+        let mut eparent: Vec<usize> = (0..candidates.len()).collect();
+        let mut by_ends: BTreeMap<[usize; 2], Vec<usize>> = BTreeMap::new();
+        for (i, k) in ends.iter().enumerate() {
+            by_ends.entry(*k).or_default().push(i);
+        }
+        for group in by_ends.values() {
+            for (x, &i) in group.iter().enumerate() {
+                for &j in &group[x + 1..] {
+                    if candidates[i].0 != candidates[j].0 && (mids[i] - mids[j]).norm() < tol * 10.0 {
+                        unite(&mut eparent, i, j);
+                    }
+                }
+            }
+        }
+        let mut classes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for i in 0..candidates.len() {
+            classes.entry(find(&mut eparent, i)).or_default().push(i);
+        }
+        // a curve where two patches or more meet, and its end corners
+        let mut corner_of: BTreeMap<usize, u32> = BTreeMap::new();
         let mut corners: Vec<delmesh::domain::Corner> = Vec::new();
         let mut curves = Vec::new();
-        for (e, fs) in features {
-            let mut patches: Vec<u32> = fs.iter().map(|&f| face_patch[f]).collect();
+        for members in classes.values() {
+            let mut faces: Vec<usize> = members.iter().flat_map(|&i| candidates[i].2.iter().copied()).collect();
+            faces.sort_unstable();
+            faces.dedup();
+            let mut patches: Vec<u32> = faces.iter().map(|&f| face_patch[f]).collect();
             patches.sort_unstable();
             patches.dedup();
             if patches.len() < 2 {
                 continue; // between faces of one patch (e.g. a crease within same-named faces): kept as one patch
             }
-            let ed = b.edge(e);
+            let (pi, e, _) = &candidates[members[0]];
+            let b = cparts[*pi].b;
+            let ed = b.edge(*e);
             let curve = ed.curve.as_ref().expect("not degenerate");
             let n = 256;
             let mut table = Vec::with_capacity(n + 1);
@@ -602,8 +711,9 @@ impl<'a> CadDomain<'a> {
                 prev = p;
                 table.push((t, s));
             }
-            let mut corner = |v: springrep::topo::VertexId| -> u32 {
-                *corner_of.entry(v).or_insert_with(|| {
+            let mut corner = |v: VertexId| -> u32 {
+                let class = find(&mut vparent, vert_index[&(*pi, v)]);
+                *corner_of.entry(class).or_insert_with(|| {
                     corners.push(delmesh::domain::Corner { point: b.vertex(v).point.to_array(), patches: vec![] });
                     (corners.len() - 1) as u32
                 })
@@ -616,30 +726,34 @@ impl<'a> CadDomain<'a> {
                 cp.dedup();
             }
             curves.push(CadCurve {
-                edge: e,
+                part: *pi,
+                edge: *e,
                 info: delmesh::domain::FeatureCurve {
                     start: Some(start),
                     end: Some(end),
-                    closed: ed.start == ed.end,
+                    closed: start == end,
                     length: table.last().map_or(0.0, |x| x.1),
                     patches,
                 },
                 table,
-                faces: fs,
+                faces,
             });
         }
         Ok(CadDomain {
-            b,
-            rays,
-            index,
-            lo: bb.min.to_array(),
-            hi: bb.max.to_array(),
+            parts: cparts,
+            face_ids,
+            lo,
+            hi,
             face_patch,
             patch_faces,
             curves,
             corners,
             nearest: std::cell::RefCell::new(BTreeMap::new()),
         })
+    }
+
+    fn size(&self) -> f64 {
+        (0..3).map(|k| (self.hi[k] - self.lo[k]).powi(2)).sum::<f64>().sqrt()
     }
 }
 
@@ -649,7 +763,22 @@ impl delmesh::domain::Domain for CadDomain<'_> {
     }
 
     fn label(&self, p: &[f64; 3]) -> u32 {
-        (self.rays.holds(v3(*p)) == Some(true)) as u32
+        // the first part holding p; on the boundary of two parts (an
+        // interface), the first of them
+        let mut on = None;
+        for (i, part) in self.parts.iter().enumerate() {
+            match part.rays.holds(v3(*p)) {
+                Some(true) => return i as u32 + 1,
+                None => {
+                    if let Some(j) = on {
+                        return j;
+                    }
+                    on = Some(i as u32 + 1);
+                }
+                Some(false) => {}
+            }
+        }
+        0
     }
 
     fn first_crossing(&self, a: &[f64; 3], b: &[f64; 3]) -> Option<([f64; 3], u32)> {
@@ -658,14 +787,30 @@ impl delmesh::domain::Domain for CadDomain<'_> {
         if !(len > 0.0) || !len.is_finite() {
             return None;
         }
-        let hits = self.rays.cast(v3(*a), d, (0.0, len)).ok()?;
-        let h = hits.first()?;
-        Some((h.point.to_array(), self.face_patch[*self.index.get(&h.face)?]))
+        let mut best: Option<(f64, [f64; 3], u32)> = None;
+        for part in &self.parts {
+            let Ok(hits) = part.rays.cast(v3(*a), d, (0.0, len)) else { continue };
+            let Some(h) = hits.first() else { continue };
+            let Some(&g) = part.index.get(&h.face) else { continue };
+            if best.is_none_or(|x| h.t < x.0) {
+                best = Some((h.t, h.point.to_array(), self.face_patch[g]));
+            }
+        }
+        best.map(|x| (x.1, x.2))
     }
 
     fn patch_near(&self, p: &[f64; 3]) -> u32 {
-        let f = measure::face_at(self.b, v3(*p)).and_then(|(f, _)| self.index.get(&f).copied()).unwrap_or(0);
-        self.face_patch[f]
+        let mut best: Option<(f64, usize)> = None;
+        for part in &self.parts {
+            if let Some((f, d)) = measure::face_at(part.b, v3(*p)) {
+                if let Some(&g) = part.index.get(&f) {
+                    if best.is_none_or(|x| d < x.0) {
+                        best = Some((d, g));
+                    }
+                }
+            }
+        }
+        self.face_patch[best.map_or(0, |x| x.1)]
     }
 
     fn corners(&self) -> Vec<delmesh::domain::Corner> {
@@ -682,7 +827,7 @@ impl delmesh::domain::Domain for CadDomain<'_> {
         let j = cv.table.partition_point(|x| x.1 < target).clamp(1, cv.table.len() - 1);
         let ((t0, s0), (t1, s1)) = (cv.table[j - 1], cv.table[j]);
         let t = if s1 > s0 { t0 + (target - s0) / (s1 - s0) * (t1 - t0) } else { t0 };
-        let ed = self.b.edge(cv.edge);
+        let ed = self.parts[cv.part].b.edge(cv.edge);
         let t = if f <= 0.0 { ed.range.0 } else if f >= 1.0 { ed.range.1 } else { t };
         ed.curve.as_ref().expect("not degenerate").eval(t).to_array()
     }
@@ -692,10 +837,10 @@ impl delmesh::domain::Domain for CadDomain<'_> {
         // cannot leave its face, since crossing the edge of its fan of boundary
         // triangles would invert a tetrahedron, which the optimisation refuses
         let q = v3(*p);
-        let face_ids: Vec<FaceId> = self.b.face_ids().collect();
         let mut best: Option<(f64, [f64; 3])> = None;
-        for &f in &self.patch_faces[patch as usize] {
-            let s = &self.b.face(face_ids[f]).surface;
+        for &g in &self.patch_faces[patch as usize] {
+            let (pi, f) = self.face_ids[g];
+            let s = &self.parts[pi].b.face(f).surface;
             let uv = s.project(q);
             let x = s.eval(uv.x, uv.y);
             let d = (x - q).norm();
@@ -712,50 +857,53 @@ impl delmesh::domain::Domain for CadDomain<'_> {
         key.dedup();
         let mut cache = self.nearest.borrow_mut();
         let near = cache.entry(key.clone()).or_insert_with(|| {
-            let faces: Vec<FaceId> = self
-                .b
-                .face_ids()
-                .enumerate()
-                .filter(|(i, _)| !key.contains(&self.face_patch[*i]))
-                .map(|(_, f)| f)
-                .collect();
-            if faces.is_empty() {
-                return None;
-            }
-            springrep::distance::Nearest::of(self.b, &springrep::distance::Selection::faces(faces)).ok()
+            self.parts
+                .iter()
+                .map(|part| {
+                    let faces: Vec<FaceId> =
+                        part.index.iter().filter(|(_, g)| !key.contains(&self.face_patch[**g])).map(|(f, _)| *f).collect();
+                    if faces.is_empty() {
+                        return None;
+                    }
+                    springrep::distance::Nearest::of(part.b, &springrep::distance::Selection::faces(faces)).ok()
+                })
+                .collect()
         });
-        near.as_ref().and_then(|n| n.to(v3(*p)).ok()).map_or(f64::INFINITY, |c| c.distance)
+        near.iter()
+            .filter_map(|n| n.as_ref().and_then(|n| n.to(v3(*p)).ok()))
+            .map(|c| c.distance)
+            .fold(f64::INFINITY, f64::min)
     }
 
     fn seeds(&self, spacing: f64) -> Vec<([f64; 3], u32)> {
-        let size = ((0..3).map(|k| (self.hi[k] - self.lo[k]).powi(2)).sum::<f64>()).sqrt();
+        let size = self.size();
         let lin = (spacing * 0.05).clamp(1e-4 * size, 1e-2 * size);
-        let Ok(m) = mesh::tessellate(self.b, &MeshOptions::within(lin)) else {
-            return vec![];
-        };
-        // inside every face: a short ray through each triangle's centroid, along its
-        // normal, meets the face (a flat face's triangles have no vertex inside it)
         let mut out = Vec::new();
-        for (f, range) in &m.faces {
-            let Some(&fi) = self.index.get(f) else { continue };
-            let patch = self.face_patch[fi];
-            for t in &m.triangles[range.clone()] {
-                let p = t.map(|v| m.positions[v as usize]);
-                let c = (p[0] + p[1] + p[2]) * (1.0 / 3.0);
-                let n = (p[1] - p[0]).cross(p[2] - p[0]);
-                let Some(nu) = n.unit() else { continue };
-                let reach = 4.0 * lin + 1e-6 * size;
-                let Ok(hits) = self.rays.cast(c - nu * reach, nu, (0.0, 2.0 * reach)) else { continue };
-                if let Some(h) = hits.iter().filter(|h| h.face == *f).min_by(|a, b| {
-                    (a.t - reach).abs().total_cmp(&(b.t - reach).abs())
-                }) {
-                    out.push((h.point.to_array(), patch));
+        for part in &self.parts {
+            let Ok(m) = mesh::tessellate(part.b, &MeshOptions::within(lin)) else { continue };
+            // inside every face: a short ray through each triangle's centroid, along its
+            // normal, meets the face (a flat face's triangles have no vertex inside it)
+            for (f, range) in &m.faces {
+                let Some(&g) = part.index.get(f) else { continue };
+                let patch = self.face_patch[g];
+                for t in &m.triangles[range.clone()] {
+                    let p = t.map(|v| m.positions[v as usize]);
+                    let c = (p[0] + p[1] + p[2]) * (1.0 / 3.0);
+                    let n = (p[1] - p[0]).cross(p[2] - p[0]);
+                    let Some(nu) = n.unit() else { continue };
+                    let reach = 4.0 * lin + 1e-6 * size;
+                    let Ok(hits) = part.rays.cast(c - nu * reach, nu, (0.0, 2.0 * reach)) else { continue };
+                    if let Some(h) =
+                        hits.iter().filter(|h| h.face == *f).min_by(|a, b| (a.t - reach).abs().total_cmp(&(b.t - reach).abs()))
+                    {
+                        out.push((h.point.to_array(), patch));
+                    }
                 }
-            }
-            // and the vertices, for curved faces
-            for t in &m.triangles[range.clone()] {
-                for &v in t {
-                    out.push((m.positions[v as usize].to_array(), patch));
+                // and the vertices, for curved faces
+                for t in &m.triangles[range.clone()] {
+                    for &v in t {
+                        out.push((m.positions[v as usize].to_array(), patch));
+                    }
                 }
             }
         }
@@ -763,20 +911,26 @@ impl delmesh::domain::Domain for CadDomain<'_> {
     }
 }
 
-/// A tetrahedral mesh of the solid by Delaunay refinement (`delmesh`):
-/// `points` (n, 3), `tets` (m, 4), boundary `faces` (k, 3) with their face
-/// index `face_patch`, `point_patch` (-1 off the boundary) and `stats`.
+/// A tetrahedral mesh of the solid, or of the imprinted parts with their
+/// `contacts` (part a, face a, part b, face b), by Delaunay refinement
+/// (`delmesh`): `points` (n, 3), `tets` (m, 4) with their part `tet_labels`
+/// (1 + part index), boundary and interface `faces` (k, 3) with their patch
+/// `face_patch` and the labels on either side `face_labels` (0 outside),
+/// `point_patch` (-1 off the boundary) and `stats`. Faces are numbered
+/// globally, part after part: `face_part` and `face_local` give each one's
+/// part and number in it.
 ///
 /// Sizes: the smallest of `h`, the `grid` (lo, step, dims, values in x-fastest
 /// order) and the `background` mesh (points, tets, vertex values; graded with
 /// `gradation` when given).
 #[pyfunction]
-#[pyo3(signature = (b, h, facet_angle=25.0, facet_distance=None, radius_edge=2.0, max_vertices=2_000_000,
+#[pyo3(signature = (parts, contacts, h, facet_angle=25.0, facet_distance=None, radius_edge=2.0, max_vertices=2_000_000,
                     grid=None, background=None, gradation=None, optimize=30.0))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn cad_mesh<'py>(
     py: Python<'py>,
-    b: &PyBrep,
+    parts: Vec<PyRef<'_, PyBrep>>,
+    contacts: Vec<(usize, usize, usize, usize)>,
     h: f64,
     facet_angle: f64,
     facet_distance: Option<f64>,
@@ -829,7 +983,11 @@ fn cad_mesh<'py>(
         optimize,
         optimize_passes: 8,
     };
-    let dom = CadDomain::new(&b.b)?;
+    if parts.is_empty() {
+        return Err(invalid("nothing to mesh"));
+    }
+    let breps: Vec<&Brep> = parts.iter().map(|p| &*p.b).collect();
+    let dom = CadDomain::new(&breps, &contacts)?;
     let m = delmesh::refine::mesh(&dom, &size, &crit).map_err(|e| CadError::new_err(format!("meshing: {e}")))?;
     let d = PyDict::new(py);
     let xyz: Vec<f64> = m.points.iter().flatten().copied().collect();
@@ -844,6 +1002,16 @@ fn cad_mesh<'py>(
         m.point_patch.iter().map(|p| p.map_or(-1, |x| x as i64)).collect::<Vec<_>>().into_pyarray(py),
     )?;
     // patches are faces joined across smooth edges between faces of the same names
+    d.set_item("tet_labels", m.tet_labels.iter().map(|&l| l as i64).collect::<Vec<_>>().into_pyarray(py))?;
+    let fl: Vec<i64> = m.face_labels.iter().flat_map(|l| l.map(i64::from)).collect();
+    d.set_item("face_labels", to2d(py, m.face_labels.len(), 2, fl))?;
+    d.set_item("face_part", dom.face_ids.iter().map(|x| x.0).collect::<Vec<_>>())?;
+    // global face number to the face's number within its part
+    let mut local = Vec::with_capacity(dom.face_ids.len());
+    for (i, part) in dom.parts.iter().enumerate() {
+        local.extend((0..part.index.len()).map(|j| (i, j)));
+    }
+    d.set_item("face_local", local.iter().map(|x| x.1).collect::<Vec<_>>())?;
     d.set_item("patch_faces", dom.patch_faces.clone())?;
     d.set_item("curve_faces", dom.curves.iter().map(|c| c.faces.clone()).collect::<Vec<_>>())?;
     let ce: Vec<i64> = m.curve_edges.iter().flat_map(|(e, _)| e.map(i64::from)).collect();

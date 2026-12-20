@@ -326,3 +326,132 @@ def test_optimisation_removes_slivers():
     assert np.allclose(np.hypot(m.p[0, f], m.p[1, f]), 6.0, atol=1e-9)
     assert (volumes(m) > 0).all()
 
+
+
+# ---------------------------------------------------------------------------
+# Assemblies (one mesh of several parts) and quadratic meshes
+# ---------------------------------------------------------------------------
+
+def _p0(m, values):
+    from skfemx import ElementTetP0
+    return Basis(m, ElementTetP0()).interpolate(values)
+
+
+def test_assembly_of_two_layers_is_conformal_and_exact():
+    from skfemx.cad import assembly, box
+    asm = assembly(low=box((1, 1, 0.5), name="low"), high=box((1, 1, 0.5), origin=(0, 0, 0.5), name="high"))
+    m = asm.mesh(h=0.2)
+    assert set(m.subdomains) == {"low", "high"}
+    assert len(m.subdomains["low"]) + len(m.subdomains["high"]) == m.nelements
+    v = volumes(m)
+    assert (v > 0).all()
+    assert np.isclose(v[m.subdomains["low"]].sum(), 0.5) and np.isclose(v[m.subdomains["high"]].sum(), 0.5)
+    # every element on its own side, the interface flat at z = 1/2
+    mid = m.p[:, m.t].mean(axis=1)
+    assert (mid[2, m.subdomains["low"]] < 0.5).all() and (mid[2, m.subdomains["high"]] > 0.5).all()
+    assert np.allclose(m.p[2, boundary_vertices(m, "low|high")], 0.5, atol=1e-14)
+    assert {"low/low.start", "high/high.end", "low|high"} <= set(m.boundaries)
+    assert m.mesh_stats["non_manifold"] == 0 and m.mesh_stats["bad_topology"] == 0
+    # two conductivities in series: piecewise linear, which P1 holds exactly
+    k = np.where(np.isin(np.arange(m.nelements), m.subdomains["low"]), 1.0, 10.0)
+    basis = Basis(m, ElementTetP1())
+    A = BilinearForm(lambda u, v, w: w.k * dot(grad(u), grad(v))).assemble(basis, k=_p0(m, k))
+    top, bottom = basis.get_dofs("high/high.end").flatten(), basis.get_dofs("low/low.start").flatten()
+    x = np.zeros(basis.N)
+    x[top] = 1.0
+    u = solve(*condense(A, x=x, D=np.union1d(top, bottom)))
+    q, z = 1 / 0.55, m.p[2]
+    assert np.allclose(u, np.where(z < 0.5, q * z, 0.5 * q + (z - 0.5) * q / 10), atol=1e-10)
+
+
+def test_two_materials_with_a_curved_interface():
+    from skfemx import ElementTetP2
+    from skfemx.cad import assembly, jacobian_bounds
+    R, k1, k2 = 0.5, 1.0, 10.0
+    asm = assembly(core=sphere(R, name="core"), shell=sphere(1, name="skin") - sphere(R, name="hole"))
+    assert asm.contacts == [("core", 0, "shell", 1)]
+
+    def exact(x, c):  # -div(k grad u) = 1, u = 0 on |x| = 1, flux continuous at |x| = R
+        r2 = x[0] ** 2 + x[1] ** 2 + x[2] ** 2
+        return (1 - r2) / (6 * k2) + c * (R * R - r2) * (1 / (6 * k1) - 1 / (6 * k2))
+
+    errs = {}
+    for order, elem in ((1, ElementTetP1()), (2, ElementTetP2())):
+        for h in (0.4, 0.2):
+            m = asm.mesh(h=h, order=order)
+            core = np.isin(np.arange(m.nelements), m.subdomains["core"]).astype(float)
+            r = np.linalg.norm(m.p[:, boundary_vertices(m, "core|shell")], axis=0)
+            assert np.allclose(r, R, atol=1e-12)
+            if order == 2:
+                assert (jacobian_bounds(m)[0] > 0).all() and m.mesh_stats["jacobian_ratio"] > 0.1
+            basis = Basis(m, elem)
+            A = BilinearForm(lambda u, v, w: w.k * dot(grad(u), grad(v))).assemble(
+                basis, k=_p0(m, np.where(core > 0, k1, k2)))
+            b = LinearForm(lambda v, w: 1.0 * v).assemble(basis)
+            u = solve(*condense(A, b, D=basis.get_dofs("shell/skin.skin")))
+            e = Functional(lambda w: (w["u"] - exact(w.x, w.c)) ** 2).assemble(
+                basis, u=basis.interpolate(u), c=_p0(m, core))
+            errs[order, h] = float(np.sqrt(e))
+    # P2 on the exact interface: about h^3.4 here (11x per halving), and far below P1
+    assert errs[2, 0.4] / errs[2, 0.2] > 6, errs
+    assert errs[2, 0.2] < errs[1, 0.2] / 20, errs
+
+
+def test_assembly_snap_keeps_the_interface_on_the_cad():
+    from skfemx.cad import assembly
+    asm = assembly(core=sphere(0.5, name="core"), shell=sphere(1, name="skin") - sphere(0.5, name="hole"))
+    m = asm.mesh(h=0.3)
+    s = asm.snap(m.refined(np.arange(0, m.nelements, 3)))
+    assert (volumes(s) > 0).all()
+    assert np.allclose(np.linalg.norm(s.p[:, boundary_vertices(s, "core|shell")], axis=0), 0.5, atol=1e-12)
+    assert np.allclose(np.linalg.norm(s.p[:, boundary_vertices(s, "shell/skin.skin")], axis=0), 1.0, atol=1e-12)
+    assert set(s.subdomains) == {"core", "shell"}
+
+
+def test_quadratic_meshes_converge_at_the_p2_rate():
+    from skfemx import ElementTetP2, MeshTet2
+    ball = sphere(1, name="ball")
+
+    def l2_error(m):  # u = 1 - |x|^2: P2 holds it, so only the geometry errs
+        basis = Basis(m, ElementTetP2())
+        A = BilinearForm(lambda u, v, w: dot(grad(u), grad(v))).assemble(basis)
+        b = LinearForm(lambda v, w: 6.0 * v).assemble(basis)
+        u = solve(*condense(A, b, D=basis.get_dofs("ball.skin")))
+        e = Functional(lambda w: (w["u"] - (1 - dot(w.x, w.x))) ** 2)
+        return float(np.sqrt(e.assemble(basis, u=basis.interpolate(u))))
+
+    curved, straight = [], []
+    for h in (0.5, 0.25):
+        m = ball.mesh(h=h)
+        straight.append(l2_error(MeshTet2.from_mesh(m)))
+        q = ball.mesh(h=h, order=2)
+        assert isinstance(q, MeshTet2) and q.snap_stats["left"] == 0
+        assert np.allclose(np.linalg.norm(q.doflocs[:, boundary_vertices(q, "ball.skin")], axis=0), 1.0)
+        curved.append(l2_error(q))
+    # straight sides: O(h^2) (3.4x per halving); on the sphere: O(h^3) or better (10.8x)
+    assert straight[0] / straight[1] < 5 and curved[0] / curved[1] > 7, (straight, curved)
+    assert curved[1] < straight[1] / 50
+
+
+def test_jacobian_bounds():
+    from skfemx import MeshTet2
+    from skfemx.cad import cylinder, jacobian_bounds
+    m = MeshTet()
+    lo, up = jacobian_bounds(m)
+    assert np.allclose(lo, 6 * volumes(m)) and np.allclose(up, lo)
+    q = MeshTet2.from_mesh(m)
+    lo, up = jacobian_bounds(q)
+    assert np.allclose(lo, 6 * volumes(m)) and np.allclose(up, lo)   # straight: constant
+    # an edge node pushed far through its element: invalid, and the bound says so
+    x = np.array(q.doflocs)
+    e = q.nvertices + int(q.t2e[0, 0])
+    x[:, e] += 3 * (x[:, e] - x[:, q.t[:, 0]].mean(axis=1))
+    lo, up = jacobian_bounds(q._transformed(lambda d: x))
+    assert lo.min() <= up.min() and up.min() < 0
+    # curved meshes of sharp parts: proven valid
+    cyl = cylinder(1, 2, name="cyl")
+    c = cyl.mesh(h=0.3, order=2)
+    assert (jacobian_bounds(c)[0] > 0).all()
+    assert np.allclose(np.hypot(*c.doflocs[:2, boundary_vertices(c, "cyl.side")]), 1.0)
+    with pytest.raises(ValueError):
+        cyl.mesh(h=0.3, order=3)

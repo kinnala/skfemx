@@ -179,6 +179,7 @@ part.save("part.step"); read_step("part.step")
 part.surface()          # MeshTri in 3D; subdomains are the face names
 part.show()             # coloured by face; hover shows the names
 asm = assembly(steel=part, rubber=gasket)   # conformal contact faces between parts
+asm.mesh(h=2.0)         # one tetrahedral mesh, a subdomain per part
 ```
 
 * Profiles: `rect`, `circle`, `polygon`, `spline`, `Profile.from_segments`
@@ -216,7 +217,13 @@ m = ball.mesh(h=0.4, size=(m, sizes))     # graded, conforming, on the exact geo
 
 # or nested refinement that keeps to the geometry: bisect, then snap
 m = ball.snap(m.refined(marked))          # new boundary vertices onto the faces and edges
-q = ball.snap(MeshTet2.from_mesh(m))      # isoparametric P2 on the exact geometry
+q = ball.mesh(h=0.2, order=2)             # MeshTet2, edge nodes on the exact geometry
+
+# several parts (materials) in one conforming mesh
+asm = assembly(core=sphere(0.5, name="core"), shell=sphere(1, name="skin") - sphere(0.5, name="hole"))
+m = asm.mesh(h=0.2)                       # m.subdomains["core"], m.subdomains["shell"]
+m.boundaries["core|shell"]                # the interface, meshed once
+m.boundaries["shell/skin.skin"]           # faces as "part/name"
 ```
 
 * `shape.snap(mesh)` moves each boundary node of a tagged tetrahedral mesh
@@ -241,9 +248,25 @@ q = ball.snap(MeshTet2.from_mesh(m))      # isoparametric P2 on the exact geomet
   parts with sharp edges, whose edge vertices stay put. The boundary
   triangulation and its tags are kept. `optimize=0` skips it;
   `m.mesh_stats["dihedral"]` is the range of dihedral angles.
-* Not done yet:
-  * Assemblies (several materials) and quadratic `MeshTet2` geometry are not
-    meshed yet.
+* Assemblies. `assembly(...).mesh(h)` meshes every part at once, and the
+  mesh conforms across the contacts. Each element lies in one part,
+  `m.subdomains[part]`, and each contact face is meshed once, as the
+  interface `m.boundaries["a|b"]`. Face tags are qualified by the part
+  (`"shell/skin.skin"`), and `assembly.snap(mesh)` works as `shape.snap`.
+  Two conductivities in series give a P1 solution exact to 1e-15. On the
+  ball in a shell, the interface vertices lie on r = 0.5 to 1e-16.
+* Quadratic meshes. `mesh(h, order=2)` returns a `MeshTet2` whose boundary
+  edge nodes lie on the exact geometry.
+  * Every element's Jacobian is proven positive. `jacobian_bounds(m)` gives
+    a lower bound of each element's Jacobian determinant from its Bernstein
+    coefficients (Johnen, Remacle and Geuzaine 2013), and the snap guard
+    uses it.
+  * Elasticity on the straight mesh carries the boundary moves into the
+    interior (Persson and Peraire 2009), so fewer boundary moves need
+    shortening (`snap(..., relax=True)`).
+  * On the ball, the P2 L2 error of a Poisson problem falls as h^3.4 (as h²
+    with straight sides). Two materials with a curved interface converge
+    the same way.
 * The core is a deterministic regular (weighted Delaunay) triangulation with
   exact predicates: 10⁶ points in about 5 s natively and 7 s in Pyodide,
   with the same cells in both.

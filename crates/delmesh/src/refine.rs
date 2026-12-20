@@ -720,12 +720,28 @@ impl<'a, D: Domain> Mesher<'a, D> {
     }
 }
 
-/// The boundary faces around edges in other than two faces, and around
-/// vertices whose faces do not form one disc.
+/// The boundary faces of a subdomain around edges in other than two of its
+/// faces, and around vertices whose faces do not form one disc. Each
+/// subdomain's boundary (outer faces and interfaces) must be a closed
+/// manifold; their union need not be, as where an interface meets the outside.
 fn non_manifold_faces(m: &TetMesh) -> Vec<[u32; 3]> {
+    let mut labels: Vec<u32> = m.face_labels.iter().flatten().copied().filter(|&l| l != 0).collect();
+    labels.sort_unstable();
+    labels.dedup();
+    let mut bad: BTreeSet<usize> = BTreeSet::new();
+    for l in labels {
+        let ks: Vec<usize> = (0..m.faces.len()).filter(|&k| m.face_labels[k].contains(&l)).collect();
+        bad.extend(non_manifold_among(m, &ks));
+    }
+    bad.into_iter().map(|k| m.faces[k]).collect()
+}
+
+/// Of the faces `ks`, those around a non-manifold edge or vertex.
+fn non_manifold_among(m: &TetMesh, ks: &[usize]) -> BTreeSet<usize> {
     let mut edge_faces: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
     let mut vertex_faces: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    for (k, f) in m.faces.iter().enumerate() {
+    for &k in ks {
+        let f = &m.faces[k];
         for j in 0..3 {
             let (a, b) = (f[j], f[(j + 1) % 3]);
             edge_faces.entry((a.min(b), a.max(b))).or_default().push(k);
@@ -768,7 +784,7 @@ fn non_manifold_faces(m: &TetMesh) -> Vec<[u32; 3]> {
             bad.extend(fs);
         }
     }
-    bad.into_iter().map(|k| m.faces[k]).collect()
+    bad
 }
 
 /// Meshes `dom` with sizes `size` and the quality `crit`; the result's
@@ -974,5 +990,115 @@ mod tests {
         let b = mesh(&dom, &SizeField::uniform(0.3), &Criteria::default()).unwrap();
         assert_eq!(a.tets, b.tets);
         assert_eq!(a.points, b.points);
+    }
+
+    /// The unit ball cut by the disc x = 0: subdomain 1 where x < 0, 2 where
+    /// x > 0; patch 0 the sphere, patch 1 the disc (the interface), meeting
+    /// along the circle x = 0 (a closed curve without corners).
+    struct SplitBall;
+
+    impl Domain for SplitBall {
+        fn bbox(&self) -> (P3, P3) {
+            ([-1.0; 3], [1.0; 3])
+        }
+        fn label(&self, p: &P3) -> u32 {
+            if dot(p, p) >= 1.0 {
+                0
+            } else if p[0] < 0.0 {
+                1
+            } else {
+                2
+            }
+        }
+        fn first_crossing(&self, a: &P3, b: &P3) -> Option<(P3, u32)> {
+            let la = self.label(a);
+            let p = bisect_crossing(a, b, 64, |x| self.label(x) == la)?;
+            Some((self.project(&p, self.patch_near(&p))?, self.patch_near(&p)))
+        }
+        fn patch_near(&self, p: &P3) -> u32 {
+            if (1.0 - dot(p, p).sqrt()).abs() < p[0].abs() {
+                0
+            } else {
+                1
+            }
+        }
+        fn seeds(&self, spacing: f64) -> Vec<(P3, u32)> {
+            let mut out = Vec::new();
+            let n = (std::f64::consts::PI / spacing).ceil() as usize + 2;
+            for i in 1..n {
+                let th = std::f64::consts::PI * i as f64 / n as f64;
+                for j in 0..2 * n {
+                    let ph = std::f64::consts::PI * j as f64 / n as f64;
+                    out.push(([th.cos(), th.sin() * ph.cos(), th.sin() * ph.sin()], 0));
+                    let r = 0.9 * i as f64 / n as f64;
+                    out.push(([0.0, r * ph.cos(), r * ph.sin()], 1));
+                }
+            }
+            crate::domain::thin(out, spacing)
+        }
+        fn curves(&self) -> Vec<crate::domain::FeatureCurve> {
+            vec![crate::domain::FeatureCurve {
+                start: None,
+                end: None,
+                closed: true,
+                length: 2.0 * std::f64::consts::PI,
+                patches: vec![0, 1],
+            }]
+        }
+        fn curve_point(&self, _c: u32, f: f64) -> P3 {
+            let a = 2.0 * std::f64::consts::PI * f;
+            [0.0, a.cos(), a.sin()]
+        }
+        fn distance_to_patches(&self, p: &P3, exclude: &[u32]) -> f64 {
+            let mut d = f64::INFINITY;
+            if !exclude.contains(&0) {
+                d = d.min((1.0 - dot(p, p).sqrt()).abs());
+            }
+            if !exclude.contains(&1) {
+                d = d.min(p[0].abs().hypot((p[1].hypot(p[2]) - 1.0).max(0.0)));
+            }
+            d
+        }
+        fn project(&self, p: &P3, patch: u32) -> Option<P3> {
+            if patch == 0 {
+                let r = dot(p, p).sqrt();
+                (r > 0.0).then(|| p.map(|x| x / r))
+            } else {
+                Some([0.0, p[1], p[2]])
+            }
+        }
+    }
+
+    #[test]
+    fn two_subdomains_meet_at_a_conformal_interface() {
+        let m = mesh(&SplitBall, &SizeField::uniform(0.25), &Criteria::default()).unwrap();
+        check_closed_features(&m);
+        let mut vol = [0.0; 3];
+        for (t, &l) in m.tets.iter().zip(&m.tet_labels) {
+            let p = t.map(|v| m.points[v as usize]);
+            vol[l as usize] += dot(&sub(&p[1], &p[0]), &cross(&sub(&p[2], &p[0]), &sub(&p[3], &p[0]))) / 6.0;
+            // every tetrahedron on its own side
+            let cx = (p[0][0] + p[1][0] + p[2][0] + p[3][0]) / 4.0;
+            assert_eq!(l, if cx < 0.0 { 1 } else { 2 });
+        }
+        let half = 2.0 / 3.0 * std::f64::consts::PI;
+        assert!((vol[1] - half).abs() / half < 0.05 && (vol[2] - half).abs() / half < 0.05, "{vol:?}");
+        // the interface: faces between 1 and 2, flat on x = 0, and as many on either side's boundary
+        let iface: Vec<usize> = (0..m.faces.len()).filter(|&k| !m.face_labels[k].contains(&0)).collect();
+        assert!(iface.len() > 20);
+        for &k in &iface {
+            assert_eq!(m.face_patch[k], 1);
+            for &v in &m.faces[k] {
+                assert!(m.points[v as usize][0].abs() < 1e-12);
+            }
+        }
+        // the circle is recovered: its chain of edges lies on the boundary
+        assert!(!m.curve_edges.is_empty());
+        for (e, _) in &m.curve_edges {
+            for &v in e {
+                let p = m.points[v as usize];
+                assert!(p[0].abs() < 1e-12 && (p[1].hypot(p[2]) - 1.0).abs() < 1e-12);
+            }
+        }
     }
 }
