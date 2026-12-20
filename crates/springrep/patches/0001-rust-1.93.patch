@@ -1,0 +1,60 @@
+From: skfemx
+Subject: Build with Rust 1.93, the toolchain of Pyodide 314
+
+Three constructs newer than Rust 1.93 are rewritten with the same meaning:
+an `if let` guard (edit/near.rs) becomes a `let ... else` in the arm it
+guarded, `slice::array_windows` becomes `windows(2)`, and
+`AtomicU64::try_update` becomes `fetch_update`, the same method under its
+older name.
+
+diff --git a/src/ctx/context.rs b/src/ctx/context.rs
+index 9f2a572..78d16c5 100644
+--- a/src/ctx/context.rs
++++ b/src/ctx/context.rs
+@@ -132,7 +132,7 @@ impl Ctx {
+             // A count past the field's width would carry into the total, so it stops there.
+             let _ = run
+                 .progress
+-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
++                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
+                     (word & MASK < MASK).then_some(word + 1)
+                 });
+         }
+diff --git a/src/edit/near.rs b/src/edit/near.rs
+index ab8de5f..40bc808 100644
+--- a/src/edit/near.rs
++++ b/src/edit/near.rs
+@@ -996,18 +996,18 @@ fn turned_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
+             }
+             // A seam runs along the meridian, its ends on the parallels.
+             Some(_) if n == 2 => continue,
+-            Some(c) if let Some(a) = meridian_at(c, x.range) => {
++            Some(c) => {
++                let Some(a) = meridian_at(c, x.range) else {
++                    return unsupported(
++                        "the slab of a face of revolution bounded by other than its parallels",
++                    );
++                };
+                 let apart = |b: &f64| (a - b + PI).rem_euclid(TAU) - PI;
+                 if !meridians.iter().any(|b| apart(b).abs() <= tol::ANGULAR) {
+                     meridians.push(a);
+                 }
+                 continue;
+             }
+-            Some(_) => {
+-                return unsupported(
+-                    "the slab of a face of revolution bounded by other than its parallels",
+-                );
+-            }
+         };
+         if !ends.iter().any(|q| q.dist(at) <= tol::LINEAR) {
+             ends.push(at);
+@@ -1072,7 +1072,7 @@ fn turned_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
+         (_, 0) => vec![(along(inner), along(inner) + TAU)],
+         (_, 1) => vec![(cuts[0], cuts[0] + TAU)],
+         _ => {
+-            let mut s: Vec<Span> = cuts.array_windows().map(|&[v, w]| (v, w)).collect();
++            let mut s: Vec<Span> = cuts.windows(2).map(|w| (w[0], w[1])).collect();
+             if round {
+                 s.push((cuts[cuts.len() - 1], cuts[0] + TAU));
+             }

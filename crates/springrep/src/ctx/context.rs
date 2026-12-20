@@ -132,7 +132,7 @@ impl Ctx {
             // A count past the field's width would carry into the total, so it stops there.
             let _ = run
                 .progress
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
                     (word & MASK < MASK).then_some(word + 1)
                 });
         }

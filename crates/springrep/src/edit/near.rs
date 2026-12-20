@@ -996,17 +996,17 @@ fn turned_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
             }
             // A seam runs along the meridian, its ends on the parallels.
             Some(_) if n == 2 => continue,
-            Some(c) if let Some(a) = meridian_at(c, x.range) => {
+            Some(c) => {
+                let Some(a) = meridian_at(c, x.range) else {
+                    return unsupported(
+                        "the slab of a face of revolution bounded by other than its parallels",
+                    );
+                };
                 let apart = |b: &f64| (a - b + PI).rem_euclid(TAU) - PI;
                 if !meridians.iter().any(|b| apart(b).abs() <= tol::ANGULAR) {
                     meridians.push(a);
                 }
                 continue;
-            }
-            Some(_) => {
-                return unsupported(
-                    "the slab of a face of revolution bounded by other than its parallels",
-                );
             }
         };
         if !ends.iter().any(|q| q.dist(at) <= tol::LINEAR) {
@@ -1072,7 +1072,7 @@ fn turned_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
         (_, 0) => vec![(along(inner), along(inner) + TAU)],
         (_, 1) => vec![(cuts[0], cuts[0] + TAU)],
         _ => {
-            let mut s: Vec<Span> = cuts.array_windows().map(|&[v, w]| (v, w)).collect();
+            let mut s: Vec<Span> = cuts.windows(2).map(|w| (w[0], w[1])).collect();
             if round {
                 s.push((cuts[cuts.len() - 1], cuts[0] + TAU));
             }

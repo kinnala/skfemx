@@ -18,7 +18,7 @@ crate must build with Pyodide's Rust 1.93.0, which CI checks.
 
 ## Patches
 
-* none
+* `patches/0001-rust-1.93.patch`: Build with Rust 1.93, the toolchain of Pyodide 314
 
 ## Upgrading
 
