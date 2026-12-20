@@ -508,7 +508,7 @@ def _x_basis(sb):
 def _group(groups, mesh, label):
     """One plot per mesh."""
     for g in groups:
-        if g['mesh'] is mesh:
+        if g.get('mesh') is mesh:
             return g
     g = dict(mesh=mesh, label=label, fields={})
     groups.append(g)

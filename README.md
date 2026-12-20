@@ -194,11 +194,41 @@ asm = assembly(steel=part, rubber=gasket)   # conformal contact faces between pa
   valid solid (`check()` lists the validity checker's findings).
 * Results are cached on the contents of their inputs, so re-running a script
   (as the Workbench does) rebuilds only what changed. `Shape`s pickle.
-* Tetrahedral meshes of shapes, with boundaries tagged by face names, are
-  being developed (`docs/research/springrep-g2-plan.md`). Their core,
-  `crates/delmesh`, has exact predicates and a deterministic regular
-  (weighted Delaunay) triangulation: 10⁶ points in about 5 s natively and
-  7 s in Pyodide, with the same cells in both.
+
+### Tetrahedral meshes of shapes
+
+`shape.mesh(h)` returns a `MeshTet` made by Delaunay refinement on the exact
+geometry (`crates/delmesh`, written from the literature; see
+`docs/research/springrep-g2-plan.md`). Boundary vertices lie on the faces,
+and `m.boundaries` has one entry per face name:
+
+```python
+ball = sphere(1, name="ball")
+m = ball.mesh(h=0.1)                      # 18 653 tets in 0.3 s; m.boundaries["ball.skin"]
+basis = Basis(m, ElementTetP1())
+D = basis.get_dofs("ball.skin")
+
+m = ball.mesh(h=0.4, size=lambda x: np.where(x[0] > 0, 0.1, 0.4))   # sizes from a function
+
+# adaptive remeshing: error indicators -> target sizes -> a new mesh
+sizes = refine_sizes(m, eta, theta=0.5)   # Dörfler marking; marked elements halve
+m = ball.mesh(h=0.4, size=(m, sizes))     # graded, conforming, on the exact geometry
+```
+
+* The volume error of the ball falls as h² (2.5e-2, 6.2e-3, 1.6e-3 for
+  h = 0.2, 0.1, 0.05), and P1 solutions of Poisson's problem converge at
+  the first-order rate (`tests/test_meshing.py`).
+* Not done yet:
+  * Sharp edges and corners are not protected: shapes with them are meshed,
+    and every face is tagged, but their edges are rounded off at the element
+    size.
+  * Slivers are not removed: the smallest dihedral angles are near 0°, in
+    about 0.4 % of the angles under 10°.
+  * Assemblies (several materials) and quadratic `MeshTet2` geometry are not
+    meshed yet.
+* The core is a deterministic regular (weighted Delaunay) triangulation with
+  exact predicates: 10⁶ points in about 5 s natively and 7 s in Pyodide,
+  with the same cells in both.
 
 ## Line, curved and embedded meshes
 

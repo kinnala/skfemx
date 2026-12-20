@@ -45,7 +45,7 @@ __all__ = [
     "CadError", "Plane", "XY", "YZ", "XZ", "Profile", "line", "arc", "rect", "circle", "polygon", "spline",
     "Shape", "extrude", "revolve", "loft", "box", "cylinder", "sphere", "cone", "torus", "ellipsoid",
     "union", "difference", "intersection", "Assembly", "assembly", "read_step", "cache_clear", "cache_info",
-    "kernel_version",
+    "kernel_version", "refine_sizes", "element_sizes",
 ]
 
 
@@ -547,8 +547,137 @@ class Shape:
         """Display :meth:`plot` (in the Workbench: in the viewer pane)."""
         return self.plot(**kwargs).show()
 
+    # -- tetrahedral meshing -------------------------------------------------
+    def mesh(self, h=None, size=None, facet_angle=25.0, facet_distance=None, radius_edge=2.0, gradation=0.3,
+             max_vertices=2_000_000):
+        """A tetrahedral mesh (:class:`~skfemx.MeshTet`) of the solid, by
+        Delaunay refinement on the exact geometry. Boundary vertices lie on
+        the faces, and ``m.boundaries[name]`` holds the facets on the faces
+        carrying ``name`` (a face with no name is ``"face<i>"``).
+
+        Parameters
+        ----------
+        h
+            The largest element size: the circumradius of the tetrahedra and
+            of the boundary triangles' surface balls (edges are about 1.6 h).
+            Default: 1/15 of the bounding box diagonal.
+        size
+            Smaller sizes where wanted: a callable ``f(x)`` (``x`` of shape
+            ``(3, n)``, vectorised), sampled on a grid; or ``(mesh, values)``,
+            sizes per element or per vertex of an earlier mesh of the same
+            domain, as :func:`refine_sizes` returns for adaptive remeshing.
+        facet_angle, facet_distance, radius_edge
+            Boundary triangles are refined below ``facet_angle`` degrees or
+            farther than ``facet_distance`` from the surface; tetrahedra above
+            the circumradius-to-shortest-edge ratio ``radius_edge``.
+        gradation
+            Background sizes grow by at most this much per unit length.
+        max_vertices
+            An error, not a hang, past this many vertices.
+
+        ``m.mesh_stats`` reports what the refinement did. Sharp edges are
+        not protected yet: shapes with them are meshed, but their edges may
+        be rounded off at the element size.
+        """
+        from ..mesh import MeshTet
+        h = float(h) if h is not None else self.size / 15
+        grid, background = None, None
+        if callable(size):
+            grid = _sample_grid(size, *self.bbox)
+        elif size is not None:
+            background = _background(*size)
+        d = _cached("cad_mesh", self, h, float(facet_angle), None if facet_distance is None else float(facet_distance),
+                    float(radius_edge), int(max_vertices), grid, background,
+                    None if background is None else float(gradation))
+        m = MeshTet(np.ascontiguousarray(d["points"].T), np.ascontiguousarray(d["tets"].T))
+        faces, patch = d["faces"], d["face_patch"]
+        boundaries = {}
+        if len(faces):
+            ix = m._core.find_facets(np.ascontiguousarray(faces.T, dtype=np.int64))
+            if np.any(ix < 0):  # pragma: no cover
+                raise CadError("meshing: boundary triangles that are not facets of the mesh")
+            names = self.face_names
+            for f in np.unique(patch):
+                sel = ix[patch == f]
+                for n in (names[f] if f < len(names) and names[f] else ("face%d" % f,)):
+                    boundaries[n] = np.union1d(boundaries.get(n, np.zeros(0, np.int64)), sel)
+        m = m.with_boundaries(boundaries)
+        m.mesh_stats = dict(d["stats"])
+        return m
+
     def __repr__(self):
         return "<Shape: %d solid(s), %d faces, volume %.6g>" % (self.nsolids, self.nfaces, self.volume)
+
+
+# --------------------------------------------------------------------------
+# Sizes for meshing
+# --------------------------------------------------------------------------
+
+def _sample_grid(f, lo, hi, n=40):
+    """A size callable sampled on a grid over the box, for the mesher."""
+    lo, hi = np.asarray(lo, float), np.asarray(hi, float)
+    pad = 0.02 * np.linalg.norm(hi - lo)
+    lo, hi = lo - pad, hi + pad
+    span = hi - lo
+    dims = np.maximum(2, np.ceil(n * span / span.max()).astype(int) + 1)
+    axes = [np.linspace(lo[k], hi[k], dims[k]) for k in range(3)]
+    X = np.stack(np.meshgrid(*axes, indexing="ij"), 0).reshape(3, -1, order="F")
+    values = np.broadcast_to(np.asarray(f(X), dtype=np.float64), (X.shape[1],))
+    if not np.all(values > 0):
+        raise ValueError("sizes must be positive")
+    step = span / (dims - 1)
+    return (tuple(lo), tuple(step), tuple(int(d) for d in dims), np.ascontiguousarray(values))
+
+
+def _background(mesh, values):
+    """``(mesh, values)`` as the mesher's background: vertex values (the
+    smallest of the elements around each vertex, when given per element)."""
+    p = np.ascontiguousarray(np.asarray(mesh.p, dtype=np.float64).T)
+    t = np.ascontiguousarray(np.asarray(mesh.t, dtype=np.int64).T)
+    values = np.asarray(values, dtype=np.float64).ravel()
+    if t.shape[1] != 4:
+        raise ValueError("a background size mesh is a tetrahedral mesh")
+    if len(values) == len(t):
+        vv = np.full(len(p), np.inf)
+        for k in range(4):
+            np.minimum.at(vv, t[:, k], values)
+        values = vv
+    elif len(values) != len(p):
+        raise ValueError("give one size per element or per vertex of the mesh")
+    if not np.all(values > 0):
+        raise ValueError("sizes must be positive")
+    return (p, t, np.ascontiguousarray(values))
+
+
+def element_sizes(mesh):
+    """Each tetrahedron's size in the mesher's measure: the size that, given
+    back to :meth:`Shape.mesh` as ``size=(mesh, element_sizes(mesh))``,
+    makes elements like it again (0.87 times its mean edge length; about
+    1.15 h for a mesh made with ``h``, measured on meshes of a ball)."""
+    p, t = np.asarray(mesh.p), np.asarray(mesh.t)
+    e = [np.linalg.norm(p[:, t[a]] - p[:, t[b]], axis=0) for a in range(4) for b in range(a + 1, 4)]
+    return 0.87 * np.mean(e, axis=0)
+
+
+def refine_sizes(mesh, eta, theta=0.5, factor=0.5, coarsen=None):
+    """Target sizes for adaptive remeshing (``shape.mesh(size=(mesh, sizes))``)
+    from error indicators ``eta`` per element: the smallest set of elements
+    holding the fraction ``theta`` of ``sum(eta**2)`` (Dörfler marking) gets
+    ``factor`` times its present size, the others keep theirs. With
+    ``coarsen=c``, elements whose indicator is below ``c`` times the mean
+    double their size."""
+    eta = np.asarray(eta, dtype=np.float64).ravel()
+    h = element_sizes(mesh)
+    if len(eta) != len(h):
+        raise ValueError("one indicator per element")
+    order = np.argsort(-eta ** 2, kind="stable")
+    cum = np.cumsum(eta[order] ** 2)
+    k = int(np.searchsorted(cum, theta * cum[-1])) + 1 if cum[-1] > 0 else 0
+    out = h.copy()
+    out[order[:k]] *= factor
+    if coarsen is not None:
+        out[eta < coarsen * eta.mean()] *= 2.0
+    return out
 
 
 # --------------------------------------------------------------------------

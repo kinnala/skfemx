@@ -413,6 +413,40 @@ impl Triangulation {
         result
     }
 
+    /// The cells the last successful insertion created.
+    pub fn created(&self) -> &[u32] {
+        &self.scratch.created
+    }
+
+    /// The cells `(p, w)` is in conflict with, without inserting it (empty
+    /// when it would be hidden).
+    pub fn conflict_region(&mut self, p: &P3, w: f64, hint: Option<u32>) -> Result<Vec<u32>, Error> {
+        let c0 = self.locate(p, hint)?;
+        if !self.in_conflict(c0, p, w) {
+            return Ok(vec![]);
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        let epoch = self.epoch;
+        let mut region = vec![c0];
+        self.stamp[c0 as usize] = epoch;
+        let mut k = 0;
+        while k < region.len() {
+            let c = region[k];
+            k += 1;
+            for i in 0..4 {
+                let n = self.nbr[c as usize][i];
+                if n == NONE || self.stamp[n as usize] == epoch {
+                    continue;
+                }
+                self.stamp[n as usize] = epoch;
+                if self.in_conflict(n, p, w) {
+                    region.push(n);
+                }
+            }
+        }
+        Ok(region)
+    }
+
     /// Inserts many points in a spatially coherent random order (BRIO along a
     /// Hilbert curve); returns what became of each, in the input order.
     pub fn insert_all(&mut self, points: &[P3], weights: Option<&[f64]>) -> Result<Vec<Inserted>, Error> {

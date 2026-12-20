@@ -10,10 +10,10 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use numpy::ndarray::Array2;
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray2};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyTuple};
 use springrep::{
     blend, boolean, check, codec, edit,
     loft::{self, Section},
@@ -486,7 +486,171 @@ fn cad_read_step(data: &[u8], name: &str) -> PyResult<PyBrep> {
     step::read_part(data, name).map(PyBrep::new).map_err(cad_err)
 }
 
+/* ----------------------------------------------------------------------- */
+/* Tetrahedral meshing (delmesh) of springrep solids                       */
+/* ----------------------------------------------------------------------- */
+
+/// A springrep arena as the mesher sees it: inside where a solid holds the
+/// point, the boundary patches being the arena's faces (in face order).
+struct CadDomain<'a> {
+    b: &'a Brep,
+    rays: Rays<'a>,
+    index: BTreeMap<FaceId, usize>,
+    lo: [f64; 3],
+    hi: [f64; 3],
+}
+
+impl<'a> CadDomain<'a> {
+    fn new(b: &'a Brep) -> PyResult<CadDomain<'a>> {
+        let rays = Rays::new(b).map_err(cad_err)?;
+        let bb = measure::bbox(b);
+        Ok(CadDomain {
+            b,
+            rays,
+            index: b.face_ids().enumerate().map(|(i, f)| (f, i)).collect(),
+            lo: bb.min.to_array(),
+            hi: bb.max.to_array(),
+        })
+    }
+}
+
+impl delmesh::domain::Domain for CadDomain<'_> {
+    fn bbox(&self) -> ([f64; 3], [f64; 3]) {
+        (self.lo, self.hi)
+    }
+
+    fn label(&self, p: &[f64; 3]) -> u32 {
+        (self.rays.holds(v3(*p)) == Some(true)) as u32
+    }
+
+    fn first_crossing(&self, a: &[f64; 3], b: &[f64; 3]) -> Option<([f64; 3], u32)> {
+        let d = Vec3::new(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+        let len = d.norm();
+        if !(len > 0.0) || !len.is_finite() {
+            return None;
+        }
+        let hits = self.rays.cast(v3(*a), d, (0.0, len)).ok()?;
+        let h = hits.first()?;
+        Some((h.point.to_array(), *self.index.get(&h.face)? as u32))
+    }
+
+    fn patch_near(&self, p: &[f64; 3]) -> u32 {
+        measure::face_at(self.b, v3(*p)).and_then(|(f, _)| self.index.get(&f).copied()).unwrap_or(0) as u32
+    }
+
+    fn seeds(&self, spacing: f64) -> Vec<([f64; 3], u32)> {
+        let size = ((0..3).map(|k| (self.hi[k] - self.lo[k]).powi(2)).sum::<f64>()).sqrt();
+        let lin = (spacing * 0.05).clamp(1e-4 * size, 1e-2 * size);
+        let Ok(m) = mesh::tessellate(self.b, &MeshOptions::within(lin)) else {
+            return vec![];
+        };
+        let mut out = Vec::new();
+        let mut seen = vec![false; m.positions.len()];
+        for (f, range) in &m.faces {
+            let patch = self.index.get(f).copied().unwrap_or(0) as u32;
+            for t in &m.triangles[range.clone()] {
+                for &v in t {
+                    if !std::mem::replace(&mut seen[v as usize], true) {
+                        out.push((m.positions[v as usize].to_array(), patch));
+                    }
+                }
+            }
+        }
+        delmesh::domain::thin(out, spacing)
+    }
+}
+
+/// A tetrahedral mesh of the solid by Delaunay refinement (`delmesh`):
+/// `points` (n, 3), `tets` (m, 4), boundary `faces` (k, 3) with their face
+/// index `face_patch`, `point_patch` (-1 off the boundary) and `stats`.
+///
+/// Sizes: the smallest of `h`, the `grid` (lo, step, dims, values in x-fastest
+/// order) and the `background` mesh (points, tets, vertex values; graded with
+/// `gradation` when given).
+#[pyfunction]
+#[pyo3(signature = (b, h, facet_angle=25.0, facet_distance=None, radius_edge=2.0, max_vertices=2_000_000,
+                    grid=None, background=None, gradation=None))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn cad_mesh<'py>(
+    py: Python<'py>,
+    b: &PyBrep,
+    h: f64,
+    facet_angle: f64,
+    facet_distance: Option<f64>,
+    radius_edge: f64,
+    max_vertices: usize,
+    grid: Option<([f64; 3], [f64; 3], [usize; 3], PyReadonlyArray1<'py, f64>)>,
+    background: Option<(PyReadonlyArray2<'py, f64>, PyReadonlyArray2<'py, i64>, PyReadonlyArray1<'py, f64>)>,
+    gradation: Option<f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    use delmesh::size::{graded, Background, Grid, SizeField};
+    if !(h > 0.0) {
+        return Err(invalid("the element size h must be positive"));
+    }
+    let mut size = SizeField::uniform(h);
+    if let Some((lo, step, dims, values)) = grid {
+        let values = values.as_array().to_vec();
+        if values.len() != dims[0] * dims[1] * dims[2] || dims.contains(&0) {
+            return Err(invalid("grid values do not match its dimensions"));
+        }
+        size.grid = Some(Grid { lo, step, dims, values });
+    }
+    if let Some((pts, tets, vals)) = background {
+        let pts: Vec<[f64; 3]> = pts.as_array().rows().into_iter().map(|r| [r[0], r[1], r[2]]).collect();
+        let tets: Vec<[u32; 4]> =
+            tets.as_array().rows().into_iter().map(|r| [r[0] as u32, r[1] as u32, r[2] as u32, r[3] as u32]).collect();
+        let mut vals = vals.as_array().to_vec();
+        if vals.len() != pts.len() {
+            return Err(invalid("one background size per background point"));
+        }
+        if let Some(g) = gradation {
+            let mut edges = std::collections::BTreeSet::new();
+            for t in &tets {
+                for a in 0..4 {
+                    for c in a + 1..4 {
+                        edges.insert([t[a].min(t[c]), t[a].max(t[c])]);
+                    }
+                }
+            }
+            let edges: Vec<[u32; 2]> = edges.into_iter().collect();
+            vals = graded(&pts, &edges, &vals, g);
+        }
+        size.background = Some(Background::new(pts, tets, vals));
+    }
+    let crit = delmesh::refine::Criteria {
+        facet_angle,
+        facet_distance: facet_distance.unwrap_or(f64::INFINITY),
+        radius_edge,
+        max_vertices,
+    };
+    let dom = CadDomain::new(&b.b)?;
+    let m = delmesh::refine::mesh(&dom, &size, &crit).map_err(|e| CadError::new_err(format!("meshing: {e}")))?;
+    let d = PyDict::new(py);
+    let xyz: Vec<f64> = m.points.iter().flatten().copied().collect();
+    let tets: Vec<i64> = m.tets.iter().flat_map(|t| t.map(i64::from)).collect();
+    let faces: Vec<i64> = m.faces.iter().flat_map(|f| f.map(i64::from)).collect();
+    d.set_item("points", to2d(py, m.points.len(), 3, xyz))?;
+    d.set_item("tets", to2d(py, m.tets.len(), 4, tets))?;
+    d.set_item("faces", to2d(py, m.faces.len(), 3, faces))?;
+    d.set_item("face_patch", m.face_patch.iter().map(|&p| p as i64).collect::<Vec<_>>().into_pyarray(py))?;
+    d.set_item(
+        "point_patch",
+        m.point_patch.iter().map(|p| p.map_or(-1, |x| x as i64)).collect::<Vec<_>>().into_pyarray(py),
+    )?;
+    let st = PyDict::new(py);
+    st.set_item("surface_points", m.stats.surface_points)?;
+    st.set_item("volume_points", m.stats.volume_points)?;
+    st.set_item("encroachments", m.stats.encroachments)?;
+    st.set_item("manifold_rounds", m.stats.manifold_rounds)?;
+    st.set_item("non_manifold", m.stats.non_manifold)?;
+    st.set_item("facet_reasons", m.stats.facet_reasons.to_vec())?;
+    st.set_item("cell_reasons", m.stats.cell_reasons.to_vec())?;
+    d.set_item("stats", st)?;
+    Ok(d)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(cad_mesh, m)?)?;
     m.add("CadError", m.py().get_type::<CadError>())?;
     m.add_class::<PyBrep>()?;
     m.add_function(wrap_pyfunction!(springrep_version, m)?)?;

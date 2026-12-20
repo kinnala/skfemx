@@ -16,9 +16,12 @@
 //! The results are deterministic: the same input gives the same
 //! triangulation, cell for cell, on every run.
 
+pub mod domain;
 pub mod expansion;
 pub mod hilbert;
 pub mod predicates;
+pub mod refine;
+pub mod size;
 pub mod triangulation;
 
 pub use triangulation::{Error, Inserted, State, Triangulation};

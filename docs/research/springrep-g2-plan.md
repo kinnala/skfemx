@@ -17,7 +17,8 @@ Measurements are on springrep 2.5.0, 4 cores, Linux x86_64.
 | M0 Vendor | done: see [M0 results](#m0-results) |
 | M1 CAD API and tab | done: see [M1 results](#m1-results) |
 | M2 Delaunay core | done: see [M2 results](#m2-results) |
-| M3–M7 | not started |
+| M3 G2 on smooth domains, adaptive sizes | done: see [M3 results](#m3-results) |
+| M3b, M4–M7 | not started |
 
 ### M0 results
 
@@ -177,6 +178,93 @@ skfemx. It was written from the papers cited in each module.
 * **Binding.** `skfemx._core.regular_triangulation(points, weights=None)`
   is private, for tests and benchmarks. The mesher (M3) will use the crate
   from Rust.
+
+### M3 results
+
+* **`delmesh::domain`.** The `Domain` trait has five methods: `bbox`,
+  `label`, `first_crossing`, `patch_near` and `seeds`, plus bisection and
+  thinning helpers. Analytic `ball` and `torus` implement it for tests.
+* **`delmesh::size`.** `SizeField` is the smallest of a uniform size, a
+  trilinear `Grid` and a `Background` mesh (linear per tet, found through
+  buckets), with a floor. `graded` limits growth along edges.
+* **`delmesh::refine`.** §3.5 without features:
+  * boundary facets are those whose two orthocentres have different labels,
+    with the surface centre at the first crossing;
+  * facet criteria are topology, size, angle and distance; cell criteria are
+    radius–edge and size; both queues take the largest first and use
+    generation stamps;
+  * encroachment is tested on every facet of the cells in the read-only
+    conflict region;
+  * a manifold-repair loop runs on the extracted boundary;
+  * extraction returns compacted points, outward boundary triangles with
+    their patches, labels, each point's patch, and statistics (the
+    refinement reasons included).
+
+  Changes from the plan: flat cells, which have no orthocentre, count as
+  outside; and the facet cache is keyed on the neighbour's identity as well
+  as its generation.
+* **Bugs found on the way.** These are worth knowing for M4:
+  1. The cache key without the neighbour's id let a stale boundary facet
+     survive. Its surface centre was an existing vertex, and angle
+     refinement then ran away to 300k points.
+  2. Testing encroachment only on facets interior to the conflict region
+     missed most encroachments, so interior points landed next to the
+     surface. A surface ball lies in the union of its two cells'
+     circumballs, so every facet of a conflicting cell must be checked.
+  3. NaN orthocentres of flat cells reached the crossing search.
+* **skfemx.** `CadDomain`, in `src/cad.rs`, is labelled by `Rays::holds`.
+  Crossings come from `Rays::cast`, which names the face hit; the nearest
+  face from `measure::face_at`; seeds from the tessellation, thinned.
+  `cad_mesh` exposes all criteria, a grid and a graded background.
+  * `Shape.mesh(h, size=…)` returns a `MeshTet` with a boundary per face
+    name.
+  * `size` is a vectorised callable (sampled on a 40-cell grid) or
+    `(mesh, sizes per element or vertex)`.
+  * `element_sizes` is calibrated so that remeshing with a mesh's own sizes
+    reproduces it: 0.87 × mean edge, measured; the first guess,
+    0.61 × mean edge, refined everything at every adaptive step.
+  * `refine_sizes` marks the Dörfler set, with optional coarsening.
+* **Measured** (native):
+
+  | | tets | time | volume error | min dihedral | angles < 10° |
+  |---|---|---|---|---|---|
+  | `MeshTet.init_ball(3)` (reference) | 4 096 | — | 2.3e-2 | 31° | 0 % |
+  | ball, h = 0.2 | 2 275 | 0.08 s | 2.5e-2 | 0.4° | 0.39 % |
+  | ball, h = 0.1 | 18 653 | 0.31 s | 6.2e-3 | 0.2° | 0.43 % |
+  | ball, h = 0.05 | 148 986 | 1.5 s | 1.6e-3 | 0.1° | 0.38 % |
+  | torus, h = 0.05 | 113 003 | 2.8 s | — | — | — |
+
+  The implicit ball meshes about 3× faster than the springrep sphere: on
+  analytic geometry the oracle dominates. Poisson P1 on the ball: the H1
+  error is 0.111, 0.059 and 0.030 for h = 0.4, 0.2 and 0.1.
+* **Adaptive loop.** An indicator peaked at a point gives 2.8k, then 11k,
+  then 50k tets, the region near the point growing about 7× per step against
+  about 4× overall.
+* **Tests.**
+  * delmesh: 7 tests for the domain, sizes and refinement: ball convergence
+    and Euler characteristic, torus genus one, grid sizes, determinism.
+  * `tests/test_meshing.py`: 8 tests covering the ball's tags and vertices
+    on the sphere, the Poisson rate, the torus, a sharp-edged plate (tagged,
+    rounded), callable and background sizes, Dörfler marking, the adaptive
+    loop and determinism.
+  * A Workbench example, CAD → tets → Poisson on a torus. It surfaced an M1
+    bug, now fixed: the inspector failed when a script left both shapes and
+    a mesh with fields.
+* **Across platforms.** Meshes of springrep solids differ between native
+  and Pyodide builds (the ball at h = 0.1: 18 653 against 18 424 tets),
+  because springrep's crossings and classifications differ in the last bits
+  (M0). The triangulation itself is identical everywhere (M2). Each build is
+  deterministic.
+* **Pyodide.** The meshing tests run in Pyodide, 37 of them with the CAD and
+  Delaunay tests, in 4 s. The Workbench example passes the end-to-end test
+  in Chromium.
+* **Open.**
+  * Slivers: minimum dihedral angles near 0°, in about 0.4 % of the angles
+    under 10° (M5).
+  * Sharp features (M4): edges are rounded and their facets tagged to the
+    nearest face.
+  * Interfaces between labels are extracted, but the manifold check
+    assumes one region (M6).
 ---
 
 ## 1. What to copy
@@ -646,6 +734,38 @@ For tests, `delmesh` also exposes analytic domains with the same options:
 
 ---
 
+### 3.10 Adaptive meshing
+
+All three routes give conforming meshes, boundary vertices on the exact
+geometry, and exact tags:
+
+| Route | How | Nested | Coarsens | When |
+|---|---|---|---|---|
+| **1. Remesh from a size field** | estimate the error, turn it into target sizes, run G2 again with those sizes, interpolate the solution onto the new mesh | no | yes | **M3** |
+| 2. Continue the triangulation | insert the marked cells' orthocentres into the kept regular triangulation and rerun the queues | no | no (needs vertex removal) | later, if remeshing is too slow |
+| **3. Bisect, then snap** | skfemx's `refined(marked)` (longest-edge bisection), then each new boundary vertex projected onto its CAD face or edge, with an inversion check | yes (AFEM theory applies) | no | **follow-up after M3** |
+
+Route 1 in M3:
+
+* The size field is the smallest of three parts:
+  * a uniform `h`;
+  * a background mesh with vertex values, linear on its tets (found
+    through a bucket grid);
+  * a sampled grid (trilinear), which is how a Python callable is
+    evaluated: once, vectorised, on a grid, instead of once per query.
+* The background values are graded first: `h_i <= h_j + g |x_i - x_j|`
+  along its edges, by a Dijkstra-like pass.
+* `Shape.mesh(size=(m, h_per_element))` takes the previous mesh and its
+  target sizes. A helper, `refine_sizes(m, eta, theta, factor)`, marks the
+  Dörfler set of the error indicators `eta` and returns `factor * h_K` there
+  and `h_K` elsewhere.
+
+Route 3 (follow-up): the mesh keeps, for each boundary vertex, its CAD face
+or edge (from the tags). `refined()` on a mesh made by G2 projects the new
+midpoints with `Surface::project_near` or `Curve::project`, rejects a
+projection that inverts an element (and keeps the straight midpoint), and
+offers `smoothed()` afterwards. It works with `curved=True` P2 meshes too.
+
 ## 4. Milestones
 
 | | What | Exit criteria | Estimate |
@@ -653,10 +773,11 @@ For tests, `delmesh` also exposes analytic domains with the same options:
 | **M0** Vendor | workspace, `crates/springrep` with the Rust 1.93 patch, licences, `vendor_springrep.py`, CI (`cargo test -p springrep --release`, `cargo +1.93.0 check`), Pyodide build | Native and Pyodide wheels build. A PyO3 smoke call (extrude, fillet, `Rays::holds`, `tessellate`) passes in CPython and in `scripts/pyodide_test.mjs`. Wheel size and startup measured. | 2–4 days |
 | **M1** CAD API and tab | §2 | `tests/test_cad.py`; bracket and flanged-tube examples in the Workbench; face picking inserts names | 1–2 weeks |
 | **M2** Delaunay core | §3.3 | regularity and Euler checks on random, lattice and spherical sets; 10⁶ points benchmarked natively and in Pyodide; deterministic | 2–3 weeks |
-| **M3** G2 on smooth domains | `Domain`, implicit and springrep sphere and torus, §3.5 without features, §3.6 | ball: boundary is a closed manifold, volume error O(h²) against 4π/3, `MeshTet.init_ball` as reference; springrep sphere and torus; Poisson on the ball converges at the P1 rate | 2 weeks |
+| **M3** G2 on smooth domains | `Domain`, implicit and springrep sphere and torus, §3.5 without features, §3.6, size fields and adaptive remeshing (§3.10 route 1) | ball: boundary is a closed manifold, volume error O(h²) against 4π/3, `MeshTet.init_ball` as reference; springrep sphere and torus; Poisson on the ball converges at the P1 rate; an adaptive loop refines where the indicator is large | 2–3 weeks |
 | **M4** Features | §3.2 patches, curves and corners; §3.4; facet topology criterion; paths | box, plate with filleted bore, bracket, flanged tube, cone apex, a thin wall: every face name present; area per tag equals `measure::area(face)` to O(h²); a P1 patch test on each part | 2–3 weeks |
 | **M5** Optimisation | §3.7 | min dihedral ≥ 10° on the whole suite and ≥ 15° on smooth parts; histograms in the report | 1–2 weeks |
 | **M6** Assemblies and P2 | imprint labels, interfaces, §3.8 | two-material conductivity with a known interface solution; P2 on the ball: L2 error O(h³), against O(h²) with straight sides; no negative Jacobians on the suite | 1–2 weeks |
+| **M3b** Bisect and snap | §3.10 route 3 | refined G2 meshes keep their boundary vertices on the CAD; no inverted elements on the suite | 3–5 days |
 | **M7** Workbench meshing | Mesh button, preview with clipping, quality histogram, cancellation, timings in Pyodide | end-to-end CAD → mesh → elasticity example in the Workbench | 1 week |
 
 The total is about 3–4 months of focused work. Each milestone fits in one or
