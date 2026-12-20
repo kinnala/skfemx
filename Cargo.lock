@@ -337,7 +337,12 @@ dependencies = [
  "numpy",
  "pyo3",
  "rayon",
+ "springrep",
 ]
+
+[[package]]
+name = "springrep"
+version = "2.5.0"
 
 [[package]]
 name = "syn"
