@@ -70,6 +70,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo test
         run: cargo test --release --no-default-features --features metis
+      - name: cargo test -p delmesh (exact predicates, regular triangulation)
+        run: cargo test --release -p delmesh
+      - name: delmesh benchmark (1e6 points, informative)
+        run: cargo run --release -p delmesh --example bench -- 1000000
 
   springrep:
     # the vendored B-rep kernel (crates/springrep): upstream's release plus

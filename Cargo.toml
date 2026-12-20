@@ -28,6 +28,8 @@ numpy = "0.30"
 # zlib for compressed VTK XML files (pure Rust, builds for WebAssembly)
 miniz_oxide = "0.8"
 springrep = { path = "crates/springrep", optional = true }
+# tetrahedral meshing (exact predicates, regular triangulations)
+delmesh = { path = "crates/delmesh" }
 
 [target.'cfg(not(target_os = "emscripten"))'.dependencies]
 rayon = { version = "1", optional = true }
@@ -40,4 +42,7 @@ codegen-units = 1
 # springrep's tests build gears and blends: unoptimised they take minutes
 # (upstream sets opt-level 1 for its dev profile; profiles live here)
 [profile.dev.package.springrep]
+opt-level = 1
+
+[profile.dev.package.delmesh]
 opt-level = 1

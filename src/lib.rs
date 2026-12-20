@@ -4,6 +4,7 @@ pub mod adaptive;
 pub mod assemble;
 #[cfg(feature = "cad")]
 pub mod cad;
+pub mod delaunay;
 pub mod direct;
 pub mod eigen;
 pub mod element;
@@ -1334,6 +1335,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(weld, m)?)?;
     m.add_function(wrap_pyfunction!(write_mesh, m)?)?;
     m.add_function(wrap_pyfunction!(parallel_enabled, m)?)?;
+    m.add_function(wrap_pyfunction!(delaunay::regular_triangulation, m)?)?;
     #[cfg(feature = "cad")]
     cad::register(m)?;
     Ok(())
