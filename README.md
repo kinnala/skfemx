@@ -42,6 +42,7 @@ same numbers (see `tests/test_vs_skfem.py`).
 | Tags | `with_defaults`, `with_boundaries`, `with_subdomains` (predicates, index arrays, boolean masks, oriented facets), `with_paths` (named sets of edges of 3D meshes; predicates, index arrays, oriented with `edges_satisfying(..., tangent=...)`); `m.boundaries`, `m.subdomains`, `m.paths`, `boundary_tags()`, `subdomain_tags()`; tags survive `refined()` (index sets through the child-to-parent maps of the refinement, keeping orientations) |
 | Mesh files | `Mesh.load` / `Mesh.save`, `skfemx.io`: Gmsh `.msh` 2.2 and 4.1, legacy `.vtk`, `.vtu` (read and write, in Rust); see [Mesh files](#mesh-files-gmsh-vtk) |
 | Plotting | `skfemx.visuals.web`: `plot`, `plot3`, `draw`, `m.draw()`, `basis.plot(x)`; see [Plotting](#plotting) |
+| CAD | `skfemx.cad` on the vendored springrep B-rep kernel: profiles, `extrude`, `revolve`, `loft`, primitives, booleans (`+`, `-`, `&`), `fillet`, `chamfer`, `shell`, `offset`, `draft`, rigid and similarity maps, STEP in and out, exact measures, `assembly` (imprinted contacts), faces named by history; see [Programmable CAD](#programmable-cad-skfemxcad) |
 | Elements | `ElementLineP0/P1/P2`, `ElementTriP0/P1/P2`, `ElementQuad0/1/2`, `ElementTetP0/P1/P2`, `ElementHex0/1/2`; high order: `ElementTriP3`, `ElementTriP4`, `ElementTriP(p)`, `ElementTetP(p)`, `ElementLinePp(p)`, `ElementQuadP(p)`, `ElementHexP(p)` (skfemx only); `ElementDG(e)`, `ElementLineP1DG`, `ElementTriP1DG`, `ElementQuad1DG`, `ElementHex1DG`; `ElementTriMini` (`ElementTriP1B`), `ElementTetMini`, `ElementLineMini`, `ElementTriCR`, `ElementTetCR`, `ElementTriCCR` (`ElementTriP2B`), `ElementTetCCR`, `ElementLineBubble`, `ElementTriBubble`, `ElementTetBubble`; H(div)/H(curl) at any order: `ElementTriRT(p)`, `ElementTriBDM(p)`, `ElementTetRT(p)`, `ElementTetBDM(p)`, `ElementQuadRT(p)`, `ElementHexRT(p)`, `ElementTriN(p)`, `ElementTetN(p)`, `ElementTriNedelec2(p)`, `ElementTetNedelec2(p)`, `ElementQuadN(p)`, `ElementHexN(p)`, and scikit-fem's `ElementTriRT1`/`RT2`, `ElementTriBDM1`, `ElementTriN1`/`N2`/`N3`, `ElementTetRT1`, `ElementTetN1`/`N2`, `ElementQuadRT1`, `ElementQuadN1`, `ElementHexRT1`, `ElementHexN1`/`N2` (and the `RT0`/`TetN0` aliases); see [H(div) and H(curl)](#hdiv-and-hcurl-elements) |
 | Vector/mixed | `ElementVector(e)`, `ElementVector(e, dim)` (e.g. 3 components on curves and surfaces in 3D), `ElementComposite(e1, e2, ...)` and `e1 * e2` |
 | Bases | `Basis`/`CellBasis` (`basis.boundary(facets)`, `probes(x)`, `interpolator(y)`), `FacetBasis` (boundary or any facet set; `w.n`; end points of 1D meshes and curves; `find`), `InteriorFacetBasis` (all interior facets by default; `side=0`/`side=1` take the traces of `f2t[0]`/`f2t[1]` at the same points, with the normal of `f2t[0]`, as in scikit-fem; `f2t` is ordered as scikit-fem's: side 0 is the element where the facet comes first in the local-facet-major order of `t2f`), `EdgeBasis` (edges of 3D meshes, e.g. along a path: `w.t`, `w.h` = edge length), `intorder=`; `b0 @ b1` (same DOFs, forms `(u1, u2, v1, v2, w)`, e.g. both sides of the interior facets) and `b0 * b1` (stacked DOFs) |
@@ -154,6 +155,124 @@ plot(*m.boundary_tags())                  # boundaries by tag (3D: facets)
   and exact clipping in 3D.
 * `skfemx.visuals.data.sample(...)` returns the sampled `VisData`, which can
   be saved as VTU (`.save`) or turned into a mesh (`.to_mesh()`).
+
+## Programmable CAD (`skfemx.cad`)
+
+`skfemx.cad` builds exact solids (boundary representations) with the
+[springrep](https://github.com/springcraft-ai/springrep) kernel, which is
+vendored in `crates/springrep` and compiled into skfemx (Cargo feature `cad`,
+on by default; also in Pyodide). Every face carries the names of the
+operations that made it, `"feature.face"`, and later operations pick faces
+and edges by these names.
+
+```python
+from skfemx.cad import *
+
+plate = extrude(rect(60, 40), 8, name="plate")              # faces plate.start/end/u_min/…
+bore = extrude(circle(12), 10, plane=XY.offset(-1), name="bore")
+part = (plate - bore).fillet(("plate.end", "bore.side"), 1.5, name="round")
+
+part.volume, part.area, part.centroid, part.inertia          # exact, from the geometry
+part.names()            # ['bore.side', 'plate.end', …, 'round.round_0']
+part.faces("plate.v_*") # face indices by name (fnmatch patterns)
+part.save("part.step"); read_step("part.step")
+part.surface()          # MeshTri in 3D; subdomains are the face names
+part.show()             # coloured by face; hover shows the names
+asm = assembly(steel=part, rubber=gasket)   # conformal contact faces between parts
+asm.mesh(h=2.0)         # one tetrahedral mesh, a subdomain per part
+```
+
+* Profiles: `rect`, `circle`, `polygon`, `spline`, `Profile.from_segments`
+  with `line` and `arc`; `outline - hole` adds holes. Planes: `XY`, `YZ`,
+  `XZ`, `Plane(origin, normal, xdir)`, `.offset(d)`.
+* Solids: `extrude`, `revolve`, `loft`, `box`, `cylinder`, `sphere`,
+  `cone`, `torus`, `ellipsoid`; `union`, `difference`, `intersection` (also
+  `+`, `-`, `&`); `fillet`, `chamfer`, `shell`, `offset`, `draft`; `moved`,
+  `rotated`, `mirrored`, `scaled`.
+* Angles are in degrees. Lengths are in model units; the kernel's
+  tolerances suit parts from millimetres to metres in size.
+* Failures raise `CadError` with the kernel's message; every result is a
+  valid solid (`check()` lists the validity checker's findings).
+* Results are cached on the contents of their inputs, so re-running a script
+  (as the Workbench does) rebuilds only what changed. `Shape`s pickle.
+
+### Tetrahedral meshes of shapes
+
+`shape.mesh(h)` returns a `MeshTet` made by Delaunay refinement on the exact
+geometry (`crates/delmesh`, written from the literature; see
+`docs/research/springrep-g2-plan.md`). Boundary vertices lie on the faces,
+and `m.boundaries` has one entry per face name:
+
+```python
+ball = sphere(1, name="ball")
+m = ball.mesh(h=0.1)                      # 18 653 tets in 0.3 s; m.boundaries["ball.skin"]
+basis = Basis(m, ElementTetP1())
+D = basis.get_dofs("ball.skin")
+
+m = ball.mesh(h=0.4, size=lambda x: np.where(x[0] > 0, 0.1, 0.4))   # sizes from a function
+
+# adaptive remeshing: error indicators -> target sizes -> a new mesh
+sizes = refine_sizes(m, eta, theta=0.5)   # Dörfler marking; marked elements halve
+m = ball.mesh(h=0.4, size=(m, sizes))     # graded, conforming, on the exact geometry
+
+# or nested refinement that keeps to the geometry: bisect, then snap
+m = ball.snap(m.refined(marked))          # new boundary vertices onto the faces and edges
+q = ball.mesh(h=0.2, order=2)             # MeshTet2, edge nodes on the exact geometry
+
+# several parts (materials) in one conforming mesh
+asm = assembly(core=sphere(0.5, name="core"), shell=sphere(1, name="skin") - sphere(0.5, name="hole"))
+m = asm.mesh(h=0.2)                       # m.subdomains["core"], m.subdomains["shell"]
+m.boundaries["core|shell"]                # the interface, meshed once
+m.boundaries["shell/skin.skin"]           # faces as "part/name"
+
+print(m.mesh_report)                      # dihedral-angle histogram, counts per tag, timings
+m = ball.mesh(h=0.02, progress=lambda stage, n: print(stage, n))   # Ctrl-C stops it
+```
+
+* `shape.snap(mesh)` moves each boundary node of a tagged tetrahedral mesh
+  to the nearest point of its face, of the CAD edge joining its two faces,
+  or of the corner its faces share. Which faces is read from the face-name
+  tags. A move that would invert an element is halved, then dropped.
+  `smooth=k` adds guarded Laplacian smoothing of the interior. On
+  `MeshTet2`, the boundary edge nodes are moved too. The ball's P2 volume
+  error falls from 1.1e-1 (straight sides) to 1.5e-3, and as about h⁴.
+
+* The volume error of the ball falls as h² (2.5e-2, 6.2e-3, 1.6e-3 for
+  h = 0.2, 0.1, 0.05), and P1 solutions of Poisson's problem converge at
+  the first-order rate (`tests/test_meshing.py`).
+* Sharp edges and corners are kept. Every edge between faces of different
+  names, and every crease, is protected by weighted points (protecting
+  balls). Its mesh edges are the path `m.paths["a|b"]`, named after the two
+  faces. Boundary triangles never straddle two CAD faces, so a box meshes
+  with its exact volume and the plate above with every face tagged.
+* Slivers are removed after refinement. Edge removal, 2-3 flips and
+  smoothing (boundary vertices sliding on their faces) raise the smallest
+  dihedral angle from about 1° to 30° on smooth shapes, and to 13–15° on
+  parts with sharp edges, whose edge vertices stay put. The boundary
+  triangulation and its tags are kept. `optimize=0` skips it;
+  `m.mesh_stats["dihedral"]` is the range of dihedral angles.
+* Assemblies. `assembly(...).mesh(h)` meshes every part at once, and the
+  mesh conforms across the contacts. Each element lies in one part,
+  `m.subdomains[part]`, and each contact face is meshed once, as the
+  interface `m.boundaries["a|b"]`. Face tags are qualified by the part
+  (`"shell/skin.skin"`), and `assembly.snap(mesh)` works as `shape.snap`.
+  Two conductivities in series give a P1 solution exact to 1e-15. On the
+  ball in a shell, the interface vertices lie on r = 0.5 to 1e-16.
+* Quadratic meshes. `mesh(h, order=2)` returns a `MeshTet2` whose boundary
+  edge nodes lie on the exact geometry.
+  * Every element's Jacobian is proven positive. `jacobian_bounds(m)` gives
+    a lower bound of each element's Jacobian determinant from its Bernstein
+    coefficients (Johnen, Remacle and Geuzaine 2013), and the snap guard
+    uses it.
+  * Elasticity on the straight mesh carries the boundary moves into the
+    interior (Persson and Peraire 2009), so fewer boundary moves need
+    shortening (`snap(..., relax=True)`).
+  * On the ball, the P2 L2 error of a Poisson problem falls as h^3.4 (as h²
+    with straight sides). Two materials with a curved interface converge
+    the same way.
+* The core is a deterministic regular (weighted Delaunay) triangulation with
+  exact predicates: 10⁶ points in about 5 s natively and 7 s in Pyodide,
+  with the same cells in both.
 
 ## Line, curved and embedded meshes
 
@@ -488,12 +607,32 @@ python -m skfemx.workbench                  # serve it and open the browser
 ```
 
 * At startup only Pyodide, NumPy and the skfemx wheel are downloaded:
-  17.7 MB, measured in Chromium. The previous version (`skfemx-demo`) also
+  21.5 MB, measured in Chromium with `web/workbench/e2e.mjs` (17.7 MB before
+  the CAD kernel was linked in). The previous version (`skfemx-demo`) also
   loaded SciPy, scikit-fem and meshio for the viewer and mesh I/O, about
   33.5 MB.
 * Mesh files can be uploaded or dropped on the page and read with
   `Mesh.load`. Files that scripts write are listed for download.
 * Examples include two that read bundled Gmsh meshes and write VTU and VTK.
+* **Geometry and Analysis tabs.** The Geometry tab holds a CAD script
+  (`skfemx.cad`); Run there executes it alone and shows the shapes it
+  leaves, coloured by face. From the Analysis tab, Run executes the Geometry
+  script first, then the Analysis script, in one namespace. Clicking a face
+  inserts its name at the cursor. A script with `# %% geometry` and
+  `# %% analysis` lines (as the CAD examples have) fills both tabs when
+  opened; as a file it runs unchanged. STEP files can be uploaded and read
+  with `read_step`.
+* **Meshing in the page.** With a shape or assembly selected, the viewer
+  bar offers an element size, the order and a Mesh button. The mesh is
+  shown cut open and coloured by element quality, next to a report panel:
+  the histogram of the smallest dihedral angles, counts, tags and timings.
+  The status line follows the mesher's progress. In Pyodide a mesh takes
+  1.2–1.8 times as long as natively; the bracket of example 14 meshes in
+  0.26 s.
+* **Stop.** `python -m skfemx.workbench` serves the page cross-origin
+  isolated (COOP/COEP). There, Stop interrupts the script, or the mesher,
+  within about 0.1 s through Pyodide's interrupt buffer, and Python keeps
+  its state. Elsewhere, for example on GitHub Pages, Stop restarts Python.
 * `plot(...).show()` displays the plot in the viewer pane.
 * A script that imports `skfem` installs SciPy and scikit-fem on demand.
 
@@ -848,8 +987,11 @@ CI:
 * `.github/workflows/tests.yml` runs pytest on Linux, macOS and Windows
   (Python 3.10 and 3.13) with only NumPy and pytest installed. It adds a
   comparison environment (SciPy, scikit-fem master, meshio), the serial build
-  that Pyodide uses (`--no-default-features --features metis`), and
-  `cargo test`.
+  that Pyodide uses (`--no-default-features --features metis,cad`), and
+  `cargo test`. Its `springrep` job checks that `crates/springrep` is the
+  crates.io release plus `crates/springrep/patches/`, file for file
+  (`scripts/vendor_springrep.py --check`), builds the kernel with Pyodide's
+  Rust 1.93 and runs its unit tests and the carried integration tests.
 * `.github/workflows/wheels.yml` builds:
   * native wheels on Linux, macOS and Windows;
   * the Pyodide wheel, tested with NumPy only and with scikit-fem;
@@ -864,6 +1006,19 @@ Wheel sizes:
 | Pyodide (`pyemscripten_2026_0_wasm32`) | 375 049 B | 561 915 B | 466 060 B |
 | Linux x86-64 (CPython 3.13) | 1 276 439 B | 1 541 834 B | 942 335 B |
 
+With the springrep kernel (Cargo feature `cad`, on by default), measured on
+Linux x86-64 for the same source tree with and without the feature:
+
+| Wheel | without `cad` | with `cad` |
+|---|---|---|
+| Pyodide (`pyemscripten_2026_0_wasm32`) | 754 561 B | 2 837 251 B |
+| Linux x86-64 (CPython 3.13) | 1 475 508 B | 5 009 098 B |
+
+In Pyodide 314 under Node the larger wheel installs in about 130 ms instead
+of 60 ms, and `import skfemx` takes about 450 ms with either. To build
+without the kernel, turn the feature off:
+`maturin build --release --no-default-features --features parallel,metis`.
+
 ## License
 
 skfemx is a prototype without a license file of its own yet.
@@ -873,8 +1028,11 @@ license text is in `LICENSES/scikit-fem-BSD-3-Clause.txt`. The AMD ordering
 in `src/direct/amd.rs` is a port of the AMD module of faer 0.24 (MIT,
 `LICENSES/faer-MIT.txt`), itself a port of SuiteSparse AMD by Timothy A.
 Davis, Patrick R. Amestoy and Iain S. Duff (BSD-3-Clause,
-`LICENSES/SuiteSparse-AMD-BSD-3-Clause.txt`). All files under `LICENSES/` are
-included in the wheels.
+`LICENSES/SuiteSparse-AMD-BSD-3-Clause.txt`). `crates/springrep` is the
+springrep B-rep kernel by Springcraft, Inc. (MIT OR Apache-2.0; skfemx uses
+it under MIT, `LICENSES/springrep-MIT.txt`), vendored from crates.io with the
+patches listed in `crates/springrep/VENDORED.md`. All files under `LICENSES/`
+are included in the wheels.
 
 ## Known limitations
 

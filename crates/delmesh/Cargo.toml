@@ -1,0 +1,8 @@
+[package]
+name = "delmesh"
+version = "0.1.0"
+edition = "2021"
+description = "Delaunay refinement tetrahedral meshing for skfemx: exact predicates and a regular (weighted Delaunay) triangulation"
+publish = false
+
+[dependencies]

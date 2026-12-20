@@ -57,6 +57,54 @@ def test_helper_reports_errors(helper):
     assert "boom" in res["error"] and res["errline"] == 2
 
 
+def _split_cells(text):
+    """index.html's splitCells: "# %% geometry" / "# %% analysis" lines split a
+    script into the Geometry and Analysis tabs."""
+    marks = list(re.finditer(r"^# %%[ \t]*(geometry|analysis)\b.*$", text, re.M))
+    if not any(m.group(1) == "geometry" for m in marks):
+        return "", text
+    out = {"geometry": "", "analysis": ""}
+    for i, m in enumerate(marks):
+        to = marks[i + 1].start() if i + 1 < len(marks) else len(text)
+        out[m.group(1)] += text[min(m.end() + 1, to):to]
+    head = text[:marks[0].start()]
+    if head.strip():
+        out["geometry"] = head + out["geometry"]
+    return out["geometry"], out["analysis"]
+
+
+@pytest.mark.parametrize("name", [f for f in _examples() if "cad" in f])
+def test_cad_example_in_two_tabs(helper, name):
+    pytest.importorskip("skfemx.cad")
+    code = open(os.path.join(WB, "examples", name), encoding="utf-8").read()
+    geometry, analysis = _split_cells(code)
+    assert "skfemx.cad" in geometry and "# %%" not in geometry + analysis
+    res = json.loads(helper["_viz_run"](analysis, geometry))
+    assert res["error"] is None, res["error"]
+    cad = [it for it in res["items"] if it.get("cad")]
+    assert cad and all(it["mesh"] in ("Shape", "Assembly") for it in cad)
+    for it in cad:
+        payload = json.loads(helper["_viz_payload"](it["id"], -1))
+        assert payload["data"]["meta"]["cad"] and payload["data"]["meta"]["labels"]
+    # the Geometry tab alone
+    res = json.loads(helper["_viz_run"]("", geometry))
+    assert res["error"] is None and any(it.get("cad") for it in res["items"])
+
+
+def test_errors_name_their_tab(helper):
+    pytest.importorskip("skfemx.cad")
+    res = json.loads(helper["_viz_run"]("print(part)\n", "from skfemx.cad import *\n\npart = box(-1)\n"))
+    assert res["errtab"] == "geometry" and res["errline"] == 3
+    res = json.loads(helper["_viz_run"]("x = 1\nx.nope\n", "from skfemx.cad import *\npart = box(1)\n"))
+    assert res["errtab"] == "analysis" and res["errline"] == 2
+
+
+def test_split_cells():
+    assert _split_cells("x = 1\n") == ("", "x = 1\n")
+    g, a = _split_cells("# label: x\n# %% geometry\na = 1\n# %% analysis\nb = a\n")
+    assert g == "# label: x\na = 1\n" and a == "b = a\n"
+
+
 def test_build(tmp_path):
     # a stand-in wheel: build.py only embeds it
     whl = tmp_path / "skfemx-0.1.0-cp314-cp314-pyemscripten_2026_0_wasm32.whl"
@@ -79,3 +127,32 @@ def test_build(tmp_path):
                     "--no-bundle"], check=True, capture_output=True)
     assert (out2 / whl.name).exists() and not (out2 / "wheels.json").exists()
     assert f'"{whl.name}"' in (out2 / "index.html").read_text(encoding="utf-8")
+
+
+def test_mesh_button(helper):
+    pytest.importorskip("skfemx.cad")
+    from skfemx import _core
+    if not hasattr(_core, "cad_mesh"):
+        pytest.skip("built without the cad feature")
+    geometry = "from skfemx.cad import *\npart = extrude(rect(60, 40), 8, name='plate')\n" \
+               "asm = assembly(a=box((1, 1, 1), name='a'), b=box((1, 1, 1), origin=(1, 0, 0), name='b'))\n"
+    res = json.loads(helper["_viz_run"]("", geometry))
+    items = {it["label"]: it for it in res["items"]}
+    assert items["part"]["h"] == 4.8 and items["asm"]["h"] > 0
+    out = json.loads(helper["_viz_mesh"](items["part"]["id"], 8, 1))
+    it = out["item"]
+    assert it["preview"] and it["label"] == "part.mesh(h=8)" and out["code"] == "m = part.mesh(h=8)"
+    assert it["report"]["elements"] == it["nelements"] > 0
+    assert it["fields"] == ["smallest dihedral angle (element values)"]
+    payload = json.loads(helper["_viz_payload"](it["id"], -1))
+    assert payload["data"]["fields"][0]["name"].startswith("smallest dihedral angle")
+    out = json.loads(helper["_viz_mesh"](items["asm"]["id"], 0.4, 2))
+    assert out["item"]["mesh"] == "MeshTet2" and "part (element values)" in out["item"]["fields"]
+    assert "Jacobian ratio" in out["text"]
+    # a mesh made by the script carries its report too
+    res = json.loads(helper["_viz_run"]("m = part.mesh(h=8)\n", geometry))
+    mesh_items = [it for it in res["items"] if it["mesh"] == "MeshTet1"]
+    assert mesh_items and mesh_items[0]["report"]["elements"] > 0
+    out = json.loads(helper["_viz_mesh"](items["part"]["id"], -1, 1))   # bad h: the default
+    assert out["item"]["label"] == "part.mesh(h=4.8)"
+

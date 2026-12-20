@@ -8,8 +8,14 @@ description = "Prototype scikit-fem-like finite element assembly in Rust, usable
 name = "_core"
 crate-type = ["cdylib", "rlib"]
 
+[workspace]
+# crates/springrep: the vendored B-rep kernel (scripts/vendor_springrep.py)
+members = ["crates/*"]
+
 [features]
-default = ["parallel", "metis"]
+default = ["parallel", "metis", "cad"]
+# programmable CAD: the springrep kernel (skfemx.cad)
+cad = ["dep:springrep"]
 metis = ["dep:metis-sys"]
 # rayon-based parallel assembly (never used on wasm32-unknown-emscripten / Pyodide,
 # which has no threads; the serial code path is selected automatically there)
@@ -21,6 +27,9 @@ pyo3 = { version = "0.30", features = ["extension-module"] }
 numpy = "0.30"
 # zlib for compressed VTK XML files (pure Rust, builds for WebAssembly)
 miniz_oxide = "0.8"
+springrep = { path = "crates/springrep", optional = true }
+# tetrahedral meshing (exact predicates, regular triangulations)
+delmesh = { path = "crates/delmesh" }
 
 [target.'cfg(not(target_os = "emscripten"))'.dependencies]
 rayon = { version = "1", optional = true }
@@ -29,3 +38,11 @@ rayon = { version = "1", optional = true }
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+# springrep's tests build gears and blends: unoptimised they take minutes
+# (upstream sets opt-level 1 for its dev profile; profiles live here)
+[profile.dev.package.springrep]
+opt-level = 1
+
+[profile.dev.package.delmesh]
+opt-level = 1

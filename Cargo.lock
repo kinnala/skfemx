@@ -58,6 +58,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
+name = "delmesh"
+version = "0.1.0"
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -332,12 +336,18 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 name = "skfemx"
 version = "0.1.0"
 dependencies = [
+ "delmesh",
  "metis-sys",
  "miniz_oxide",
  "numpy",
  "pyo3",
  "rayon",
+ "springrep",
 ]
+
+[[package]]
+name = "springrep"
+version = "2.5.0"
 
 [[package]]
 name = "syn"

@@ -44,7 +44,7 @@ jobs:
         run: |
           python -m pip install maturin
           if [ "${{ matrix.env }}" = serial ]; then
-            maturin build --release --no-default-features --features metis -o dist
+            maturin build --release --no-default-features --features metis,cad -o dist
           else
             maturin build --release -o dist
           fi
@@ -70,3 +70,31 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo test
         run: cargo test --release --no-default-features --features metis
+      - name: cargo test -p delmesh (exact predicates, regular triangulation)
+        run: cargo test --release -p delmesh
+      - name: delmesh benchmark (1e6 points, informative)
+        run: cargo run --release -p delmesh --example bench -- 1000000
+
+  springrep:
+    # the vendored B-rep kernel (crates/springrep): upstream's release plus
+    # the patches, file for file; its tests; and a build with the Rust of
+    # Pyodide 314, which the Pyodide wheel is compiled with
+    name: springrep (vendored kernel)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@1.93.0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: springrep
+      - name: The copy is the crates.io release plus patches/
+        run: python scripts/vendor_springrep.py --check
+      - name: Builds with Rust 1.93 (Pyodide 314)
+        run: cargo +1.93.0 check -p springrep --lib --tests
+      - name: Unit tests and the carried integration tests
+        run: cargo test -p springrep --lib --tests
+

@@ -58,6 +58,50 @@ Examples:
   matches one of its bases (DOF vectors), vertices or elements. `plot(...).show()`
   (`skfemx.visuals.web`) shows that plot in the viewer pane with its own
   options. The same applies to scikit-fem's `skfem.visuals.web`.
+- Geometry and Analysis tabs, for CAD with `skfemx.cad`:
+  - The Geometry tab holds the CAD script. Run there executes it alone, and
+    the plot menu lists the shapes and assemblies it leaves, coloured by face
+    (or part). Hovering shows a face's names.
+  - From the Analysis tab, Run executes the Geometry script first, then the
+    Analysis script, in the same namespace.
+  - Clicking a face in the viewer inserts its first name, quoted, at the
+    cursor of the active script (and logs all of them).
+  - An error in either script switches to its tab and marks the line.
+  - A script with `# %% geometry` and `# %% analysis` lines fills both tabs
+    when it is opened (examples, GitHub); text before the first marker goes
+    to the Geometry tab. The markers are comments, so the file also runs as
+    one script.
+  - `.step` and `.stp` uploads are read with `read_step('name.step')`; their
+    file chip inserts that call into the Geometry script.
+- Meshing CAD parts in the page:
+  - **Mesh controls.** When a shape or assembly is selected, the viewer bar
+    shows an element size `h` (default: 1/15 of the bounding box diagonal),
+    the order (linear or quadratic) and a Mesh button. It runs
+    `shape.mesh(h=…, order=…)` in the worker.
+  - **Preview.** The mesh is added to the plot menu and shown cut open at
+    the middle (clipping on x), coloured by each element's smallest dihedral
+    angle, or by part for assemblies.
+  - **Report panel.**
+    * Vertices and elements, the range of dihedral angles, and the Jacobian
+      bound for quadratic meshes.
+    * A histogram of the elements' smallest dihedral angles: under 10° in
+      red, under 20° in amber.
+    * Timings, and facets and elements per tag.
+
+    Meshes that a script makes (`m = part.mesh(…)`) show the same panel. The
+    console prints the report, with the line that makes the same mesh in the
+    Analysis script.
+  - **Progress.** While meshing, the status line shows the stage and the
+    number of vertices.
+- Stop:
+  - When the page is cross-origin isolated (`python -m skfemx.workbench`
+    sends the COOP/COEP headers), Stop interrupts the running script, or the
+    mesher, through Pyodide's interrupt buffer (a `SharedArrayBuffer`).
+    Python raises `KeyboardInterrupt` and keeps its state (packages, uploads,
+    the last results).
+  - Otherwise, for example on GitHub Pages, which sends no such headers,
+    Stop terminates the worker and starts Python again. It also does that
+    when an interrupted call does not return within 3 s.
 - scikit-fem on demand: a script that imports `skfem` first installs SciPy
   (from the Pyodide distribution) and scikit-fem, about 15 MB more. Its meshes
   and bases are converted to skfemx for plotting. A script that imports
@@ -66,7 +110,8 @@ Examples:
 ## Adding examples
 
 An example is a file `examples/NN_name.py` whose first line is
-`# label: <menu label>`. ASCII mesh files (`.msh`, `.vtk`, `.vtu`) in
+`# label: <menu label>`. CAD examples split into `# %% geometry` and
+`# %% analysis` cells. ASCII mesh files (`.msh`, `.vtk`, `.vtu`) in
 `examples/` are embedded into `index.html`. The worker writes them to
 `examples/` in the scripts' working directory.
 
@@ -79,4 +124,10 @@ node web/workbench/e2e.mjs dist-web/workbench <extracted Pyodide release> [sciki
 
 `e2e.mjs` boots the built page in headless Chromium using Playwright. It runs
 every example and checks the console, the plot menu, the viewer and the
-written files.
+written files. It also checks:
+
+* the CAD tabs and face picking;
+* the Mesh button, its report and a quadratic mesh;
+* Stop on a cross-origin isolated page, interrupting the mesher and a Python
+  loop;
+* Stop restarting Python on a page served without isolation (`?noiso`).
